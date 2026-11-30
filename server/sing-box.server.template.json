@@ -1,0 +1,214 @@
+{
+  "log": {
+    "disabled": true,
+    "level": "warn",
+    "timestamp": false
+  },
+  "dns": {
+    "servers": [
+      {
+        "tag": "adguard",
+        "type": "udp",
+        "server": "__DNS_VIP__",
+        "server_port": 53
+      }
+    ],
+    "strategy": "ipv4_only",
+    "disable_cache": true
+  },
+  "inbounds": [
+    {
+      "type": "vless",
+      "tag": "vless-reality-in",
+      "listen": "0.0.0.0",
+      "listen_port": 443,
+      "users": [
+        {
+          "uuid": "__UUID__",
+          "flow": "xtls-rprx-vision"
+        }
+      ],
+      "tls": {
+        "enabled": true,
+        "server_name": "__REALITY_SNI__",
+        "reality": {
+          "enabled": true,
+          "handshake": {
+            "server": "__REALITY_SNI__",
+            "server_port": 443
+          },
+          "private_key": "__REALITY_PRIVATE_KEY__",
+          "short_id": [
+            "__REALITY_SHORT_ID__"
+          ]
+        }
+      }
+    },
+    {
+      "type": "hysteria2",
+      "tag": "hy2-std-in",
+      "listen": "0.0.0.0",
+      "listen_port": 8443,
+      "masquerade": {
+        "type": "string",
+        "status_code": 200,
+        "headers": {
+          "Content-Type": "text/html; charset=utf-8"
+        },
+        "content": "<!doctype html><html><head><title>Gateway Health</title></head><body><h3>Gateway Edge Node</h3><p>Status: Operational</p></body></html>"
+      },
+      "users": [
+        {
+          "name": "fortress",
+          "password": "__HY2_PASSWORD__"
+        }
+      ],
+      "tls": {
+        "enabled": true,
+        "alpn": ["h3"],
+        "certificate_path": "__TLS_DIR__/fullchain.pem",
+        "key_path": "__TLS_DIR__/privkey.pem"
+      }
+    },
+    {
+      "type": "hysteria2",
+      "tag": "hy2-sal-in",
+      "listen": "0.0.0.0",
+      "listen_port": 9444,
+      "masquerade": {
+        "type": "string",
+        "status_code": 200,
+        "headers": {
+          "Content-Type": "text/html; charset=utf-8"
+        },
+        "content": "<!doctype html><html><head><title>Gateway Health</title></head><body><h3>Gateway Edge Node</h3><p>Status: Operational</p></body></html>"
+      },
+      "users": [
+        {
+          "name": "fortress",
+          "password": "__HY2_PASSWORD__"
+        }
+      ],
+      "obfs": {
+        "type": "salamander",
+        "password": "__SALAMANDER_PASSWORD__"
+      },
+      "tls": {
+        "enabled": true,
+        "alpn": ["h3"],
+        "certificate_path": "__TLS_DIR__/fullchain.pem",
+        "key_path": "__TLS_DIR__/privkey.pem"
+      }
+    },
+    {
+      "type": "tuic",
+      "tag": "tuic-in",
+      "listen": "0.0.0.0",
+      "listen_port": 443,
+      "users": [
+        {
+          "uuid": "__UUID__",
+          "password": "__TUIC_PASSWORD__"
+        }
+      ],
+      "congestion_control": "bbr",
+      "tls": {
+        "enabled": true,
+        "alpn": ["h3"],
+        "certificate_path": "__TLS_DIR__/fullchain.pem",
+        "key_path": "__TLS_DIR__/privkey.pem"
+      }
+    },
+    {
+      "type": "shadowsocks",
+      "tag": "ss2022-in",
+      "listen": "0.0.0.0",
+      "listen_port": 10443,
+      "method": "2022-blake3-aes-256-gcm",
+      "password": "__SS2022_PASSWORD__"
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "direct",
+      "tag": "direct"
+    }
+  ],
+  "route": {
+    "rules": [
+      {
+        "action": "sniff",
+        "timeout": "300ms"
+      },
+      {
+        "protocol": "dns",
+        "action": "hijack-dns"
+      },
+      {
+        "ip_cidr": [
+          "__DNS_VIP__/32"
+        ],
+        "port": [
+          53,
+          853,
+          8445
+        ],
+        "outbound": "direct"
+      },
+      {
+        "ip_cidr": [
+          "__SERVER_IPV4__/32"
+        ],
+        "network": [
+          "tcp"
+        ],
+        "port": [
+          443,
+          853,
+          8443,
+          8445
+        ],
+        "action": "route",
+        "outbound": "direct",
+        "override_address": "127.0.0.1"
+      },
+      {
+        "ip_cidr": [
+          "__SERVER_IPV4__/32"
+        ],
+        "network": [
+          "udp"
+        ],
+        "port": [
+          853,
+          8445
+        ],
+        "action": "route",
+        "outbound": "direct",
+        "override_address": "127.0.0.1"
+      },
+      {
+        "ip_cidr": [
+          "0.0.0.0/8",
+          "10.0.0.0/8",
+          "100.64.0.0/10",
+          "127.0.0.0/8",
+          "169.254.0.0/16",
+          "172.16.0.0/12",
+          "192.168.0.0/16",
+          "224.0.0.0/4",
+          "240.0.0.0/4",
+          "__SERVER_IPV4__/32",
+          "::1/128",
+          "::ffff:0:0/96",
+          "64:ff9b::/96",
+          "fc00::/7",
+          "fe80::/10"
+        ],
+        "action": "reject"
+      }
+    ],
+    "final": "direct",
+    "default_domain_resolver": "adguard"
+  }
+}

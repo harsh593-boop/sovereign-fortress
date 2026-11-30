@@ -1,0 +1,802 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 the owner of this repository. All rights reserved.
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 -- see LICENSE and NOTICE.
+# No commercial or corporate use, redistribution or modification without written permission.
+"""
+Sovereign Fortress client sync & staging tool.
+
+Runs under python.exe (some Windows policies block powershell.exe/curl.exe sockets).
+
+Commands:
+  stage          Download + SHA-256 verify sing-box for Windows and stage scripts/templates
+  sync           Pull client parameters from the server over SSH into staging (and ProgramData)
+  server-status  Show the state of the server's Fortress services
+  unlock-vps     Unseal the server vault after a reboot (passphrase sent on stdin only)
+  vault-pass     Store, import or forget the vault passphrase in the OS keyring
+
+Credentials (S5). Nothing secret is read from a notes file:
+  - SSH key: from ssh-agent, or a key file whose passphrase is prompted
+  - TOTP code: typed by you at the prompt, never stored
+  - sudo: the server lets the SSH user run only /opt/fortress/bin/fortressctl without a password
+  - vault passphrase: OS keyring (Windows Credential Manager), or prompted
+  - server host key: verified against a pinned fingerprint or known_hosts before any login (S3)
+Settings live in fortress.toml (see fortress.example.toml), default
+%LOCALAPPDATA%\\SovereignFortress\\fortress.toml.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import getpass
+import hashlib
+import hmac
+import http.client
+import io
+import json
+import os
+import pathlib
+import re
+import shutil
+import ssl
+import sys
+import tarfile
+import urllib.request
+import zipfile
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+LOCAL_DIR = pathlib.Path(os.environ.get("LOCALAPPDATA") or (pathlib.Path.home() / ".config")) / "SovereignFortress"
+DEFAULT_STAGE = LOCAL_DIR / "staging"
+DEFAULT_CONFIG = LOCAL_DIR / "fortress.toml"
+DEFAULT_PROGRAM_DATA = pathlib.Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "SovereignFortress"
+
+def _read_pins(path: pathlib.Path = ROOT / "server" / "binaries.lock") -> dict[str, str]:
+    """P11: one pin file for every platform (written by tools/bump_versions.py)."""
+    pins = {}
+    for ln in path.read_text(encoding="utf-8").splitlines():
+        if ln.strip() and not ln.lstrip().startswith("#"):
+            k, _, v = ln.partition("=")
+            pins[k.strip()] = v.strip()
+    return pins
+
+
+PINS = _read_pins()
+SINGBOX_WIN_VER = PINS["SINGBOX_VER"]
+SINGBOX_WIN_URL = (
+    f"https://github.com/SagerNet/sing-box/releases/download/v{SINGBOX_WIN_VER}/"
+    f"sing-box-{SINGBOX_WIN_VER}-windows-amd64.zip"
+)
+SINGBOX_WIN_ZIP_SHA256 = PINS["SINGBOX_WINDOWS_AMD64_SHA256"]
+
+# B8: WinSW runs sing-box (and the B6 wstunnel client) as Windows services with restart on
+# failure. v2.12.0 predates GitHub's published digests and is unsigned; its SHA-256 was
+# recorded at first download (2026-11-26).
+WINSW_VER = PINS["WINSW_VER"]
+WINSW_URL = f"https://github.com/winsw/winsw/releases/download/v{WINSW_VER}/WinSW.NET461.exe"
+WINSW_SHA256 = PINS["WINSW_NET461_SHA256"]
+
+# B6: wstunnel client for WireGuard over WebSocket.
+WSTUNNEL_WIN_VER = PINS["WSTUNNEL_VER"]
+WSTUNNEL_WIN_URL = (
+    f"https://github.com/erebe/wstunnel/releases/download/v{WSTUNNEL_WIN_VER}/"
+    f"wstunnel_{WSTUNNEL_WIN_VER}_windows_amd64.tar.gz"
+)
+WSTUNNEL_WIN_SHA256 = PINS["WSTUNNEL_WINDOWS_AMD64_SHA256"]
+
+# Copies of WinSW: WinSW finds its XML by its own file name, so each service gets its own exe.
+SERVICE_WRAPPERS = ("fortress-singbox-svc.exe", "fortress-wstunnel-svc.exe")
+
+FORTRESSCTL = "/opt/fortress/bin/fortressctl"
+REMOTE_COMMANDS = ("status", "client-params", "unlock", "seal", "renew", "admin-password reset")
+KEYRING_USER = "vault-passphrase"
+
+# Keys that must never appear in fortress.toml: secrets belong in the agent, the keyring or your head.
+FORBIDDEN_CONFIG_KEYS = {
+    "totp", "totp_secret", "otp_secret", "scratch_codes", "sudo_pw", "sudo_password", "password",
+    "duckdns_token", "token", "vault_pass", "vault_passphrase", "passphrase", "private_key",
+}
+SSH_DEFAULTS = {
+    "host": "",
+    "user": "ubuntu",
+    "port": 22,
+    "host_key_fingerprint": "",
+    "known_hosts": "~/.ssh/known_hosts",
+    "use_agent": True,
+    "key_file": "",
+}
+LEGACY_KEYS_FILE_MSG = (
+    "--keys-file was removed in v3 (S5): TOTP seeds and sudo passwords are no longer read from a "
+    "notes file. Copy fortress.example.toml to {cfg}, fill in [client.ssh], load your SSH key into "
+    "ssh-agent (or set key_file), and type the TOTP code when prompted."
+)
+
+
+class ConfigError(ValueError):
+    pass
+
+
+class HostKeyError(RuntimeError):
+    """Raised before any authentication when the server's host key cannot be verified (S3)."""
+
+
+# --------------------------------------------------------------------------- configuration
+
+def _toml_loads(text: str) -> dict:
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # Python < 3.11
+        import tomli as tomllib  # type: ignore[no-redef]
+    return tomllib.loads(text)
+
+
+def _reject_secrets(node: dict, prefix: str = "") -> None:
+    for key, value in node.items():
+        if key.lower() in FORBIDDEN_CONFIG_KEYS:
+            raise ConfigError(f"'{prefix}{key}' looks like a secret; secrets never go in fortress.toml (S5)")
+        if isinstance(value, dict):
+            _reject_secrets(value, f"{prefix}{key}.")
+
+
+def load_client_config(path: pathlib.Path) -> dict:
+    if not path.is_file():
+        raise ConfigError(f"{path} not found. Copy fortress.example.toml there and edit [client.ssh].")
+    data = _toml_loads(path.read_text(encoding="utf-8"))
+    _reject_secrets(data)
+    client = data.get("client", {})
+    ssh = {**SSH_DEFAULTS, **client.get("ssh", {})}
+    if not str(ssh["host"]).strip():
+        raise ConfigError("[client.ssh] host is required")
+    if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", str(ssh["user"])):
+        raise ConfigError(f"[client.ssh] user {ssh['user']!r} is not a valid Unix user name")
+    ssh["port"] = int(ssh["port"])
+    if not 0 < ssh["port"] < 65536:
+        raise ConfigError("[client.ssh] port out of range")
+    ssh["use_agent"] = bool(ssh["use_agent"])
+    ssh["known_hosts"] = pathlib.Path(os.path.expanduser(str(ssh["known_hosts"])))
+    ssh["key_file"] = os.path.expanduser(str(ssh["key_file"])) if ssh["key_file"] else ""
+    vault = {"keyring_service": "sovereign-fortress", **client.get("vault", {})}
+    device = str(client.get("device", "pc"))  # P8: whose logins this PC uses
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,19}", device):
+        raise ConfigError(f"[client] device {device!r}: 1-20 of a-z, 0-9 and '-'")
+    return {"ssh": ssh, "vault": vault, "device": device}
+
+
+# --------------------------------------------------------------------------- SSH (S3 + S5)
+
+def host_key_fingerprint(key) -> str:
+    """OpenSSH-style SHA256 fingerprint (same format as `ssh-keygen -lf`)."""
+    digest = hashlib.sha256(key.asbytes()).digest()
+    return "SHA256:" + base64.b64encode(digest).decode("ascii").rstrip("=")
+
+
+def verify_host_key(host: str, port: int, key, known_hosts: pathlib.Path | None = None,
+                    pinned: str = "") -> str:
+    """Accept the server key only if it equals the pinned fingerprint or a known_hosts entry.
+
+    Never trust-on-first-use: an unknown key aborts the connection, so a man-in-the-middle on
+    an untrusted network never receives a TOTP code or the vault passphrase.
+    """
+    fp = host_key_fingerprint(key)
+    pinned = (pinned or "").strip()
+    if pinned:
+        if not pinned.startswith("SHA256:"):
+            raise HostKeyError(f"host_key_fingerprint must look like 'SHA256:...', got {pinned!r}")
+        if not hmac.compare_digest(fp, pinned):
+            raise HostKeyError(
+                f"HOST KEY MISMATCH for {host}:{port}: server presented {fp}, pinned {pinned}. "
+                "Do not continue on this network."
+            )
+        return fp
+    if known_hosts is not None and known_hosts.is_file():
+        import paramiko
+
+        entry = paramiko.HostKeys(str(known_hosts)).lookup(host if port == 22 else f"[{host}]:{port}")
+        if entry:
+            recorded = entry.get(key.get_name())
+            if recorded is not None and recorded.asbytes() == key.asbytes():
+                return fp
+            raise HostKeyError(
+                f"HOST KEY MISMATCH for {host}:{port}: server presented {key.get_name()} {fp}, which is "
+                f"not the key recorded in {known_hosts}. Do not continue on this network."
+            )
+    raise HostKeyError(
+        f"Unknown host key for {host}:{port} ({key.get_name()} {fp}). Confirm it on the server console "
+        "with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`, then set host_key_fingerprint in "
+        "fortress.toml (or add it to known_hosts)."
+    )
+
+
+def _prompt_handler(title: str, instructions: str, prompts):
+    """Keyboard-interactive (PAM TOTP): every answer is typed by the user, nothing is stored."""
+    if title.strip():
+        print(title.strip())
+    if instructions.strip():
+        print(instructions.strip())
+    answers = []
+    for text, echo in prompts:
+        label = text if text.strip() else "Verification code: "
+        answers.append(input(label) if echo else getpass.getpass(label))
+    return answers
+
+
+def _agent_keys(use_agent: bool) -> list:
+    if not use_agent:
+        return []
+    try:
+        import paramiko
+
+        return list(paramiko.Agent().get_keys())
+    except Exception:
+        return []
+
+
+def _file_key(path: str):
+    import paramiko
+
+    try:
+        return paramiko.PKey.from_path(path)
+    except paramiko.PasswordRequiredException:
+        return paramiko.PKey.from_path(path, passphrase=getpass.getpass(f"Passphrase for {path}: ").encode())
+
+
+def open_ssh(ssh_cfg: dict):
+    """Connect, verify the host key, then authenticate with agent/file key plus typed TOTP."""
+    import paramiko
+
+    t = paramiko.Transport((ssh_cfg["host"], ssh_cfg["port"]))
+    try:
+        t.start_client(timeout=20)
+        verify_host_key(ssh_cfg["host"], ssh_cfg["port"], t.get_remote_server_key(),
+                        ssh_cfg["known_hosts"], ssh_cfg["host_key_fingerprint"])
+        user = ssh_cfg["user"]
+        remaining = None
+        candidates = _agent_keys(ssh_cfg["use_agent"])
+        if ssh_cfg["key_file"]:
+            candidates.append(None)  # loaded lazily so its passphrase is only asked if needed
+        for key in candidates:
+            try:
+                remaining = t.auth_publickey(user, key if key is not None else _file_key(ssh_cfg["key_file"]))
+                break
+            except paramiko.AuthenticationException:
+                continue
+        if remaining is None:
+            raise RuntimeError("No SSH key was accepted. Load your key into ssh-agent or set key_file.")
+        if not t.is_authenticated():
+            if "keyboard-interactive" not in remaining:
+                raise RuntimeError(f"Server asks for unsupported second factor: {remaining}")
+            t.auth_interactive(user, _prompt_handler)
+        if not t.is_authenticated():
+            raise RuntimeError("SSH authentication failed")
+        return t
+    except Exception:
+        t.close()
+        raise
+
+
+def build_remote_command(sub: str) -> str:
+    head, _, device = sub.partition(" ")
+    if sub not in REMOTE_COMMANDS and not (head == "client-params" and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,19}", device)):
+        raise ValueError(f"unsupported remote command {sub!r}")
+    return f"sudo -n {FORTRESSCTL} {sub}"
+
+
+def run_fortressctl(ssh_cfg: dict, sub: str, stdin_secret: str | None = None) -> str:
+    t = open_ssh(ssh_cfg)
+    try:
+        ch = t.open_session()
+        ch.exec_command(build_remote_command(sub))
+        if stdin_secret is not None:
+            ch.sendall((stdin_secret + "\n").encode("utf-8"))  # S4: secrets only on stdin
+        ch.shutdown_write()
+        out = ch.makefile("rb", -1).read().decode("utf-8")
+        err = ch.makefile_stderr("rb", -1).read().decode("utf-8")
+        rc = ch.recv_exit_status()
+        if rc != 0:
+            hint = " (is the fortressctl sudoers rule installed?)" if "password is required" in err else ""
+            raise RuntimeError(f"fortressctl {sub} failed ({rc}){hint}: {err.strip()}")
+        return out
+    finally:
+        t.close()
+
+
+UNLOCK_REMOTE_CMD = build_remote_command("unlock")
+
+
+# --------------------------------------------------------------------------- locked server, VPN on
+
+INSTALLED_CLIENT = pathlib.Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "SovereignFortress" / "fortress.ps1"
+
+
+def local_vpn_mode(program_data: pathlib.Path = DEFAULT_PROGRAM_DATA) -> str:
+    """This PC's Fortress mode ("" when the Windows client is not installed). mode.txt is
+    admin-only, so a normal user reads the client's public status file."""
+    try:
+        return str(json.loads((program_data / "public" / "status.json").read_text(encoding="utf-8-sig"))
+                   .get("mode", "")).strip().lower()
+    except (OSError, ValueError, AttributeError):
+        pass
+    try:
+        return (program_data / "mode.txt").read_text(encoding="utf-8").strip().lower()
+    except OSError:
+        return ""
+
+
+def server_reachable(host: str, port: int, timeout: float = 8.0) -> bool:
+    import socket
+
+    try:
+        socket.create_connection((host, port), timeout=timeout).close()
+        return True
+    except OSError:
+        return False
+
+
+def set_local_vpn_mode(mode: str) -> int:
+    import subprocess
+
+    return subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                           str(INSTALLED_CLIENT), mode], check=False).returncode
+
+
+def with_server_reachable(ssh_cfg: dict, action, mode_reader=local_vpn_mode, reach=server_reachable,
+                          set_mode=set_local_vpn_mode):
+    """B2: after a server reboot the vault is locked, so the tunnel and Fortress DNS are down; in
+    Full and DNS-only mode this PC's DNS goes through the server, so a server name does not
+    resolve. If the server cannot be reached while this PC's VPN is on, the VPN is turned off for
+    `action` and back to the same mode afterwards, so the kill-switch choice holds."""
+    mode = mode_reader()
+    if mode in ("", "off") or reach(ssh_cfg["host"], ssh_cfg["port"]):
+        return action()
+    print(f"The server cannot be reached while this PC's VPN is on ({mode}); it is probably locked "
+          "after a restart, and this PC's DNS goes through it. Turning the VPN off for this step...",
+          file=sys.stderr)
+    if set_mode("off") != 0:
+        raise RuntimeError("Could not turn this PC's VPN off; run 'fortress.ps1 off' and try again.")
+    try:
+        return action()
+    finally:
+        print(f"Turning this PC's VPN back on ({mode})...", file=sys.stderr)
+        if set_mode(mode) != 0:
+            print(f"Could not turn the VPN back on; run 'fortress.ps1 {mode}'.", file=sys.stderr)
+
+
+# --------------------------------------------------------------------------- vault passphrase
+
+def _keyring():
+    import keyring
+
+    return keyring
+
+
+def get_vault_passphrase(service: str) -> str:
+    try:
+        pw = _keyring().get_password(service, KEYRING_USER)
+    except Exception:
+        pw = None
+    return pw or getpass.getpass("Vault passphrase: ")
+
+
+def cmd_vault_pass(args: argparse.Namespace, cfg_vault: dict) -> int:
+    service = cfg_vault["keyring_service"]
+    kr = _keyring()
+    if args.action == "set":
+        pw = getpass.getpass("Vault passphrase: ")
+        if not pw or pw != getpass.getpass("Repeat: "):
+            print("Passphrases empty or different; nothing stored.", file=sys.stderr)
+            return 1
+        kr.set_password(service, KEYRING_USER, pw)
+    elif args.action == "import":
+        src = pathlib.Path(args.file)
+        pw = src.read_text(encoding="utf-8").strip()
+        if not pw:
+            print(f"{src} is empty", file=sys.stderr)
+            return 1
+        kr.set_password(service, KEYRING_USER, pw)
+        print(f"Stored. {src} still holds the passphrase in plain text; delete it once unlock-vps works.")
+    else:
+        try:
+            kr.delete_password(service, KEYRING_USER)
+        except Exception:
+            pass
+    print(f"Keyring entry '{service}/{KEYRING_USER}': {args.action} done.")
+    return 0
+
+
+# --------------------------------------------------------------------------- params + staging
+
+def _tls_context() -> ssl.SSLContext:
+    try:
+        import certifi
+
+        return ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        return ssl.create_default_context()
+
+
+def fetch_params_https(url: str) -> dict:
+    req = urllib.request.Request(url, headers={"User-Agent": "SovereignFortress/3"})
+    with urllib.request.urlopen(req, context=_tls_context(), timeout=15) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def fetch_verified(url: str, sha256: str, attempts: int = 4) -> bytes:
+    """Download with retries; return the bytes only if they match the pinned SHA-256."""
+    last: Exception | None = None
+    for _ in range(attempts):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "SovereignFortress/3"})
+            with urllib.request.urlopen(req, context=_tls_context(), timeout=300) as r:
+                blob = r.read()
+            break
+        except (OSError, http.client.HTTPException) as e:  # flaky links: retry, never skip the check
+            last = e
+    else:
+        raise RuntimeError(f"Download failed after {attempts} attempts: {url}: {last}")
+    digest = hashlib.sha256(blob).hexdigest()
+    if not hmac.compare_digest(digest, sha256):
+        raise RuntimeError(f"SHA-256 mismatch for {url}: expected={sha256} actual={digest}")
+    return blob
+
+
+TRAFFIC_DNS_PATHS = ("direct", "tunnel")
+
+
+def load_traffic_settings(cfg_path: pathlib.Path) -> dict:
+    """F4 [client.traffic] from fortress.toml (optional; defaults when the file is absent).
+    dns_path: direct (DNS leaves from this device's own connection). 'tunnel' sends it through
+    the VPN to the same resolver and needs per-device VPN logins, which arrive with P8.
+    dns_bypass_processes: replaces the 'processes' list in doh-providers.json."""
+    settings = {"dns_path": "direct", "dns_bypass_processes": None}
+    if not cfg_path.is_file():
+        return settings
+    data = _toml_loads(cfg_path.read_text(encoding="utf-8"))
+    _reject_secrets(data)
+    t = data.get("client", {}).get("traffic", {})
+    path = str(t.get("dns_path", "direct"))
+    if path not in TRAFFIC_DNS_PATHS:
+        raise ConfigError(f"[client.traffic] dns_path must be one of {TRAFFIC_DNS_PATHS}")
+    procs = t.get("dns_bypass_processes")
+    if procs is not None:
+        if not isinstance(procs, list) or not procs or not all(
+                isinstance(p, str) and re.fullmatch(r"[A-Za-z0-9._ -]{1,64}\.exe", p) for p in procs):
+            raise ConfigError("[client.traffic] dns_bypass_processes must be a non-empty list of names like 'YogaDNS.exe'")
+    settings.update(dns_path=path, dns_bypass_processes=procs)
+    return settings
+
+
+# P1: helpers for one particular PC are the owner's own files (never part of Fortress):
+# <config folder>\hooks\<name>.ps1, turned on with <name> = true under [client.hooks].
+HOOK_NAME_RE = re.compile(r"[a-z][a-z0-9_]{0,31}")
+# F7: what the profiles' "proxy" group starts with (fortress.ps1 protocol <name> changes it).
+PROTOCOL_CHOICES = ("auto", "stealth", "vless-reality", "hy2-std", "tuic-v5", "ss2022", "hy2-sal", "cdn-vmess")
+
+
+def load_protocol_setting(cfg_path: pathlib.Path) -> str:
+    """F7 [client] protocol: auto (default), stealth, or one protocol by name."""
+    if not cfg_path.is_file():
+        return "auto"
+    data = _toml_loads(cfg_path.read_text(encoding="utf-8"))
+    choice = str(data.get("client", {}).get("protocol", "auto"))
+    if choice not in PROTOCOL_CHOICES:
+        raise ConfigError(f"[client] protocol must be one of {', '.join(PROTOCOL_CHOICES)}")
+    return choice
+
+
+def load_start_on_boot(cfg_path: pathlib.Path) -> bool:
+    """F9 [client] start_on_boot: Windows starts the last chosen mode at boot (default true)."""
+    if not cfg_path.is_file():
+        return True
+    value = _toml_loads(cfg_path.read_text(encoding="utf-8")).get("client", {}).get("start_on_boot", True)
+    if not isinstance(value, bool):
+        raise ConfigError("[client] start_on_boot must be true or false")
+    return value
+
+
+def effective_protocol(choice: str, params: dict) -> str:
+    """A choice the profile really has (the backup route only while the server has it on)."""
+    if choice not in PROTOCOL_CHOICES or (choice == "cdn-vmess" and not params.get("cdn_host")):
+        return "auto"
+    return choice
+
+
+def hooks_dir_for(cfg_path: pathlib.Path) -> pathlib.Path:
+    """Where the owner's own hook files live: next to fortress.toml, never in the repository."""
+    return cfg_path.parent / "hooks"
+
+
+def load_hook_settings(cfg_path: pathlib.Path) -> dict:
+    """P1 [client.hooks]: <name> = true runs the owner's <config folder>/hooks/<name>.ps1."""
+    if not cfg_path.is_file():
+        return {}
+    data = _toml_loads(cfg_path.read_text(encoding="utf-8"))
+    hooks: dict = {}
+    for k, v in data.get("client", {}).get("hooks", {}).items():
+        if not HOOK_NAME_RE.fullmatch(str(k)):
+            raise ConfigError(f"[client.hooks] {k!r}: a hook name is lowercase letters, digits and _")
+        if not isinstance(v, bool):
+            raise ConfigError(f"[client.hooks] {k} must be true or false")
+        if v and not (hooks_dir_for(cfg_path) / f"{k}.ps1").is_file():
+            raise ConfigError(f"[client.hooks] {k} = true, but {hooks_dir_for(cfg_path) / (k + '.ps1')} does not exist")
+        hooks[k] = v
+    return hooks
+
+
+def stage_client_files(stage_dir: pathlib.Path, params: dict | None = None,
+                       traffic: dict | None = None, hooks: dict | None = None, protocol: str = "auto",
+                       start_on_boot: bool = True, hooks_dir: pathlib.Path | None = None) -> None:
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    # P11: what is staged, as "<version> <sha256>" per binary, so a new pin is re-downloaded.
+    stamp_path = stage_dir / ".pins.json"
+    try:
+        stamps = json.loads(stamp_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        stamps = {}
+
+    def fresh(name: str, files: list[str], ver: str, sha: str) -> bool:
+        return all((stage_dir / f).exists() for f in files) and stamps.get(name) == f"{ver} {sha}"
+
+    if not fresh("sing-box", ["sing-box.exe"], SINGBOX_WIN_VER, SINGBOX_WIN_ZIP_SHA256):
+        print(f"Downloading sing-box v{SINGBOX_WIN_VER} Windows amd64 release...")
+        blob = fetch_verified(SINGBOX_WIN_URL, SINGBOX_WIN_ZIP_SHA256)
+        with zipfile.ZipFile(io.BytesIO(blob)) as zf:
+            for member in zf.namelist():
+                bn = os.path.basename(member)
+                if bn in ("sing-box.exe", "libcronet.dll"):
+                    with zf.open(member) as src, open(stage_dir / bn, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+        stamps["sing-box"] = f"{SINGBOX_WIN_VER} {SINGBOX_WIN_ZIP_SHA256}"
+        print("Verified SHA-256 and extracted sing-box.exe")
+
+    if not fresh("winsw", list(SERVICE_WRAPPERS), WINSW_VER, WINSW_SHA256):
+        print(f"Downloading WinSW v{WINSW_VER} (service wrapper)...")
+        blob = fetch_verified(WINSW_URL, WINSW_SHA256)
+        for w in SERVICE_WRAPPERS:
+            (stage_dir / w).write_bytes(blob)
+        stamps["winsw"] = f"{WINSW_VER} {WINSW_SHA256}"
+        print("Verified SHA-256 and staged the service wrappers")
+
+    if not fresh("wstunnel", ["wstunnel.exe"], WSTUNNEL_WIN_VER, WSTUNNEL_WIN_SHA256):
+        print(f"Downloading wstunnel v{WSTUNNEL_WIN_VER} Windows amd64 client...")
+        blob = fetch_verified(WSTUNNEL_WIN_URL, WSTUNNEL_WIN_SHA256)
+        with tarfile.open(fileobj=io.BytesIO(blob)) as tf:
+            member = next(m for m in tf.getmembers() if m.isfile() and os.path.basename(m.name) == "wstunnel.exe")
+            with tf.extractfile(member) as src, open(stage_dir / "wstunnel.exe", "wb") as dst:
+                shutil.copyfileobj(src, dst)
+        stamps["wstunnel"] = f"{WSTUNNEL_WIN_VER} {WSTUNNEL_WIN_SHA256}"
+        print("Verified SHA-256 and extracted wstunnel.exe")
+    stamp_path.write_text(json.dumps(stamps, indent=2), encoding="utf-8")
+
+    win_dir = ROOT / "client" / "windows"
+    for fname in ("fortress.ps1", "full.template.json", "traffic.template.json", "fortress_app.py"):   # F8: the window
+        shutil.copy2(win_dir / fname, stage_dir / fname)
+    load_doh_list()  # refuse to stage a malformed list
+    procs = (traffic or {}).get("dns_bypass_processes")
+    if procs:
+        data = json.loads(DOH_LIST.read_text(encoding="utf-8"))
+        data["processes"] = procs  # F4: the user's own list from fortress.toml [client.traffic]
+        (stage_dir / "doh-providers.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        load_doh_list(stage_dir / "doh-providers.json")
+    else:
+        shutil.copy2(DOH_LIST, stage_dir / "doh-providers.json")
+
+    # P1: the owner's enabled hook files (from their own folder) and the switches; 'fortress.ps1
+    # install' copies both. A hook turned off is not staged at all.
+    shutil.rmtree(stage_dir / "hooks", ignore_errors=True)
+    (stage_dir / "hooks").mkdir()
+    for name, on in sorted((hooks or {}).items()):
+        if on:
+            shutil.copy2((hooks_dir or hooks_dir_for(DEFAULT_CONFIG)) / f"{name}.ps1", stage_dir / "hooks" / f"{name}.ps1")
+    settings = {"hooks": dict(hooks or {}),
+                "traffic": {"dns_path": (traffic or {}).get("dns_path") or "direct"},  # F4
+                "protocol": protocol if protocol in PROTOCOL_CHOICES else "auto",       # F7
+                "start_on_boot": bool(start_on_boot)}                                    # F9
+    (stage_dir / "client-settings.json").write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+
+    if params is not None:
+        (stage_dir / "params.json").write_text(json.dumps(params, indent=2), encoding="utf-8")
+        if DEFAULT_PROGRAM_DATA.exists():
+            try:
+                (DEFAULT_PROGRAM_DATA / "params.json").write_text(json.dumps(params, indent=2), encoding="utf-8")
+                print(f"Updated {DEFAULT_PROGRAM_DATA / 'params.json'}")
+            except PermissionError:
+                print(f"Saved {stage_dir / 'params.json'} (an elevated 'fortress.ps1 install' copies it to ProgramData)")
+
+    print(f"Staged client binaries and templates in: {stage_dir}")
+
+
+DOH_LIST = ROOT / "client" / "common" / "doh-providers.json"
+
+
+def load_doh_list(path: pathlib.Path = DOH_LIST) -> dict:
+    """F2: DoH resolvers Full mode refuses (validated, so they can be spliced into JSON)."""
+    import ipaddress
+
+    data = json.loads(path.read_text(encoding="utf-8"))
+    domains = [d.strip().lower() for d in data.get("domains", []) if d.strip()]
+    nets = [n.strip() for n in data.get("ipv4", []) if n.strip()]
+    for d in domains:
+        if not re.fullmatch(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+", d):
+            raise ValueError(f"doh-providers.json: bad domain {d!r}")
+    for n in nets:
+        ipaddress.IPv4Network(n)  # raises on anything that is not an IPv4 network
+    if not domains or not nets:
+        raise ValueError("doh-providers.json needs at least one domain and one ipv4 entry")
+    # F4: DNS programs whose own traffic Traffic mode sends straight out (Windows process names).
+    procs = [p.strip() for p in data.get("processes", []) if p.strip()]
+    for p in procs:
+        if not re.fullmatch(r"[A-Za-z0-9._ -]{1,64}\.exe", p):
+            raise ValueError(f"doh-providers.json: bad process name {p!r}")
+    if not procs:
+        raise ValueError("doh-providers.json needs at least one entry in 'processes'")
+    return {"domains": domains, "ipv4": nets, "processes": procs}
+
+
+def expand_list_placeholders(txt: str, doh: dict, dns_server_routes: list[str] | None = None) -> str:
+    txt = txt.replace('"__DOH_DOMAINS__"', ", ".join(json.dumps(d) for d in doh["domains"]))
+    txt = txt.replace('"__DOH_IPS__"', ", ".join(json.dumps(n) for n in doh["ipv4"]))
+    txt = txt.replace('"__DNS_PROCESSES__"', ", ".join(json.dumps(p) for p in doh["processes"]))
+    # F4: this PC's own DNS servers as /32 TUN routes (only the Windows client knows them).
+    extra = "".join(f", {json.dumps(r)}" for r in (dns_server_routes or []))
+    return re.sub(r',\s*"__DNS_SERVER_ROUTES__"', extra, txt)
+
+
+CDN_TAG = "cdn-vmess"
+
+
+def cdn_outbound(params: dict) -> dict | None:
+    """F6: the backup route (VMess over WebSocket + TLS through the CDN relay), or None while the
+    server has it off. Same as the portal's cdn_outbound and fortress.ps1's Format-CdnOutbound."""
+    host, path = str(params.get("cdn_host") or ""), str(params.get("cdn_path") or "")
+    if not host:
+        return None
+    if not re.fullmatch(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+", host) \
+            or not re.fullmatch(r"/[A-Za-z0-9_-]{16,64}", path):
+        raise ConfigError("the server sent a malformed cdn_host or cdn_path")
+    return {
+        "type": "vmess", "tag": CDN_TAG, "server": host, "server_port": 443, "uuid": params["uuid"],
+        "security": "auto", "packet_encoding": "xudp",
+        "tls": {"enabled": True, "server_name": host, "alpn": ["http/1.1"],
+                "utls": {"enabled": True, "fingerprint": "chrome"}},
+        "transport": {"type": "ws", "path": path, "headers": {"Host": host}},
+    }
+
+
+def expand_cdn_placeholders(txt: str, params: dict) -> str:
+    """F6: the backup route as the last urltest member and its outbound, or neither."""
+    cdn = cdn_outbound(params)
+    if cdn is None:
+        return re.sub(r',\s*"__CDN_(MEMBER|OUTBOUND)__"', "", txt)
+    return txt.replace('"__CDN_MEMBER__"', json.dumps(CDN_TAG)).replace('"__CDN_OUTBOUND__"', json.dumps(cdn))
+
+
+def render_configs_local(params: dict, out_dir: pathlib.Path, dns_path: str = "direct",
+                         protocol: str = "auto", clash_secret: str = "") -> None:
+    """The Windows profiles as fortress.ps1 renders them (tests and `sync --render-dir`). The
+    clash_api secret is fortress.ps1's own at install; a throwaway one is used here."""
+    import secrets as _secrets
+
+    clash_secret = clash_secret or _secrets.token_hex(16)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    win_dir = ROOT / "client" / "windows"
+    doh = load_doh_list()
+    for mode in ("full", "traffic"):
+        p = dict(params)
+        if mode == "traffic" and dns_path == "tunnel":
+            # F4 tunnel variant: DNS goes through the VPN with the device's "-traffic" login (P8).
+            if not params.get("traffic_login"):
+                raise ConfigError("dns_path = 'tunnel' needs a server with per-device logins (P8)")
+            p.update(params["traffic_login"])
+        txt = (win_dir / f"{mode}.template.json").read_text(encoding="utf-8")
+        for k, v in _profile_replacements(p, "proxy" if mode == "traffic" and dns_path == "tunnel" else "direct").items():
+            txt = txt.replace(k, str(v))
+        txt = txt.replace("__DEFAULT_PROTOCOL__", effective_protocol(protocol, p))   # F7
+        txt = txt.replace("__CLASH_SECRET__", clash_secret)                          # F8
+        txt = expand_list_placeholders(txt, doh)
+        txt = expand_cdn_placeholders(txt, p)   # with the -traffic login's UUID in tunnel mode
+        (out_dir / f"{mode}.json").write_text(txt, encoding="utf-8")
+
+
+def _profile_replacements(params: dict, dns_outbound: str) -> dict:
+    return {
+        "__DNS_OUTBOUND__": dns_outbound,
+        "__SERVER_IPV4__": params["server_ipv4"],
+        "__DOMAIN__": params["domain"],
+        "__REALITY_SNI__": params["reality_sni"],
+        "__UUID__": params["uuid"],
+        "__REALITY_PUBLIC_KEY__": params["reality_public_key"],
+        "__REALITY_SHORT_ID__": params["reality_short_id"],
+        "__HY2_PASSWORD__": params["hy2_password"],
+        "__SALAMANDER_PASSWORD__": params["salamander_password"],
+        "__TUIC_PASSWORD__": params["tuic_password"],
+        "__SS2022_PASSWORD__": params["ss2022_password"],
+        "__DNS_VIP__": params.get("dns_vip") or "10.255.255.53",
+        # F3: AdGuard's DoT certificate is for the DNS name once the server has one.
+        "__DNS_TLS_NAME__": params.get("dns_domain") or params["domain"],
+    }
+
+
+# --------------------------------------------------------------------------- CLI
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="Sovereign Fortress client sync & stage")
+    ap.add_argument("--config", default=str(DEFAULT_CONFIG), help="fortress.toml path")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def legacy(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--keys-file", help=argparse.SUPPRESS)
+
+    p_stage = sub.add_parser("stage", help="Download/verify sing-box and stage client files")
+    p_stage.add_argument("--stage-dir", default=str(DEFAULT_STAGE))
+    p_stage.add_argument("--portal-url", default="", help="Optional: fetch params from /sub/<token>?format=params")
+    legacy(p_stage)
+
+    p_sync = sub.add_parser("sync", help="Fetch client params over SSH and stage them")
+    p_sync.add_argument("--stage-dir", default=str(DEFAULT_STAGE))
+    p_sync.add_argument("--render-dir", default="")
+    legacy(p_sync)
+
+    p_status = sub.add_parser("server-status", help="Show server service state")
+    legacy(p_status)
+
+    p_un = sub.add_parser("unlock-vps", help="Unseal the server vault after a reboot")
+    legacy(p_un)
+
+    sub.add_parser("admin-password-reset", help="New AdGuard admin password (S9), printed once")
+
+    p_vp = sub.add_parser("vault-pass", help="Manage the vault passphrase in the OS keyring")
+    p_vp.add_argument("action", choices=["set", "import", "forget"])
+    p_vp.add_argument("--file", default=str(LOCAL_DIR / "vault.pass"), help="for 'import'")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    cfg_path = pathlib.Path(args.config)
+    if getattr(args, "keys_file", None):
+        print(LEGACY_KEYS_FILE_MSG.format(cfg=cfg_path), file=sys.stderr)
+        return 2
+
+    if args.cmd == "stage":
+        try:
+            traffic, hooks = load_traffic_settings(cfg_path), load_hook_settings(cfg_path)
+            protocol, boot = load_protocol_setting(cfg_path), load_start_on_boot(cfg_path)
+        except ConfigError as e:
+            print(f"Config error: {e}", file=sys.stderr)
+            return 2
+        params = fetch_params_https(args.portal_url) if args.portal_url else None
+        stage_client_files(pathlib.Path(args.stage_dir), params, traffic, hooks, protocol, boot, hooks_dir_for(cfg_path))
+        return 0
+
+    try:
+        cfg = load_client_config(cfg_path)
+        traffic, hooks = load_traffic_settings(cfg_path), load_hook_settings(cfg_path)
+        protocol, boot = load_protocol_setting(cfg_path), load_start_on_boot(cfg_path)
+    except ConfigError as e:
+        print(f"Config error: {e}", file=sys.stderr)
+        return 2
+
+    if args.cmd == "vault-pass":
+        return cmd_vault_pass(args, cfg["vault"])
+    if args.cmd == "server-status":
+        print(with_server_reachable(cfg["ssh"], lambda: run_fortressctl(cfg["ssh"], "status")), end="")
+        return 0
+    if args.cmd in ("unlock-vps", "admin-password-reset"):
+        remote = "unlock" if args.cmd == "unlock-vps" else "admin-password reset"
+        passphrase = get_vault_passphrase(cfg["vault"]["keyring_service"])
+        out = with_server_reachable(cfg["ssh"], lambda: run_fortressctl(cfg["ssh"], remote, stdin_secret=passphrase))
+        print(out, end="")
+        return 0
+
+    params = json.loads(run_fortressctl(cfg["ssh"], f"client-params {cfg['device']}"))
+    stage_client_files(pathlib.Path(args.stage_dir), params, traffic, hooks, protocol, boot, hooks_dir_for(cfg_path))
+    if args.render_dir:
+        try:
+            render_configs_local(params, pathlib.Path(args.render_dir), traffic["dns_path"], protocol)
+        except ConfigError as e:
+            print(f"Config error: {e}", file=sys.stderr)
+            return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

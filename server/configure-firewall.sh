@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 the owner of this repository. All rights reserved.
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 -- see LICENSE and NOTICE.
+# No commercial or corporate use, redistribution or modification without written permission.
+# Sovereign Fortress firewall (B13): everything lives in its own chains, jumped to from the
+# built-in ones, so rules added by Docker or by hand survive a re-run. Idempotent; deploy.sh
+# runs it before the services start.
+#   filter: FORTRESS-IN (from INPUT), FORTRESS-FWD (from FORWARD); nat: FORTRESS-NAT (from
+#   POSTROUTING); IPv6: FORTRESS-IN6, FORTRESS-FWD6.
+# The INPUT/FORWARD policy is DROP: anything no rule accepts never reaches this host.
+#
+#   FORTRESS_DNS_VIP=10.255.255.53  DNS address of every tunnel (F1)
+#   FORTRESS_PUBLIC_DNS=1           DoT (TCP 853) and DoQ (UDP 853) on the VPS address (F3)
+#   FORTRESS_PUBLIC_DOH=1           AdGuard HTTPS: DoH over HTTP/2 + HTTP/3, login page (8445)
+#   FORTRESS_FW_NO_SAVE=1           do not persist (tests)
+# Plain DNS (53) and AdGuard's plain HTTP port (3001) are never opened.
+set -euo pipefail
+
+# Read to the end (no awk exit): an early-exiting reader can SIGPIPE `ip` under pipefail (141).
+WAN_IF="$(ip -4 route show default | awk 'NR == 1 {print $5}')"
+if [[ -z "$WAN_IF" ]]; then
+  echo "ERROR: Cannot detect default IPv4 WAN interface" >&2
+  exit 1
+fi
+DNS_VIP="${FORTRESS_DNS_VIP:-10.255.255.53}"
+if [[ ! "$DNS_VIP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+  echo "ERROR: FORTRESS_DNS_VIP '${DNS_VIP}' is not an IPv4 address" >&2
+  exit 1
+fi
+PUBLIC_DNS="${FORTRESS_PUBLIC_DNS:-0}"
+PUBLIC_DOH="${FORTRESS_PUBLIC_DOH:-0}"
+# TCP 443 also carries the F6 backup route (the CDN relay arrives there through the SNI router),
+# so it needs no port of its own.
+TCP_PORTS=(443 8443 8080 10443)            # VLESS-Reality / SNI router, portal, wstunnel, SS2022
+UDP_PORTS=(443 8443 9444 10443 51820)      # TUIC, Hysteria2, Salamander, SS2022, WireGuard
+[[ "$PUBLIC_DNS" == "1" ]] && { TCP_PORTS+=(853); UDP_PORTS+=(853); }
+[[ "$PUBLIC_DOH" == "1" ]] && { TCP_PORTS+=(8445); UDP_PORTS+=(8445); }
+
+# own_chain <iptables cmd> <table> <chain> <parent> : create or empty our chain, jump to it first.
+own_chain() {
+  local ipt="$1" table="$2" chain="$3" parent="$4"
+  "$ipt" -t "$table" -N "$chain" 2>/dev/null || "$ipt" -t "$table" -F "$chain"
+  # -C prints the matched rule with iptables-nft (Ubuntu 22.04+), so its output is discarded.
+  "$ipt" -t "$table" -C "$parent" -j "$chain" >/dev/null 2>&1 || "$ipt" -t "$table" -I "$parent" 1 -j "$chain"
+}
+
+# Before B13 this script owned INPUT, FORWARD and nat POSTROUTING outright (it flushed them on
+# every run), so on the first run with chains, every rule left there is an old copy of ours.
+# They are deleted one by one AFTER the jump to the new chain is in place: no gap for SSH.
+migrate_builtin() {
+  local ipt="$1" table="$2" parent="$3" chain="$4" spec rules
+  rules="$("$ipt" -t "$table" -S "$parent" | grep '^-A ' | grep -v -- "-j ${chain}\$" || true)"
+  while read -r spec; do
+    [[ -n "$spec" ]] || continue
+    # shellcheck disable=SC2086  # the rule spec is word-split on purpose, as iptables printed it
+    "$ipt" -t "$table" ${spec/-A /-D } || true
+  done <<<"$rules"
+}
+FIRST_RUN=0
+iptables -n -L FORTRESS-IN >/dev/null 2>&1 || FIRST_RUN=1
+
+echo "[1/3] IPv4 rules in FORTRESS-IN / FORTRESS-FWD / FORTRESS-NAT (WAN ${WAN_IF})..."
+own_chain iptables filter FORTRESS-IN INPUT
+iptables -A FORTRESS-IN -i lo -j ACCEPT
+iptables -A FORTRESS-IN -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+iptables -A FORTRESS-IN -m conntrack --ctstate INVALID -j DROP
+iptables -A FORTRESS-IN -p udp --sport 67 --dport 68 -j ACCEPT
+# SSH, rate-limited against brute force (the open session and 2FA are unaffected).
+iptables -A FORTRESS-IN -p tcp --dport 22 -m conntrack --ctstate NEW -m recent --set --name ssh --mask 255.255.255.255 --rsource
+iptables -A FORTRESS-IN -p tcp --dport 22 -m conntrack --ctstate NEW -m recent --update --seconds 60 --hitcount 12 --name ssh --mask 255.255.255.255 --rsource -j DROP
+iptables -A FORTRESS-IN -p tcp --dport 22 -j ACCEPT
+for p in "${TCP_PORTS[@]}"; do iptables -A FORTRESS-IN -p tcp --dport "$p" -j ACCEPT; done
+for p in "${UDP_PORTS[@]}"; do iptables -A FORTRESS-IN -p udp --dport "$p" -j ACCEPT; done
+# F1/B4: from wg0 only DNS/DoT/DoQ and AdGuard HTTPS (8445) on the DNS VIP, and ping.
+for proto in udp tcp; do
+  iptables -A FORTRESS-IN -i wg0 -s 10.8.0.0/24 -d "$DNS_VIP" -p "$proto" -m multiport --dports 53,853,8445 -j ACCEPT
+done
+iptables -A FORTRESS-IN -i wg0 -s 10.8.0.0/24 -p icmp -j ACCEPT
+iptables -A FORTRESS-IN -j RETURN   # anything else: other chains, then the DROP policy
+echo "  open TCP: ${TCP_PORTS[*]}   UDP: ${UDP_PORTS[*]}"
+
+# Restricted forwarding: peers reach the internet, never the VCN, metadata or private ranges.
+own_chain iptables filter FORTRESS-FWD FORWARD
+iptables -A FORTRESS-FWD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+iptables -A FORTRESS-FWD -i wg0 -o "$WAN_IF" -s 10.8.0.0/24 -d 10.0.0.0/8,127.0.0.0/8,169.254.0.0/16,172.16.0.0/12,192.168.0.0/16 -j REJECT
+iptables -A FORTRESS-FWD -i wg0 -o "$WAN_IF" -s 10.8.0.0/24 -j ACCEPT
+iptables -A FORTRESS-FWD -j RETURN
+own_chain iptables nat FORTRESS-NAT POSTROUTING
+iptables -t nat -A FORTRESS-NAT -s 10.8.0.0/24 -o "$WAN_IF" -j MASQUERADE
+
+if (( FIRST_RUN )); then
+  echo "  (first run with own chains: removing the old copies of our rules from the built-in chains)"
+  migrate_builtin iptables filter INPUT FORTRESS-IN
+  migrate_builtin iptables filter FORWARD FORTRESS-FWD
+  migrate_builtin iptables nat POSTROUTING FORTRESS-NAT
+fi
+iptables -P INPUT DROP
+iptables -P FORWARD DROP
+iptables -P OUTPUT ACCEPT
+
+# S8: never accept packets for 127.0.0.0/8 from non-loopback interfaces (wg0 included).
+sysctl -w net.ipv4.conf.all.route_localnet=0 >/dev/null
+sysctl -w net.ipv4.conf.default.route_localnet=0 >/dev/null
+
+echo "[2/3] IPv6: drop all unsolicited WAN IPv6 (FORTRESS-IN6 / FORTRESS-FWD6)..."
+FIRST_RUN6=0
+ip6tables -n -L FORTRESS-IN6 >/dev/null 2>&1 || FIRST_RUN6=1
+own_chain ip6tables filter FORTRESS-IN6 INPUT
+ip6tables -A FORTRESS-IN6 -i lo -j ACCEPT
+ip6tables -A FORTRESS-IN6 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+ip6tables -A FORTRESS-IN6 -p ipv6-icmp -j ACCEPT
+ip6tables -A FORTRESS-IN6 -p udp --sport 547 --dport 546 -j ACCEPT
+ip6tables -A FORTRESS-IN6 -p tcp --dport 22 -j ACCEPT
+ip6tables -A FORTRESS-IN6 -j RETURN
+own_chain ip6tables filter FORTRESS-FWD6 FORWARD
+ip6tables -A FORTRESS-FWD6 -j RETURN
+if (( FIRST_RUN6 )); then
+  migrate_builtin ip6tables filter INPUT FORTRESS-IN6
+  migrate_builtin ip6tables filter FORWARD FORTRESS-FWD6
+fi
+ip6tables -P INPUT DROP
+ip6tables -P FORWARD DROP
+ip6tables -P OUTPUT ACCEPT
+
+echo "[3/3] Persisting firewall rules..."
+if [[ "${FORTRESS_FW_NO_SAVE:-0}" == "1" ]]; then
+  echo "  (not saved: FORTRESS_FW_NO_SAVE=1)"
+else
+  netfilter-persistent save >/dev/null
+fi

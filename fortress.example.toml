@@ -1,0 +1,213 @@
+# Copyright (c) 2026 the owner of this repository. All rights reserved.
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 -- see LICENSE and NOTICE.
+# No commercial or corporate use, redistribution or modification without written permission.
+# Sovereign Fortress v3 settings.
+#
+# Copy to fortress.toml (gitignored) and edit. Client tools read
+# %LOCALAPPDATA%\SovereignFortress\fortress.toml unless --config is given.
+#
+# Secrets never go in this file: no TOTP seeds, scratch codes, passwords, tokens or
+# passphrases. tools/fortress_sync.py refuses to load a file that contains one.
+
+[server]
+# SSH account allowed to run /opt/fortress/bin/fortressctl via sudo without a password.
+# deploy.sh does not read this file yet: pass it as FORTRESS_SSH_USER when deploying.
+ssh_user = "ubuntu"
+
+# No longer used by any client (Traffic mode leaves DNS to each device, so it needs no
+# resolver profile). Still accepted, empty by default, so older deploy commands keep working.
+# Never put someone else's profile here: its owner can read your DNS logs.
+nextdns_id = ""
+
+# Reality handshake target. No default: choose a TLS 1.3 + HTTP/2 site hosted near the
+# VPS (same provider or region if possible) with XTLS RealiTLScanner, then confirm it on the
+# VPS with server/check-reality-target.sh. deploy.sh takes it as its 4th argument and runs
+# the check. A self-hosted target (reality_target = "self", below) is planned.
+reality_sni = ""
+
+# DNS address every tunnel uses. AdGuard answers on it (port 53, DoT 853) from a dummy
+# interface on the VPS; WireGuard peers get it as their DNS. Must be private and must not
+# overlap the VPS subnet, the WireGuard pool 10.8.0.0/24 or the client TUN 172.19.0.0/30.
+# deploy.sh reads FORTRESS_DNS_VIP, not this file. Changing it needs every client re-synced.
+dns_vip = "10.255.255.53"
+
+# Where AdGuard sends the lookups it does not answer itself (from cache or a block list):
+#   "spread"    (default) each lookup goes, encrypted, to ONE of the `upstreams` below, so no
+#               single DNS service sees all your lookups. They only ever see the server's
+#               address, never your device's.
+#   "recursive" Unbound on the server asks each website's own DNS servers: no DNS service at
+#               all. About 40 MB more memory and slightly slower first visits; those questions
+#               leave the server unencrypted (as all recursive DNS does), each server seeing only
+#               the part of the name it needs.
+# deploy.sh reads FORTRESS_DNS_RESOLVER; leaving it unset keeps the stored choice.
+dns_resolver = "spread"
+
+# The DNS services for "spread", by name or address. Names: quad9 (Swiss non-profit, no
+# IP logs), mullvad (no logs), cloudflare (logs deleted within 25 h), controld (free, no logs on
+# the free plan) - each in its malware-blocking variant - and google, adguard, nextdns, dns4eu.
+# Addresses: https:// (DoH), tls:// (DoT), quic:// (DoQ), h3:// or sdns:// only; plain DNS is
+# refused. deploy.sh reads FORTRESS_DNS_UPSTREAMS (comma-separated); unset keeps the stored list.
+upstreams = ["quad9", "mullvad", "cloudflare", "controld"]
+
+# Let's Encrypt contact address. Empty (the default) registers without one: renewal
+# is automatic, you just get no expiry warning emails. deploy.sh reads FORTRESS_ACME_EMAIL
+# ("none" clears a stored one). Kept only in the encrypted vault and RAM.
+acme_email = ""
+
+# How the vault is unlocked after a reboot. deploy.sh reads FORTRESS_UNLOCK_MODE, not this file.
+#   manual  (default) services stay stopped until you run `sudo fortressctl unlock`
+#           or `python tools\fortress_sync.py unlock-vps`. Secrets never touch the disk.
+#   tpm     automatic; the passphrase is sealed to the VM's TPM2 with systemd-creds
+#           (only if `systemd-creds has-tpm2` succeeds on the VPS).
+#   keyfile automatic; the passphrase sits in /etc/fortress/vault.key (root 0400).
+#           Anyone with a disk snapshot can then unlock: this defeats the RAM-only goal.
+unlock_mode = "manual"
+
+# The DuckDNS updater (every 5 minutes) lets DuckDNS point your names at the address it
+# sees from the VPS, so they follow a changed public IP; Hysteria 2 and TUIC dial the name and
+# keep working, and `fortressctl status` warns that the other profiles need a re-deploy and
+# re-sync. false pins the names to the address given to deploy.sh (use it when the VPS reaches
+# the internet through a different address than clients use, e.g. a NAT gateway).
+# deploy.sh reads FORTRESS_DUCKDNS_FOLLOW_IP. Best of all, reserve the public IP (README).
+duckdns_follow_ip = true
+
+# The DNS provider Let's Encrypt proves your names with (DNS-01), as a lego provider code:
+# "duckdns" (default) or e.g. "cloudflare", "route53", "digitalocean" (list: go-acme.github.io/lego/dns).
+# With another provider: deploy.sh needs FORTRESS_DNS_PROVIDER every time and, once,
+# FORTRESS_DNS_PROVIDER_ENV=<file> holding the provider's credentials as KEY=VALUE lines
+# exactly as lego names them (e.g. CF_DNS_API_TOKEN=...), chmod 600; they are copied into
+# the vault. You keep the A records yourself: both names, and *.<dns name> for DoT ClientIDs.
+dns_provider = "duckdns"
+
+# ---- Fortress DNS on its own name, usable with or without the VPN --------------------
+# A name for AdGuard: DoH (HTTP/2 and HTTP/3), DoT and DoQ for registered devices, plus the
+# AdGuard login page. Either one label under the main name, e.g. "dns.example.duckdns.org"
+# (nothing to create: DuckDNS answers every name below yours), or a second DuckDNS name on the
+# same account, which can be shared with family without revealing the VPN name.
+# Empty (the default) keeps AdGuard VPN-only.
+# deploy.sh reads FORTRESS_DNS_DOMAIN, not this file; "off" switches it off again (that, like any
+# change of a stored name, needs FORTRESS_APPLY_SETTINGS=1). Re-sync every client afterwards.
+dns_domain = ""
+
+# Also serve DoH on TCP 443, which many campus and hotel networks allow when nothing else
+# works. An nginx SNI router then owns 443: the DNS name and its sub-names go to AdGuard,
+# every other name to VLESS-Reality (moved to 127.0.0.1:4443). nginx only reads the TLS
+# server name; it holds no certificate. deploy.sh reads FORTRESS_DOH_ON_443.
+doh_on_443 = true
+
+# Who can open the AdGuard login page (and use DoH) at https://<dns_domain>:8445:
+#   public    anyone, with the generated username and password; 5 wrong passwords block that
+#             address for 30 minutes. Reset it with `sudo fortressctl admin-password reset`.
+#   vpn-only  only through the VPN (https://10.255.255.53:8445). DoT/DoQ stay public; DoH,
+#             including DoH on 443, becomes VPN-only. AdGuard has no 2FA, so choose this if you
+#             rarely use the page. deploy.sh reads FORTRESS_ADMIN_ACCESS.
+admin_access = "public"
+
+# Reality handshake target. external = the borrowed site in reality_sni (today's behaviour).
+# "self" (a small decoy site on this server with its own certificate) is not built yet and is
+# refused. With external and doh_on_443 both on, deploy warns that a prober can see the DNS
+# name and the borrowed name answer on the same address. deploy.sh: FORTRESS_REALITY_TARGET.
+reality_target = "external"
+
+# DNSCrypt through dnsdist. Not built yet: only false is accepted. deploy.sh: FORTRESS_DNSCRYPT.
+dnscrypt_enabled = false
+
+# ---- Backup route through a CDN, for when the server's address is blocked ------------
+# Every other protocol dials this server's one IP address; a censor who blocks that address
+# blocks them all. The backup route goes to Amazon CloudFront instead (its Free plan; README
+# "Backup route through a CDN"), which carries it to this server's main name on TCP 443, where
+# the SNI router hands it to a VMess-over-WebSocket inbound. VMess is encrypted with each
+# device's own key, so the CDN sees your IP and how much you use it, not which sites. It is the
+# last member of every profile's automatic choice, picked only when the direct protocols fail.
+# Set it to the distribution's name, e.g. "d1234abcd.cloudfront.net". Empty (the default) =
+# off. No new cloud-firewall rule (TCP 443). Not Cloudflare: its terms (Self-Serve Subscription
+# Agreement 2.2.1(j)) forbid using its services for a VPN or similar proxy.
+# deploy.sh reads FORTRESS_CDN_HOST ("off" switches it off). Re-sync every client afterwards.
+cdn_host = ""
+
+# Devices that get their own ClientID. The public resolver answers only these (and the VPN).
+# Names: 1-20 of a-z, 0-9 and "-". deploy.sh adds names that are missing (FORTRESS_DEVICES,
+# comma-separated) and never removes one; remove with `sudo fortressctl device remove <name>`.
+# Each device's DoH/DoT/DoQ addresses: `sudo fortressctl device list` or the portal page.
+devices = ["pc", "phone"]
+
+[client]
+# Which device's logins this computer uses (each device has its own; see
+# `sudo fortressctl device list`). The server registers "pc" and "phone" by default.
+device = "pc"
+
+# Kill switch (off by default): while Full or Traffic mode is on, Windows Firewall lets
+# nothing out except through the tunnel, also when sing-box restarts. It is a command, not a
+# setting here: `fortress.ps1 killswitch on` / `off` (no admin needed). The choice is kept
+# across mode switches, reinstalls and reboots until you change it; `off` mode always works.
+
+# Which protocol the VPN uses (the profiles' "proxy" group). Read by `fortress_sync.py stage`
+# and `sync`; `fortress.ps1 protocol <name>` (or the Fortress window) changes it until the next
+# install. Phones pick in the sing-box app, or add &protocol=<name> to the portal link.
+#   "auto"     (default) the fastest protocol that works, checked every minute
+#   "stealth"  only the two that look like an ordinary HTTPS website: VLESS-Reality while it
+#              works, then cdn-vmess (the backup route, when cdn_host is set). Never the others,
+#              so on a network that blocks both there is no connection; use "auto" there.
+#   or one protocol only: "vless-reality", "hy2-std", "tuic-v5", "ss2022", "hy2-sal", or
+#   "cdn-vmess" (the backup route; only while the server has cdn_host set). A single protocol
+#   that gets blocked stays blocked, so "auto" or "stealth" is the safer choice.
+#   What each one is for: README, "Which protocol?" (also on the portal page and in the window).
+protocol = "auto"
+
+# Start the last chosen mode (Full, Traffic or DNS-only) when Windows starts, before anyone
+# logs in, and keep it working (the tunnel is restarted if it stops answering). Choosing Off
+# ends both, so another VPN or DNS tool can take over; the next mode you choose
+# becomes the start-up mode again. false = every boot starts with Fortress off.
+start_on_boot = true
+
+[client.ssh]
+# Server name or address used by tools/fortress_sync.py.
+host = "example.duckdns.org"
+user = "ubuntu"
+port = 22
+
+# Pinned server host key. Read it on the server console, not over the network:
+#   ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+# Empty = use known_hosts. An unknown or changed key always aborts before login.
+host_key_fingerprint = ""
+known_hosts = "~/.ssh/known_hosts"
+
+# Use keys loaded in ssh-agent (Windows: start the "OpenSSH Authentication Agent" service,
+# then `ssh-add <key>`). The TOTP code is always typed at the prompt.
+use_agent = true
+
+# Optional key file when not using an agent. Its passphrase is prompted, never stored.
+key_file = ""
+
+[client.traffic]
+# Traffic mode: all traffic goes through the VPN, but DNS is left exactly as it is without
+# the VPN (router or campus resolver, a manual address, Windows DoH, browser Secure DNS,
+# YogaDNS, dnscrypt-proxy, the NextDNS app, Android Private DNS) and reaches its resolver from
+# your own connection. Read by `fortress_sync.py stage`.
+#   dns_path = "direct"  (default) DNS leaves from this computer's own connection.
+#              "tunnel"  the same DNS to the same public resolvers goes through the VPN instead,
+#                        so the local network only sees VPN traffic; it reaches the resolver
+#                        from the server's address. LAN/campus resolvers (private addresses)
+#                        stay direct. Uses this device's "-traffic" login; needs a server
+#                        with per-device logins.
+dns_path = "direct"
+# DNS programs whose own traffic Traffic mode sends straight out (Windows process names).
+# Leave it out to use the list in client/common/doh-providers.json; that file also lists the
+# DoH resolvers (names and addresses) that Traffic mode sends direct and Full mode refuses.
+dns_bypass_processes = ["YogaDNS.exe", "dnscrypt-proxy.exe", "nextdns.exe", "AdGuardHome.exe"]
+
+[client.hooks]
+# Your own helpers for this PC (none ship with Fortress), for example one that pauses another VPN
+# app while Full mode runs. Each is a PowerShell file next to this config,
+# hooks\<name>.ps1, turned on here with <name> = true; it stays on your computer. It defines
+#   function Invoke-FortressHook([string]$Event)   # $Event: install, full or uninstall
+# and may define
+#   function Get-FortressHookAdapter { '<pattern>' }   # network adapters it takes care of
+# Whatever is set here, Fortress warns before Full/Traffic mode when another VPN adapter
+# (WireGuard, OpenVPN, Tailscale, ...) is up, and asks when you are at the keyboard.
+# my_helper = true
+
+[client.vault]
+# OS keyring entry (Windows Credential Manager) that holds the vault passphrase.
+# Set it once with: python tools\fortress_sync.py vault-pass set
+keyring_service = "sovereign-fortress"

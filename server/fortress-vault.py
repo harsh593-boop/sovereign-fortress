@@ -1,0 +1,1731 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 the owner of this repository. All rights reserved.
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 -- see LICENSE and NOTICE.
+# No commercial or corporate use, redistribution or modification without written permission.
+"""
+Sovereign Fortress RAM Runtime & Encrypted Vault Manager.
+
+- Keeps zero plaintext secrets on root disk (/).
+- Populates /mnt/fortress-ram (tmpfs) with secrets.json (root-only master copy), TLS cert/key,
+  and per-service files: sing-box.json, adguard/AdGuardHome.yaml, wg/wg0.conf, portal.json
+  (client-side parameters only). Ownership follows OWNERSHIP_PLAN (S10).
+- Seals secrets + ACME certs into AES-256-GCM encrypted /var/lib/fortress/vault.enc
+  and supports cold RAM purge (lock --purge-ram) + unlock.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import getpass
+import ipaddress
+import json
+import os
+import pathlib
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+
+try:
+    import grp
+    import pwd
+except ImportError:  # Windows unit tests
+    grp = None  # type: ignore[assignment]
+    pwd = None  # type: ignore[assignment]
+
+from cryptography.hazmat.backends import default_backend
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+
+RAM_DIR = pathlib.Path(os.environ.get("FORTRESS_RAM_DIR", "/mnt/fortress-ram"))
+VAULT_PATH = pathlib.Path(os.environ.get("FORTRESS_VAULT_PATH", "/var/lib/fortress/vault.enc"))
+TEMPLATE_DIR = pathlib.Path(os.environ.get("FORTRESS_TEMPLATE_DIR", "/opt/fortress/server"))
+BIN_DIR = pathlib.Path(os.environ.get("FORTRESS_BIN_DIR", "/opt/fortress/bin"))
+VAULT_MAGIC = b"SFVAULT2"
+
+
+def _run(cmd: list[str], stdin_data: str | None = None) -> str:
+    res = subprocess.run(cmd, input=stdin_data, text=True, capture_output=True, check=True)
+    return res.stdout.strip()
+
+
+# --------------------------------------------------------------------------- S10 file ownership
+# One system account per service. Each rendered file is readable only by the service that needs
+# it; the TLS key is shared through the fortress-tls group; the `fortress` group only lets the
+# services traverse /mnt/fortress-ram. The master secrets file is root-only.
+TRAVERSE_GROUP = "fortress"
+TLS_GROUP = "fortress-tls"
+SVC_DNS, SVC_SINGBOX, SVC_PORTAL, SVC_WSTUNNEL = "fortress-dns", "fortress-sb", "fortress-portal", "fortress-ws"
+SVC_NGINX = "fortress-ngx"
+SECRETS_FILE = "secrets.json"
+
+# Client-side parameters: everything a client needs, nothing that lets someone impersonate the
+# server (Reality / WireGuard server private keys) or log into AdGuard.
+CLIENT_KEYS = (
+    "version", "server_ipv4", "domain", "reality_sni", "nextdns_id", "uuid", "reality_public_key",
+    "reality_short_id", "hy2_password", "salamander_password", "tuic_password", "ss2022_password",
+    "wg_server_public_key", "wg_client_private_key", "wg_client_ip", "sub_token", "doh_token",
+    "portal_port", "doh_port", "wstunnel_port", "wstunnel_path_prefix", "dns_vip",
+    "dns_domain", "devices", "doh_on_443", "admin_access", "cdn_host", "cdn_path",
+)
+
+# F3: AdGuard on its own DuckDNS name with public DoH/DoT/DoQ for registered devices only.
+DEFAULT_DEVICES = ("pc", "phone")
+REALITY_TARGETS = ("external", "self")
+ADMIN_ACCESS = ("public", "vpn-only")
+WG_SUBNET = "10.8.0.0/24"
+NGINX_REALITY_PORT = 4443   # VLESS-Reality moves behind the SNI router when DoH is on 443
+# nginx connects to AdGuard from this loopback address. It is NOT in allowed_clients, so DoH
+# arriving through port 443 must carry a ClientID like any other public request.
+NGINX_SOURCE = "127.0.0.2"
+NGINX_CONF = "nginx/nginx.conf"
+UNBOUND_CONF = "unbound/unbound.conf"
+NGINX_STREAM_MODULE = "/usr/lib/nginx/modules/ngx_stream_module.so"  # Debian/Ubuntu libnginx-mod-stream
+# F6: the backup route for a blocked server address. A CDN (Amazon CloudFront) on `cdn_host`
+# takes the client's WebSocket and opens it again to this server's main name on TCP 443; the
+# SNI router hands that name to a VMess-over-WebSocket inbound here. VMess encrypts with the
+# device's own key, so the CDN sees only volume and timing, not which sites are visited.
+CDN_PORT = 4444
+CDN_INBOUND_TAG = "cdn-vmess-in"
+_CDN_PATH_RE = r"/[A-Za-z0-9_-]{16,64}"
+# Cloudflare's Self-Serve Subscription Agreement 2.2.1(j): you may not "use the Services to
+# provide a virtual private network or other similar proxy services" (free plans included).
+CLOUDFLARE_SUFFIXES = (".workers.dev", ".pages.dev", ".trycloudflare.com")
+
+
+def parse_bool(value, name: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    v = str(value).strip().lower()
+    if v in ("1", "true", "yes", "on"):
+        return True
+    if v in ("0", "false", "no", "off"):
+        return False
+    raise SystemExit(f"{name} must be true or false, not {value!r}")
+
+
+_DNS_LABEL = r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?"
+
+
+DEFAULT_DNS_PROVIDER = "duckdns"
+_PROVIDER_RE = r"[a-z0-9][a-z0-9.-]{1,40}"   # a lego DNS provider code: cloudflare, route53, ...
+_ENV_KEY_RE = r"[A-Z][A-Z0-9_]{1,63}"
+_FQDN_RE = rf"({_DNS_LABEL}\.)+[a-z]{{2,63}}"
+
+
+def validate_dns_provider(name: str) -> str:
+    name = (name or DEFAULT_DNS_PROVIDER).strip().lower()
+    if not re.fullmatch(_PROVIDER_RE, name):
+        raise SystemExit(f"dns_provider {name!r} is not a lego DNS provider code (e.g. duckdns, cloudflare)")
+    return name
+
+
+def read_provider_env(path: str) -> dict:
+    """P5: the DNS provider's credentials, KEY=VALUE lines as lego documents them (for example
+    CF_DNS_API_TOKEN=...). The file must be readable by its owner only; it is copied into the
+    vault, so it can be deleted afterwards."""
+    p = pathlib.Path(path)
+    if not p.is_file():
+        raise SystemExit(f"FORTRESS_DNS_PROVIDER_ENV: {path} does not exist")
+    if os.name == "posix" and p.stat().st_mode & 0o077:
+        raise SystemExit(f"{path} is readable by others; run: chmod 600 {path}")
+    env: dict = {}
+    for n, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, sep, value = line.partition("=")
+        key, value = key.strip(), value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]
+        if not sep or not re.fullmatch(_ENV_KEY_RE, key) or not value:
+            raise SystemExit(f"{path} line {n}: expected KEY=VALUE (KEY in capitals, as lego names it)")
+        env[key] = value
+    if not env:
+        raise SystemExit(f"{path} holds no KEY=VALUE lines")
+    return env
+
+
+def validate_main_domain(domain: str, provider: str = DEFAULT_DNS_PROVIDER) -> str:
+    d = domain.strip().lower()
+    pattern = _DNS_LABEL + r"\.duckdns\.org" if provider == "duckdns" else _FQDN_RE
+    if not re.fullmatch(pattern, d):
+        raise SystemExit(f"domain {domain!r} is not a DuckDNS name (set FORTRESS_DNS_PROVIDER for another DNS provider)"
+                         if provider == "duckdns" else f"domain {domain!r} is not a valid DNS name")
+    return d
+
+
+def validate_dns_domain(dns_domain: str, main_domain: str, provider: str = DEFAULT_DNS_PROVIDER) -> str:
+    """A second DuckDNS name (shareable without revealing the VPN name), or one label under the
+    VPN's own name, e.g. dns.<main>.duckdns.org: DuckDNS answers every name below <main> with
+    its address, so there is nothing extra to create or keep in sync. With another DNS
+    provider (P5) any name works; its A records (and *.<name> for DoT ClientIDs) are yours."""
+    d, main = dns_domain.strip().lower(), main_domain.strip().lower()
+    if d == main:
+        raise SystemExit("dns_domain must differ from the main domain (use e.g. dns.<main> or a second name)")
+    if provider != "duckdns":
+        if re.fullmatch(_FQDN_RE, d):
+            return d
+        raise SystemExit(f"dns_domain {dns_domain!r} is not a valid DNS name")
+    if re.fullmatch(_DNS_LABEL + r"\.duckdns\.org", d):
+        return d
+    if main.endswith(".duckdns.org") and re.fullmatch(_DNS_LABEL + r"\." + re.escape(main), d):
+        return d
+    raise SystemExit(f"dns_domain {dns_domain!r} must be a DuckDNS name like myname-dns.duckdns.org, "
+                     f"or one label under the main name like dns.{main}")
+
+
+def validate_acme_email(email: str) -> str:
+    e = email.strip()
+    if not re.fullmatch(r"[A-Za-z0-9._+-]{1,64}@[A-Za-z0-9.-]{1,190}\.[A-Za-z]{2,24}", e):
+        raise SystemExit(f"acme_email {email!r} is not an email address ('none' = register without one)")
+    return e
+
+
+def validate_device_name(name: str) -> str:
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,19}", name or ""):
+        raise SystemExit(f"device name {name!r}: use 1-20 lowercase letters, digits or '-'")
+    if name.endswith(TRAFFIC_SUFFIX):  # P8: reserved for each device's Traffic-mode twin login
+        raise SystemExit(f"device name {name!r}: names ending in '{TRAFFIC_SUFFIX}' are reserved")
+    return name
+
+
+def validate_client_id(cid: str) -> str:
+    # AdGuard ClientIDs: lowercase letters, digits and '-', at most 64 characters.
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", cid or ""):
+        raise SystemExit(f"malformed ClientID {cid!r}")
+    return cid
+
+
+def new_client_id(name: str) -> str:
+    """AdGuard ClientID: the device name plus 64 random bits. Knowing it is what lets a device
+    use the public resolver, so it is never derived from anything guessable."""
+    return f"{validate_device_name(name)}-{secrets.token_hex(8)}"
+
+
+def public_dns_enabled(sec: dict) -> bool:
+    return bool(sec.get("dns_domain"))
+
+
+def doh_on_443_active(sec: dict) -> bool:
+    # With a VPN-only admin page the HTTPS listener (DoH + UI) is VPN-only too, so no 443 route.
+    return (public_dns_enabled(sec) and parse_bool(sec.get("doh_on_443", True), "doh_on_443")
+            and sec.get("admin_access", "public") == "public")
+
+
+def validate_cdn_host(host: str, sec: dict | None = None) -> str:
+    """F6: the CDN name clients dial, e.g. a CloudFront distribution's <id>.cloudfront.net or a
+    name of your own served by the CDN. A name that resolves to this server would dial the
+    blocked address again, so the server's own names and DuckDNS names (which no CDN can
+    serve) are refused."""
+    h = host.strip().lower().rstrip(".")
+    if not re.fullmatch(_FQDN_RE, h):
+        raise SystemExit(f"cdn_host {host!r} is not a DNS name (your CDN's name, e.g. <id>.cloudfront.net)")
+    if h.endswith(".duckdns.org"):
+        raise SystemExit("cdn_host must be the CDN's name (for example <id>.cloudfront.net), not a "
+                         "DuckDNS name: DuckDNS points straight at the server")
+    own = {str((sec or {}).get(k) or "").lower() for k in ("domain", "dns_domain")} - {""}
+    if h in own:
+        raise SystemExit(f"cdn_host {h} is this server's own name; use the CDN relay's address")
+    return h
+
+
+def cdn_active(sec: dict) -> bool:
+    return bool(sec.get("cdn_host"))
+
+
+def nginx_wanted(sec: dict) -> bool:
+    """The SNI router owns TCP 443 for DoH on 443 (F3) and for the backup route (F6)."""
+    return doh_on_443_active(sec) or cdn_active(sec)
+
+
+def validate_feature_settings(sec: dict) -> None:
+    if sec.get("reality_target", "external") not in REALITY_TARGETS:
+        raise SystemExit(f"reality_target must be one of {REALITY_TARGETS}")
+    if sec.get("reality_target") == "self":
+        raise SystemExit("reality_target=self (self-hosted decoy site) is not built yet; keep 'external'")
+    if sec.get("admin_access", "public") not in ADMIN_ACCESS:
+        raise SystemExit(f"admin_access must be one of {ADMIN_ACCESS}")
+    if parse_bool(sec.get("dnscrypt_enabled", False), "dnscrypt_enabled"):
+        raise SystemExit("dnscrypt_enabled=true is not built yet; leave it false")
+    parse_bool(sec.get("doh_on_443", True), "doh_on_443")
+    parse_bool(sec.get("duckdns_follow_ip", True), "duckdns_follow_ip")
+    validate_dns_provider(sec.get("dns_provider", DEFAULT_DNS_PROVIDER))
+    if sec.get("cdn_host"):
+        validate_cdn_host(sec["cdn_host"], sec)
+
+
+def ensure_devices(sec: dict, names) -> list[str]:
+    """Give every named device a ClientID; existing ones keep theirs. Returns the new names."""
+    devices = dict(sec.get("devices") or {})
+    added = []
+    for name in names:
+        validate_device_name(name)
+        if name not in devices:
+            devices[name] = new_client_id(name)
+            added.append(name)
+    sec["devices"] = devices
+    return added
+
+
+# --------------------------------------------------------------------------- P8 per-device logins
+# Every device has its own VLESS/TUIC UUID, Hysteria 2 and TUIC passwords, SS-2022 user key
+# (multi-user, behind the server PSK), WireGuard peer, subscription token and portal page, plus
+# a second login set "<device>-traffic" for Traffic mode's dns_path = "tunnel" (F4): the server
+# lets that login's DNS out to the device's own resolver instead of answering it from AdGuard.
+LEGACY_DEVICE = "pc"
+TRAFFIC_SUFFIX = "-traffic"
+WG_SERVER_IP = "10.8.0.1"
+
+
+def _new_login() -> dict:
+    return {"uuid": str(uuid.uuid4()), "hy2_password": secrets.token_urlsafe(24),
+            "tuic_password": secrets.token_urlsafe(24),
+            "ss2022_key": base64.b64encode(secrets.token_bytes(32)).decode("ascii")}  # = sing-box rand --base64 32
+
+
+def _wg_keypair() -> tuple[str, str]:
+    """A WireGuard key pair (X25519, base64), the same as `wg genkey | wg pubkey`."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+
+    key = X25519PrivateKey.generate()
+    raw = serialization.Encoding.Raw
+    priv = key.private_bytes(raw, serialization.PrivateFormat.Raw, serialization.NoEncryption())
+    pub = key.public_key().public_bytes(raw, serialization.PublicFormat.Raw)
+    return base64.b64encode(priv).decode("ascii"), base64.b64encode(pub).decode("ascii")
+
+
+def _free_wg_ip(used: set) -> str:
+    for host in ipaddress.ip_network(WG_SUBNET).hosts():
+        if str(host) != WG_SERVER_IP and str(host) not in used:
+            return str(host)
+    raise SystemExit(f"The WireGuard pool {WG_SUBNET} is full; remove a device first")
+
+
+def ensure_device_logins(sec: dict) -> list[str]:
+    """Logins for every device in sec["devices"]; removed devices lose theirs. On the first run
+    (a deployment from before P8) the device 'pc', or the first one, inherits the logins every
+    client uses today (UUID, passwords, WireGuard key and 10.8.0.2, subscription token), so
+    nothing breaks; only SS-2022 needs a re-sync, as it becomes multi-user. Returns new names."""
+    names = sorted(sec.get("devices") or {})
+    logins = {n: v for n, v in (sec.get("device_logins") or {}).items() if n in names}
+    added = []
+    if not sec.get("device_logins") and names:
+        heir = LEGACY_DEVICE if LEGACY_DEVICE in names else names[0]
+        logins[heir] = {"uuid": sec["uuid"], "hy2_password": sec["hy2_password"],
+                        "tuic_password": sec["tuic_password"], "ss2022_key": _new_login()["ss2022_key"],
+                        "wg_private_key": sec["wg_client_private_key"], "wg_public_key": sec["wg_client_public_key"],
+                        "wg_ip": str(sec.get("wg_client_ip") or "10.8.0.2/24").split("/")[0],
+                        "sub_token": sec["sub_token"], "traffic": _new_login()}
+        added.append(heir)
+    used = {v["wg_ip"] for v in logins.values()}
+    for name in names:
+        if name in logins:
+            continue
+        priv, pub = _wg_keypair()
+        ip = _free_wg_ip(used)
+        used.add(ip)
+        logins[name] = {**_new_login(), "wg_private_key": priv, "wg_public_key": pub, "wg_ip": ip, "sub_token": "ft_sec_" + secrets.token_hex(16), "traffic": _new_login()}
+        added.append(name)
+    sec["device_logins"] = logins
+    return added
+
+
+# Which per-device login fields each rotation group renews (P8): since the server's users,
+# WireGuard peers and portal tokens come from device_logins, rotating only the shared keys
+# would leave every device's old credentials working.
+_DEVICE_ROTATION = {"uuid": ("uuid",), "hysteria2": ("hy2_password",), "tuic": ("tuic_password",),
+                    "shadowsocks": ("ss2022_key",), "wireguard": ("wg",), "tokens": ("sub_token",)}
+
+
+def rotate_device_logins(sec: dict, group: str) -> None:
+    fresh = _new_login
+    for login in (sec.get("device_logins") or {}).values():
+        for field in _DEVICE_ROTATION.get(group, ()):
+            if field == "wg":
+                login["wg_private_key"], login["wg_public_key"] = _wg_keypair()
+            elif field == "sub_token":
+                login["sub_token"] = "ft_sec_" + secrets.token_hex(16)
+            else:
+                login[field] = fresh()[field]
+                login["traffic"][field] = fresh()[field]
+
+
+def vpn_users(sec: dict) -> list[tuple[str, dict]]:
+    """(name, login) for every server-side user: each device and its "-traffic" twin."""
+    out = []
+    for name, login in sorted((sec.get("device_logins") or {}).items()):
+        out.append((name, login))
+        out.append((name + TRAFFIC_SUFFIX, login["traffic"]))
+    return out
+
+
+def default_device(sec: dict) -> str:
+    logins = sec.get("device_logins") or {}
+    if not logins:
+        raise SystemExit("No device logins yet; run `fortressctl unlock` or deploy.sh to create them")
+    return LEGACY_DEVICE if LEGACY_DEVICE in logins else sorted(logins)[0]
+
+
+def device_params(sec: dict, name: str) -> dict:
+    """What a client of device `name` needs, under the keys the profile renderers already use."""
+    logins = sec.get("device_logins") or {}
+    if name not in logins:
+        raise SystemExit(f"No device '{name}'")
+    lg, tr, psk = logins[name], logins[name]["traffic"], sec["ss2022_password"]
+    return {"device": name, "uuid": lg["uuid"], "hy2_password": lg["hy2_password"],
+            "tuic_password": lg["tuic_password"], "ss2022_password": f"{psk}:{lg['ss2022_key']}",
+            "wg_client_private_key": lg["wg_private_key"], "wg_client_ip": f"{lg['wg_ip']}/24",
+            "sub_token": lg["sub_token"],
+            "traffic_login": {"uuid": tr["uuid"], "hy2_password": tr["hy2_password"],
+                              "tuic_password": tr["tuic_password"], "ss2022_password": f"{psk}:{tr['ss2022_key']}"}}
+
+
+def device_endpoints(sec: dict, name: str) -> dict:
+    """What a device pastes into its OS, browser or router (F3 listener plan)."""
+    d, cid = sec["dns_domain"], sec["devices"][name]
+    out = {"doh": f"https://{d}:8445/dns-query/{cid}", "dot": f"{cid}.{d}", "doq": f"quic://{cid}.{d}"}
+    if doh_on_443_active(sec):
+        out["doh_443"] = f"https://{d}/dns-query/{cid}"
+    return out
+
+# F1: one DNS address, reachable from every tunnel, held by a dummy interface on the VPS.
+DEFAULT_DNS_VIP = "10.255.255.53"
+# Addresses the VIP must never collide with: the WireGuard pool and the client TUN network.
+RESERVED_NETS = ("10.8.0.0/24", "172.19.0.0/30")
+
+# B17: AdGuard talks to the internet only over encrypted DNS.
+# B17: ready-made encrypted DNS services, one DoH address each, so "spread" shares the lookups
+# per service. AdGuard blocks ads itself; where a service has a malware-blocking variant it is
+# used. Each service sees only the server's address, never a device's (no client subnet).
+UPSTREAM_PRESETS = {
+    "quad9": "https://dns.quad9.net/dns-query",                     # Swiss non-profit, no IP logs; malware
+    "mullvad": "https://base.dns.mullvad.net/dns-query",            # no logs; ads, trackers, malware
+    "cloudflare": "https://security.cloudflare-dns.com/dns-query",  # logs deleted within 25 h; malware
+    "controld": "https://freedns.controld.com/p1",                  # free, no logs on free plan; malware
+    "google": "https://dns.google/dns-query",                       # keeps some logs
+    "adguard": "https://unfiltered.adguard-dns.com/dns-query",
+    "nextdns": "https://dns.nextdns.io/dns-query",                  # anonymous use, no filtering
+    "dns4eu": "https://protective.joindns4.eu/dns-query",           # EU resolver; malware
+}
+DEFAULT_UPSTREAMS = ("quad9", "mullvad", "cloudflare", "controld")
+# The v3 default before presets: replaced by DEFAULT_UPSTREAMS on upgrade (a custom list stays).
+V3_FIRST_UPSTREAMS = (
+    "https://dns.quad9.net/dns-query",
+    "tls://dns.quad9.net",
+    "https://security.cloudflare-dns.com/dns-query",
+    "tls://security.cloudflare-dns.com",
+)
+ENCRYPTED_SCHEMES = ("https://", "tls://", "quic://", "h3://", "sdns://")
+DNS_RESOLVERS = ("spread", "recursive")
+UNBOUND_ADDR = "127.0.0.1:5335"   # the recursive resolver; loopback only, never in the firewall
+
+
+def validate_upstreams(upstreams) -> list[str]:
+    """Preset names (see UPSTREAM_PRESETS) or encrypted DNS addresses; plain DNS is refused."""
+    items = [u.strip() for u in (upstreams.split(",") if isinstance(upstreams, str) else upstreams) if u.strip()]
+    if not items:
+        raise SystemExit("upstreams: at least one encrypted DNS upstream is required")
+    for u in items:
+        if u.lower() in UPSTREAM_PRESETS:
+            continue
+        if not u.startswith(ENCRYPTED_SCHEMES) or not re.fullmatch(r"[A-Za-z0-9:/.\-_\[\]%{}=+~@]+", u):
+            raise SystemExit(f"upstream {u!r} refused: a preset ({', '.join(UPSTREAM_PRESETS)}) or encrypted "
+                             f"DNS ({', '.join(ENCRYPTED_SCHEMES)})")
+    return [u.lower() if u.lower() in UPSTREAM_PRESETS else u for u in items]
+
+
+def upstream_addresses(upstreams) -> list[str]:
+    """The DoH/DoT/DoQ addresses AdGuard gets, presets resolved; each listed once."""
+    out: list[str] = []
+    for u in validate_upstreams(upstreams):
+        addr = UPSTREAM_PRESETS.get(u, u)
+        if addr not in out:
+            out.append(addr)
+    return out
+
+
+def validate_dns_resolver(value: str) -> str:
+    v = (value or "spread").strip().lower()
+    if v not in DNS_RESOLVERS:
+        raise SystemExit(f"dns_resolver must be one of {', '.join(DNS_RESOLVERS)}")
+    return v
+
+
+def validate_dns_vip(vip: str, wan_cidr: str = "") -> str:
+    try:
+        ip = ipaddress.IPv4Address(vip)
+    except ValueError:
+        raise SystemExit(f"dns_vip {vip!r} is not an IPv4 address")
+    if not ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_unspecified:
+        raise SystemExit(f"dns_vip {vip} must be a private, routable address (e.g. {DEFAULT_DNS_VIP})")
+    nets = [ipaddress.ip_network(n) for n in RESERVED_NETS]
+    if wan_cidr:
+        nets.append(ipaddress.ip_interface(wan_cidr).network)
+    for net in nets:
+        if ip in net:
+            raise SystemExit(f"dns_vip {vip} overlaps {net}; choose an address outside it")
+    return vip
+
+# relative path -> (owner, group, mode)
+OWNERSHIP_PLAN: dict[str, tuple[str, str, int]] = {
+    ".": ("root", TRAVERSE_GROUP, 0o750),
+    SECRETS_FILE: ("root", "root", 0o600),
+    "sing-box.json": (SVC_SINGBOX, SVC_SINGBOX, 0o600),
+    "portal.json": (SVC_PORTAL, SVC_PORTAL, 0o600),
+    "adguard": (SVC_DNS, SVC_DNS, 0o700),
+    "adguard/AdGuardHome.yaml": (SVC_DNS, SVC_DNS, 0o600),
+    "tls": ("root", TLS_GROUP, 0o750),
+    "tls/*": ("root", TLS_GROUP, 0o640),
+    "lego": ("root", "root", 0o700),
+    "lego/*": ("root", "root", 0o600),
+    "wg": ("root", "root", 0o700),
+    "wg/wg0.conf": ("root", "root", 0o600),
+    "nginx": (SVC_NGINX, SVC_NGINX, 0o700),            # F3: SNI router for TCP 443 (no secrets)
+    NGINX_CONF: (SVC_NGINX, SVC_NGINX, 0o600),
+    "unbound": ("root", "root", 0o700),   # dns_resolver = recursive; read by Unbound as root
+    UNBOUND_CONF: ("root", "root", 0o600),  # before it drops to its own user
+    # Read by systemd (PID 1) through EnvironmentFile=, so it can stay root-only.
+    "wstunnel.env": ("root", "root", 0o600),
+    "acme.env": ("root", "root", 0o600),      # B1: renewal credentials
+    "dns-provider.env": ("root", "root", 0o600),  # P5: credentials of a non-DuckDNS DNS provider
+    ".vault-key": ("root", "root", 0o600),    # B1: unattended re-seal while unlocked
+    ".unlocked": ("root", "root", 0o600),     # B2: services start only when present
+}
+
+
+def client_params(sec: dict, device: str = "") -> dict:
+    """One device's client parameters (P8; default: 'pc' or the first device). Other devices'
+    ClientIDs are left out, so one device's page never shows another's."""
+    p = {k: sec.get(k, "") for k in CLIENT_KEYS}
+    p["doh_on_443"] = doh_on_443_active(sec)
+    p["admin_access"] = sec.get("admin_access", "public")
+    # F6: the backup route reaches clients only while it is on (empty = no such profile).
+    p["cdn_host"] = sec.get("cdn_host", "") if cdn_active(sec) else ""
+    p["cdn_path"] = sec.get("cdn_path", "") if cdn_active(sec) else ""
+    if sec.get("device_logins"):
+        name = device or default_device(sec)
+        p.update(device_params(sec, name))
+        p["devices"] = {name: sec["devices"][name]} if name in (sec.get("devices") or {}) else {}
+    else:
+        p["devices"] = dict(sec.get("devices") or {})
+    return p
+
+
+def portal_params(sec: dict) -> dict:
+    """portal.json: the default device's parameters plus every device's own set (P8), which the
+    portal picks by subscription token."""
+    p = client_params(sec)
+    if sec.get("device_logins"):
+        p["device_params"] = {n: {**device_params(sec, n), "devices": {n: sec["devices"][n]}}
+                              for n in sec["device_logins"]}
+    return p
+
+
+def plan_for(rel: str, is_dir: bool) -> tuple[str, str, int]:
+    """Owner, group and mode for a path relative to RAM_DIR. Unlisted paths are root-only."""
+    if rel in OWNERSHIP_PLAN:
+        return OWNERSHIP_PLAN[rel]
+    top = rel.split("/", 1)[0]
+    if is_dir and top in OWNERSHIP_PLAN:
+        return OWNERSHIP_PLAN[top]  # nested directories inherit their top-level directory's plan
+    if not is_dir and f"{top}/*" in OWNERSHIP_PLAN:
+        return OWNERSHIP_PLAN[f"{top}/*"]
+    return ("root", "root", 0o700 if is_dir else 0o600)
+
+
+def _place(path: pathlib.Path) -> None:
+    """chmod/chown `path` according to OWNERSHIP_PLAN (no-op ownership on Windows test hosts)."""
+    rel = "." if path == RAM_DIR else path.relative_to(RAM_DIR).as_posix()
+    owner, group, mode = plan_for(rel, path.is_dir())
+    if pwd is None or grp is None or os.geteuid() != 0:
+        os.chmod(path, mode)  # Windows test hosts and unprivileged renders: permission bits only
+        return
+    try:
+        uid, gid = pwd.getpwnam(owner).pw_uid, grp.getgrnam(group).gr_gid
+    except KeyError:
+        # v2 host where ram-runtime.sh has not created the per-service accounts yet: keep the v2
+        # layout (root:fortress, group-readable) so the running v2 services do not lose access.
+        try:
+            gid = grp.getgrnam(TRAVERSE_GROUP).gr_gid
+        except KeyError:
+            raise SystemExit(f"Service account {owner}/{group} missing; run server/ram-runtime.sh first")
+        print(f"WARNING: account {owner}/{group} missing; using legacy root:{TRAVERSE_GROUP} for {rel}",
+              file=sys.stderr)
+        uid = 0
+        mode |= 0o050 if path.is_dir() else 0o040
+    os.chown(path, uid, gid)
+    os.chmod(path, mode)
+
+
+def _write_placed(path: pathlib.Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)  # created 0600 root, so the file is never briefly over-exposed
+    _place(path)
+
+
+def read_passphrase(args: argparse.Namespace, confirm: bool = False) -> str:
+    """S4: the passphrase never travels on a command line.
+
+    --pass-stdin: one line from stdin (typed without echo when stdin is a terminal), so remote
+    callers can pipe it over the SSH channel. Otherwise FORTRESS_VAULT_PASS or an interactive prompt.
+    """
+    if getattr(args, "pass_file", ""):
+        pw = pathlib.Path(args.pass_file).read_text(encoding="utf-8").strip("\r\n")
+    elif getattr(args, "pass_stdin", False):
+        if sys.stdin.isatty():
+            pw = getpass.getpass("Vault passphrase: ")
+            if confirm and getpass.getpass("Repeat vault passphrase: ") != pw:
+                raise SystemExit("Passphrases do not match")
+        else:
+            pw = sys.stdin.readline().rstrip("\r\n")
+    else:
+        pw = os.environ.get("FORTRESS_VAULT_PASS") or getpass.getpass("Vault passphrase: ")
+    if not pw:
+        raise SystemExit("Refusing an empty vault passphrase")
+    return pw
+
+
+def _derive_key(passphrase: str, salt: bytes) -> bytes:
+    kdf = PBKDF2HMAC(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=salt,
+        iterations=600_000,
+        backend=default_backend(),
+    )
+    return kdf.derive(passphrase.encode("utf-8"))
+
+
+def seal_vault(bundle: dict, passphrase: str | None, out_path: pathlib.Path | None = None, *,
+               salt: bytes | None = None, key: bytes | None = None) -> tuple[bytes, bytes]:
+    """Encrypt `bundle` to out_path (default: VAULT_PATH, read at call time). Pass a passphrase
+    (fresh salt), or a salt+key pair taken from an earlier unseal so unattended jobs can
+    re-seal without the passphrase (B1). Every seal uses a fresh random nonce. Returns (salt, key)."""
+    out_path = out_path or VAULT_PATH
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if key is None:
+        if not passphrase:
+            raise ValueError("seal_vault needs a passphrase or a salt+key pair")
+        salt = os.urandom(16)
+        key = _derive_key(passphrase, salt)
+    assert salt is not None and len(salt) == 16 and len(key) == 32
+    nonce = os.urandom(12)
+    plaintext = json.dumps(bundle, sort_keys=True).encode("utf-8")
+    ct = AESGCM(key).encrypt(nonce, plaintext, VAULT_MAGIC)
+    tmp = out_path.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(VAULT_MAGIC + salt + nonce + ct)
+    tmp.replace(out_path)
+    return salt, key
+
+
+def unseal_vault_with_key(passphrase: str, in_path: pathlib.Path | None = None) -> tuple[dict, bytes, bytes]:
+    raw = (in_path or VAULT_PATH).read_bytes()
+    if len(raw) < len(VAULT_MAGIC) + 28 or raw[: len(VAULT_MAGIC)] != VAULT_MAGIC:
+        raise ValueError("Invalid vault header or corrupt file")
+    salt = raw[8:24]
+    nonce = raw[24:36]
+    ct = raw[36:]
+    key = _derive_key(passphrase, salt)
+    pt = AESGCM(key).decrypt(nonce, ct, VAULT_MAGIC)
+    return json.loads(pt.decode("utf-8")), salt, key
+
+
+def unseal_vault(passphrase: str, in_path: pathlib.Path | None = None) -> dict:
+    return unseal_vault_with_key(passphrase, in_path)[0]
+
+
+def _gen_reality() -> dict:
+    kp_out = _run([str(BIN_DIR / "sing-box"), "generate", "reality-keypair"])
+    m_priv = re.search(r"PrivateKey:\s*(\S+)", kp_out)
+    m_pub = re.search(r"PublicKey:\s*(\S+)", kp_out)
+    if not (m_priv and m_pub):
+        raise RuntimeError("Failed parsing sing-box reality-keypair output")
+    return {"reality_private_key": m_priv.group(1), "reality_public_key": m_pub.group(1),
+            "reality_short_id": secrets.token_hex(8)}
+
+
+def _gen_shadowsocks() -> dict:
+    return {"ss2022_password": _run([str(BIN_DIR / "sing-box"), "generate", "rand", "--base64", "32"])}
+
+
+def _gen_wireguard() -> dict:
+    srv = _run(["wg", "genkey"])
+    cli = _run(["wg", "genkey"])
+    return {"wg_server_private_key": srv, "wg_server_public_key": _run(["wg", "pubkey"], stdin_data=srv + "\n"),
+            "wg_client_private_key": cli, "wg_client_public_key": _run(["wg", "pubkey"], stdin_data=cli + "\n")}
+
+
+def new_cdn_path() -> str:
+    """F6: the secret WebSocket path of the backup route; the server answers no other path."""
+    return "/" + secrets.token_urlsafe(18)
+
+
+# B3: rotation is explicit and per group; everything else is reused on every deploy.
+ROTATION_GROUPS = {
+    "uuid": lambda: {"uuid": str(uuid.uuid4())},  # shared by VLESS and TUIC
+    "reality": _gen_reality,
+    "hysteria2": lambda: {"hy2_password": secrets.token_urlsafe(24),
+                          "salamander_password": secrets.token_urlsafe(24)},
+    "tuic": lambda: {"tuic_password": secrets.token_urlsafe(24)},
+    "shadowsocks": _gen_shadowsocks,
+    "wireguard": _gen_wireguard,
+    "tokens": lambda: {"sub_token": "ft_sec_" + secrets.token_hex(16), "doh_token": "doh_" + secrets.token_hex(12),
+                       "wstunnel_path_prefix": secrets.token_urlsafe(18), "cdn_path": new_cdn_path()},
+}
+SETTING_KEYS = ("domain", "server_ipv4", "reality_sni", "nextdns_id")
+
+
+def generate_secrets(domain: str, server_ipv4: str, reality_sni: str, nextdns_id: str = "") -> dict:
+    sec: dict = {"version": 3, "server_ipv4": server_ipv4, "domain": domain,
+                 "reality_sni": reality_sni, "nextdns_id": nextdns_id}
+    for gen in ROTATION_GROUPS.values():
+        sec.update(gen())
+    sec.update({"wg_client_ip": "10.8.0.2/24", "portal_port": 8443, "doh_port": 8445, "wstunnel_port": 8080,
+                "dns_vip": DEFAULT_DNS_VIP, "upstreams": list(DEFAULT_UPSTREAMS)})
+    return sec
+
+
+# --------------------------------------------------------------------------- v3 upgrade (rule 7)
+SECRETS_VERSION = 3
+ADMIN_BCRYPT_COST = 12
+
+
+def new_admin_password() -> str:
+    return secrets.token_urlsafe(24)  # 32 characters, ~192 bits
+
+
+def bcrypt_hash(password: str) -> str:
+    import bcrypt  # python3-bcrypt (apt); imported lazily so tooling without it still loads
+
+    return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt(rounds=ADMIN_BCRYPT_COST)).decode("ascii")
+
+
+def set_admin_password(sec: dict) -> None:
+    """S9: (re)generate the AdGuard admin password. Only the bcrypt hash is stored; the
+    plaintext is printed once, here, and never written anywhere."""
+    user = sec.get("adguard_admin_user") or ("fortress-" + secrets.token_hex(3))
+    password = new_admin_password()
+    sec["adguard_admin_user"] = user
+    sec["adguard_admin_bcrypt"] = bcrypt_hash(password)
+    print("=" * 64)
+    print("AdGuard Home admin login (shown once; reset with `fortressctl admin-password reset`):")
+    print(f"  user:     {user}")
+    print(f"  password: {password}")
+    print("=" * 64)
+
+
+def upgrade_secrets(sec: dict) -> bool:
+    """Bring older secrets up to the current version. Only adds fields: every existing key,
+    password and token is preserved, so v2 clients keep working. Returns True if changed."""
+    changed = False
+    if not (sec.get("adguard_admin_user") and sec.get("adguard_admin_bcrypt")):
+        set_admin_password(sec)
+        changed = True
+    if not sec.get("wstunnel_path_prefix"):
+        # S12: secret WebSocket upgrade path; the server rejects any other path.
+        sec["wstunnel_path_prefix"] = secrets.token_urlsafe(18)
+        changed = True
+    if not re.fullmatch(_CDN_PATH_RE, str(sec.get("cdn_path") or "")):
+        sec["cdn_path"] = new_cdn_path()  # F6: ready before the backup route is first switched on
+        changed = True
+    if not sec.get("dns_vip"):
+        sec["dns_vip"] = DEFAULT_DNS_VIP  # F1
+        changed = True
+    if not sec.get("upstreams") or tuple(sec["upstreams"]) == V3_FIRST_UPSTREAMS:
+        sec["upstreams"] = list(DEFAULT_UPSTREAMS)  # B17; the first v3 default becomes the presets
+        changed = True
+    if sec.get("acme_email") == f"admin@{sec.get('domain', '')}":
+        sec["acme_email"] = ""  # P14: that address was invented by v2 and never received mail
+        changed = True
+    if not sec.get("devices"):
+        ensure_devices(sec, DEFAULT_DEVICES)
+        changed = True
+    if not sec.get("device_logins") or set(sec["device_logins"]) != set(sec["devices"]):
+        ensure_device_logins(sec)  # P8; the first run keeps today's logins for 'pc'
+        changed = True
+    if int(sec.get("version", 2)) < SECRETS_VERSION:
+        sec["version"] = SECRETS_VERSION
+        changed = True
+    return changed
+
+
+def _collect_tls_tree() -> dict[str, str]:
+    out: dict[str, str] = {}
+    for sub in ("tls", "lego"):
+        base = RAM_DIR / sub
+        if base.exists():
+            for p in base.rglob("*"):
+                if p.is_file():
+                    rel = p.relative_to(RAM_DIR).as_posix()
+                    out[rel] = base64.b64encode(p.read_bytes()).decode("ascii")
+    return out
+
+
+def _restore_tls_tree(files: dict[str, str]) -> None:
+    root = RAM_DIR.resolve()
+    for rel, b64 in files.items():
+        target = (RAM_DIR / rel).resolve()
+        if root not in target.parents or rel.split("/", 1)[0] not in ("tls", "lego"):
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(base64.b64decode(b64))
+        _place(target)
+    for sub in ("tls", "lego"):
+        base = RAM_DIR / sub
+        if base.exists():
+            for d in [base, *[p for p in base.rglob("*") if p.is_dir()]]:
+                _place(d)
+
+
+def _yaml_list(key: str, items: list[str], indent: int = 2) -> str:
+    pad = " " * indent
+    for item in items:
+        if not re.fullmatch(r"[A-Za-z0-9.:/-]+", item):
+            raise SystemExit(f"Refusing unsafe characters in AdGuard {key}: {item!r}")
+    if not items:
+        return f"{pad}{key}: []"
+    return f"{pad}{key}:\n" + "\n".join(f"{pad}  - {i}" for i in items)
+
+
+def adguard_settings(sec: dict) -> dict:
+    """AdGuard listener values. Without dns_domain: internal only (loopback + VIP), as in
+    Phase 3. With it (F3): DoT/DoQ on the VPS address, HTTPS (DoH + login page) on 8445, and
+    only the internal addresses plus registered ClientIDs get answers."""
+    vip = validate_dns_vip(sec.get("dns_vip") or DEFAULT_DNS_VIP)
+    tls_dir = (RAM_DIR / "tls").as_posix()
+    out = {"http_address": "127.0.0.1:3001", "bind_hosts": ["127.0.0.1", vip],
+           "ratelimit_whitelist": ["127.0.0.1", vip], "allowed_clients": [],
+           "server_name": sec["domain"], "force_https": "false", "port_https": "0",
+           "serve_http3": "false", "tls_dir": tls_dir}
+    if not public_dns_enabled(sec):
+        return out
+    validate_feature_settings(sec)
+    dns_domain = validate_dns_domain(sec["dns_domain"], sec["domain"], sec.get("dns_provider", DEFAULT_DNS_PROVIDER))
+    vnic = str(sec.get("vnic_ip") or "")
+    try:
+        ipaddress.IPv4Address(vnic)
+    except ValueError:
+        raise SystemExit("Public DNS needs this VPS's own interface address (vnic_ip); re-run deploy.sh")
+    if vnic in ("127.0.0.1", vip):
+        raise SystemExit(f"vnic_ip {vnic} must be the VPS's network address, not loopback or the DNS VIP")
+    ids = sorted(validate_client_id(c) for c in (sec.get("devices") or {}).values())
+    if not ids:
+        raise SystemExit("Public DNS is on but no device is registered (fortressctl device add <name>)")
+    admin_public = sec.get("admin_access", "public") == "public"
+    out.update({
+        # AdGuard binds HTTPS to this address; plain port 3001 is never opened in the firewall.
+        "http_address": f"{'0.0.0.0' if admin_public else vip}:3001",
+        "bind_hosts": ["127.0.0.1", vip, vnic],
+        # The internal addresses must stay, or the VPN loses DNS; the VPS address must NOT be
+        # here, so public DoT/DoQ/DoH work only with a registered ClientID.
+        "allowed_clients": ["127.0.0.1", vip, WG_SUBNET, *ids],
+        "server_name": dns_domain, "force_https": "true", "port_https": "8445", "serve_http3": "true",
+        "tls_dir": tls_dir + "/dns",
+    })
+    if doh_on_443_active(sec):
+        # Everything via port 443 shares nginx's source address; it still needs a ClientID.
+        out["ratelimit_whitelist"] = [*out["ratelimit_whitelist"], NGINX_SOURCE]
+    return out
+
+
+def render_nginx(sec: dict) -> str | None:
+    """F3: nginx `stream` owns TCP 443 and routes on the TLS SNI without decrypting anything:
+    the DNS name and its sub-names go to AdGuard (DoH on 443), the main name to the backup
+    route's inbound (F6), everything else to VLESS-Reality."""
+    if not nginx_wanted(sec):
+        return None
+    routes = []
+    if doh_on_443_active(sec):
+        d = validate_dns_domain(sec["dns_domain"], sec["domain"], sec.get("dns_provider", DEFAULT_DNS_PROVIDER))
+        # `hostnames`: .{d} matches {d} itself and every name below it (ClientIDs in the SNI).
+        routes.append(f"        .{d} 127.0.0.1:8445;")
+    if cdn_active(sec):
+        # F6: the CDN relay opens its connection with the main name, which nothing else uses on TCP
+        # 443 (Reality shows its own server name). An exact name: sub-names still go to Reality.
+        main = validate_main_domain(sec["domain"], sec.get("dns_provider", DEFAULT_DNS_PROVIDER))
+        routes.append(f"        {main} 127.0.0.1:{CDN_PORT};")
+    route_lines = "\n".join(routes)
+    return f"""# Rendered by fortress-vault.py (F3 DoH on TCP 443, F6 backup route). No secrets in this file.
+load_module {NGINX_STREAM_MODULE};
+worker_processes 1;
+# No `pid` here: fortress-nginx.service passes -g 'pid /run/fortress-nginx/nginx.pid;', and
+# deploy.sh's root-run `nginx -t` a throwaway one, so it never leaves a root-owned pid file.
+error_log stderr warn;
+daemon off;
+
+events {{
+    worker_connections 1024;
+}}
+
+stream {{
+    # `hostnames`: .<name> matches <name> and every name below it; a plain name only itself.
+    map $ssl_preread_server_name $fortress_upstream {{
+        hostnames;
+{route_lines}
+        default 127.0.0.1:{NGINX_REALITY_PORT};
+    }}
+
+    server {{
+        listen 0.0.0.0:443;
+        ssl_preread on;
+        preread_timeout 10s;
+        proxy_pass $fortress_upstream;
+        # Not in AdGuard's allowed_clients: DoH through 443 needs a ClientID like any other.
+        proxy_bind {NGINX_SOURCE};
+        proxy_connect_timeout 5s;
+        proxy_timeout 1h;
+    }}
+}}
+"""
+
+
+def render_unbound() -> str:
+    """dns_resolver = recursive: Unbound on loopback asks each domain's own name servers, so no
+    DNS service sees the lookups. Those questions travel unencrypted from the server (as all
+    recursive DNS does); QNAME minimisation sends each name server only the part it needs.
+    No logs, no remote control, DNSSEC validated, private answers refused (rebinding)."""
+    host, port = UNBOUND_ADDR.split(":")
+    private = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10",
+               "127.0.0.0/8", "0.0.0.0/8", "fd00::/8", "fe80::/10", "::ffff:0:0/96")
+    lines = [
+        "server:",
+        f"    interface: {host}@{port}",
+        "    do-ip4: yes",
+        "    do-ip6: no",
+        "    do-udp: yes",
+        "    do-tcp: yes",
+        "    access-control: 0.0.0.0/0 refuse",
+        "    access-control: 127.0.0.0/8 allow",
+        '    username: "unbound"',
+        '    chroot: ""',
+        '    pidfile: ""',
+        "    use-syslog: no",
+        '    logfile: ""',
+        "    verbosity: 0",
+        "    log-queries: no",
+        "    log-replies: no",
+        "    hide-identity: yes",
+        "    hide-version: yes",
+        "    qname-minimisation: yes",
+        "    aggressive-nsec: yes",
+        "    harden-glue: yes",
+        "    harden-dnssec-stripped: yes",
+        "    harden-below-nxdomain: yes",
+        "    use-caps-for-id: no",
+        "    prefetch: yes",
+        "    num-threads: 1",
+        "    msg-cache-size: 8m",
+        "    rrset-cache-size: 16m",
+        "    edns-buffer-size: 1232",
+        '    auto-trust-anchor-file: "/var/lib/unbound/root.key"',
+        *[f"    private-address: {n}" for n in private],
+        "remote-control:",
+        "    control-enable: no",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- AdGuard dashboard choices
+# What the owner may change in AdGuard's dashboard: block and allow lists, custom rules, blocked
+# services, safe search, rewrites, query log and statistics. render_configs captures them from
+# the running AdGuardHome.yaml into the vault and lays them over the template, so deploys,
+# unlocks after a reboot and device changes keep them; fortress-agh-capture.path saves each
+# dashboard change within seconds. Everything security-relevant (listeners, login, TLS, allowed
+# clients, upstreams, rate limits) always comes from Fortress.
+AGH_RUNNING = pathlib.Path("adguard") / "AdGuardHome.yaml"
+AGH_FILTERING_KEYS = ("blocked_services", "safe_search", "rewrites", "rewrites_enabled", "parental_enabled",
+                      "safebrowsing_enabled", "protection_enabled", "filtering_enabled", "filters_update_interval")
+AGH_LOG_KEYS = ("enabled", "file_enabled", "interval", "size_memory", "ignored", "ignored_enabled")
+
+
+def _clean_filter_list(items) -> list[dict]:
+    """Block or allow lists from the dashboard; only https:// lists are kept (no local files)."""
+    out = []
+    for f in items if isinstance(items, list) else []:
+        if not isinstance(f, dict):
+            continue
+        url = str(f.get("url", ""))
+        if not re.fullmatch(r"https://[^\s]+", url):
+            continue
+        try:
+            fid = int(f.get("id", 0))
+        except (TypeError, ValueError):
+            continue
+        out.append({"enabled": bool(f.get("enabled", True)), "url": url, "name": str(f.get("name", ""))[:200], "id": fid})
+    return out
+
+
+def capture_adguard_user(path: pathlib.Path) -> dict | None:
+    """The owner's dashboard choices from a running AdGuardHome.yaml; None when there is none."""
+    if not path.is_file():
+        return None
+    try:
+        import yaml
+    except ImportError:
+        print("WARNING: python3-yaml is missing, so AdGuard dashboard changes are not kept", file=sys.stderr)
+        return None
+    try:
+        cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return None
+    if not isinstance(cfg, dict):
+        return None
+    filtering = cfg.get("filtering") if isinstance(cfg.get("filtering"), dict) else {}
+    dns = cfg.get("dns") if isinstance(cfg.get("dns"), dict) else {}
+    user = {
+        "filters": _clean_filter_list(cfg.get("filters")),
+        "whitelist_filters": _clean_filter_list(cfg.get("whitelist_filters")),
+        "user_rules": [str(r) for r in cfg.get("user_rules") or []
+                       if isinstance(r, (str, int)) and "\n" not in str(r) and str(r).strip()],
+        "filtering": {k: (filtering[k] if k in filtering else dns[k]) for k in AGH_FILTERING_KEYS
+                      if k in filtering or k in dns},
+    }
+    for section in ("querylog", "statistics"):
+        s = cfg.get(section) if isinstance(cfg.get(section), dict) else {}
+        user[section] = {k: s[k] for k in AGH_LOG_KEYS if k in s}
+    return json.loads(json.dumps(user, default=str))  # plain JSON types for the vault
+
+
+def apply_adguard_user(rendered: str, user: dict | None) -> str:
+    """Lay the owner's dashboard choices over the rendered template. Fortress's own custom
+    rules (F2) always stay; the owner's rules are added after them."""
+    if not user:
+        return rendered
+    import yaml
+
+    cfg = yaml.safe_load(rendered)
+    if isinstance(user.get("filters"), list):
+        cfg["filters"] = _clean_filter_list(user["filters"])
+    if isinstance(user.get("whitelist_filters"), list):
+        cfg["whitelist_filters"] = _clean_filter_list(user["whitelist_filters"])
+    base = list(cfg.get("user_rules") or [])
+    cfg["user_rules"] = base + [r for r in user.get("user_rules") or [] if isinstance(r, str) and r not in base]
+    if not isinstance(cfg.get("filtering"), dict):
+        cfg["filtering"] = {}
+    for k, v in (user.get("filtering") or {}).items():
+        if k in AGH_FILTERING_KEYS:
+            cfg["filtering"][k] = v
+            if k in (cfg.get("dns") or {}):
+                cfg["dns"][k] = v
+    for section in ("querylog", "statistics"):
+        for k, v in (user.get(section) or {}).items():
+            if k in AGH_LOG_KEYS:
+                cfg.setdefault(section, {})[k] = v
+    return yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True, default_flow_style=False)
+
+
+def render_configs(sec: dict) -> None:
+    if not (sec.get("adguard_admin_user") and sec.get("adguard_admin_bcrypt")):
+        raise SystemExit("Secrets lack the AdGuard admin account (S9); run `fortressctl unlock` to upgrade them")
+    RAM_DIR.mkdir(parents=True, exist_ok=True)
+    _place(RAM_DIR)
+    for sub in ("adguard", "tls", "lego", "wg"):
+        d = RAM_DIR / sub
+        d.mkdir(parents=True, exist_ok=True)
+        _place(d)
+    # Keep the owner's AdGuard dashboard changes: capture them before the file is rebuilt.
+    captured = capture_adguard_user(RAM_DIR / AGH_RUNNING)
+    if captured is not None:
+        sec["adguard_user"] = captured
+    # S10: the master copy of every secret is root-only; services get rendered subsets.
+    _write_placed(RAM_DIR / SECRETS_FILE, json.dumps(sec, indent=2))
+
+    # 1. sing-box.json
+    sb_tmpl = (TEMPLATE_DIR / "sing-box.server.template.json").read_text(encoding="utf-8")
+    replacements = {
+        "__UUID__": sec["uuid"],
+        "__REALITY_SNI__": sec["reality_sni"],
+        "__REALITY_PRIVATE_KEY__": sec["reality_private_key"],
+        "__REALITY_SHORT_ID__": sec["reality_short_id"],
+        "__HY2_PASSWORD__": sec["hy2_password"],
+        "__SALAMANDER_PASSWORD__": sec["salamander_password"],
+        "__TUIC_PASSWORD__": sec["tuic_password"],
+        "__SS2022_PASSWORD__": sec["ss2022_password"],
+        "__SERVER_IPV4__": sec["server_ipv4"],  # S11: own public IP is never a tunnel destination
+        "__TLS_DIR__": (RAM_DIR / "tls").as_posix(),
+        "__DNS_VIP__": validate_dns_vip(sec.get("dns_vip") or DEFAULT_DNS_VIP),
+    }
+    for k, v in replacements.items():
+        sb_tmpl = sb_tmpl.replace(k, v)
+    sb_cfg = json.loads(sb_tmpl)
+    users = vpn_users(sec)
+    if users:  # P8: one user per device (and its -traffic twin) on every inbound
+        for inbound in sb_cfg["inbounds"]:
+            kind = inbound["type"]
+            if kind == "vless":
+                inbound["users"] = [{"name": n, "uuid": lg["uuid"], "flow": "xtls-rprx-vision"} for n, lg in users]
+            elif kind == "hysteria2":
+                inbound["users"] = [{"name": n, "password": lg["hy2_password"]} for n, lg in users]
+            elif kind == "tuic":
+                inbound["users"] = [{"name": n, "uuid": lg["uuid"], "password": lg["tuic_password"]} for n, lg in users]
+            elif kind == "shadowsocks":
+                # SS-2022 multi-user: the inbound keeps the server PSK; clients send "PSK:userkey".
+                inbound["users"] = [{"name": n, "password": lg["ss2022_key"]} for n, lg in users]
+        traffic = [n for n, _ in users if n.endswith(TRAFFIC_SUFFIX)]
+        rules = sb_cfg["route"]["rules"]
+        at = next(i for i, r in enumerate(rules) if r.get("action") == "hijack-dns")
+        # F4 tunnel variant: plain DNS of a "-traffic" login goes to the device's own resolver,
+        # never to a private address (the VCN, metadata), and everyone else's is hijacked. The
+        # one private address it may reach is Fortress's own DNS VIP (the client checks the
+        # tunnel through it), exactly like every other login.
+        vip = validate_dns_vip(sec.get("dns_vip") or DEFAULT_DNS_VIP)
+        rules[at:at] = [{"auth_user": traffic, "ip_cidr": [f"{vip}/32"], "port": [53, 853, 8445], "outbound": "direct"},
+                        {"auth_user": traffic, "protocol": "dns", "ip_is_private": True, "action": "reject"},
+                        {"auth_user": traffic, "protocol": "dns", "outbound": "direct"}]
+    if cdn_active(sec):
+        # F6: the backup route. TLS ends here (the SNI router only reads the name), with the main
+        # name's certificate, which sing-box reloads by itself on renewal. Only the secret path
+        # gets a WebSocket; VMess then needs the device's own UUID, like VLESS and TUIC.
+        if not re.fullmatch(_CDN_PATH_RE, str(sec.get("cdn_path") or "")):
+            raise SystemExit("cdn_path missing or malformed; run `fortressctl unlock` to upgrade")
+        validate_cdn_host(sec["cdn_host"], sec)
+        tls_dir = (RAM_DIR / "tls").as_posix()
+        vmess_users = [{"name": n, "uuid": lg["uuid"]} for n, lg in users] or [{"name": "fortress", "uuid": sec["uuid"]}]
+        sb_cfg["inbounds"].append({
+            "type": "vmess", "tag": CDN_INBOUND_TAG, "listen": "127.0.0.1", "listen_port": CDN_PORT,
+            "users": vmess_users,
+            "tls": {"enabled": True, "server_name": sec["domain"], "alpn": ["http/1.1"],
+                    "certificate_path": f"{tls_dir}/fullchain.pem", "key_path": f"{tls_dir}/privkey.pem"},
+            "transport": {"type": "ws", "path": sec["cdn_path"]},
+        })
+    if nginx_wanted(sec):
+        # F3/F6: nginx owns TCP 443 and hands every other SNI to Reality here.
+        vless = next(i for i in sb_cfg["inbounds"] if i.get("tag") == "vless-reality-in")
+        vless["listen"], vless["listen_port"] = "127.0.0.1", NGINX_REALITY_PORT
+    _write_placed(RAM_DIR / "sing-box.json", json.dumps(sb_cfg, indent=2) + "\n")
+
+    # 2. AdGuardHome.yaml
+    agh = adguard_settings(sec)
+    agh_tmpl = (TEMPLATE_DIR / "AdGuardHome.template.yaml").read_text(encoding="utf-8")
+    for key in ("bind_hosts", "ratelimit_whitelist", "allowed_clients"):
+        agh_tmpl = agh_tmpl.replace(f"  {key}: __{key.upper()}__", _yaml_list(key, agh[key]))
+    for k, v in {
+        "__HTTP_ADDRESS__": agh["http_address"],
+        "__SERVE_HTTP3__": agh["serve_http3"],
+        "__TLS_SERVER_NAME__": agh["server_name"],
+        "__FORCE_HTTPS__": agh["force_https"],
+        "__PORT_HTTPS__": agh["port_https"],
+        "__AGH_TLS_DIR__": agh["tls_dir"],
+        "__ADMIN_USER__": sec["adguard_admin_user"],
+        "__ADMIN_BCRYPT__": sec["adguard_admin_bcrypt"],
+    }.items():
+        agh_tmpl = agh_tmpl.replace(k, v)
+    # Privacy: load_balance sends each lookup to ONE upstream, so no single DNS service sees all
+    # of them ("parallel" asked every service every time). "recursive": Unbound on this server
+    # asks each domain's own name servers, and no DNS service is used at all.
+    if validate_dns_resolver(sec.get("dns_resolver", "spread")) == "recursive":
+        addresses = [UNBOUND_ADDR]
+    else:
+        addresses = upstream_addresses(sec.get("upstreams") or DEFAULT_UPSTREAMS)
+    agh_tmpl = agh_tmpl.replace("    - __UPSTREAMS__", "\n".join(f"    - {u}" for u in addresses))
+    if re.search(r"__[A-Z][A-Z0-9_]*__", re.sub(r"(?m)^\s*#.*$", "", agh_tmpl)):
+        raise SystemExit("AdGuardHome.template.yaml has a placeholder render_configs does not fill")
+    _write_placed(RAM_DIR / AGH_RUNNING, apply_adguard_user(agh_tmpl, sec.get("adguard_user")))
+
+    # 2b. nginx SNI router (F3 DoH on 443, F6 backup route): present only while wanted, so its unit's
+    # ConditionPathExists= keeps it stopped otherwise and sing-box keeps port 443.
+    # 2c. Unbound (dns_resolver = recursive): only while wanted; fortress-unbound.service has
+    # ConditionPathExists= on this file, like nginx.
+    if validate_dns_resolver(sec.get("dns_resolver", "spread")) == "recursive":
+        (RAM_DIR / "unbound").mkdir(parents=True, exist_ok=True)
+        _place(RAM_DIR / "unbound")
+        _write_placed(RAM_DIR / UNBOUND_CONF, render_unbound())
+    else:
+        (RAM_DIR / UNBOUND_CONF).unlink(missing_ok=True)
+
+    nginx = render_nginx(sec)
+    if nginx is None:
+        (RAM_DIR / NGINX_CONF).unlink(missing_ok=True)
+    else:
+        (RAM_DIR / "nginx").mkdir(parents=True, exist_ok=True)
+        _place(RAM_DIR / "nginx")
+        _write_placed(RAM_DIR / NGINX_CONF, nginx)
+
+    # 3. wg0.conf
+    lines = ["[Interface]", f"PrivateKey = {sec['wg_server_private_key']}", f"Address = {WG_SERVER_IP}/24",
+             "ListenPort = 51820", "MTU = 1380", ""]
+    peers = [(n, lg["wg_public_key"], lg["wg_ip"]) for n, lg in sorted((sec.get("device_logins") or {}).items())]
+    if not peers:  # before P8: the one shared peer
+        peers = [("shared", sec["wg_client_public_key"], "10.8.0.2")]
+    for name, pub, ip in peers:  # P8: one peer per device, so devices can use WireGuard at once
+        lines += [f"# {name}", "[Peer]", f"PublicKey = {pub}", f"AllowedIPs = {ip}/32", ""]
+    _write_placed(RAM_DIR / "wg" / "wg0.conf", "\n".join(lines))
+
+    # 4. portal.json: client-side parameters only (S10), per device (P8)
+    _write_placed(RAM_DIR / "portal.json", json.dumps(portal_params(sec), indent=2))
+
+    # 5. wstunnel.env (S12): the path secret reaches wstunnel via its environment, never argv
+    prefix = sec.get("wstunnel_path_prefix", "")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{16,}", prefix):
+        raise SystemExit("wstunnel_path_prefix missing or malformed; run `fortressctl unlock` to upgrade")
+    _write_placed(RAM_DIR / "wstunnel.env", f"WSTUNNEL_RESTRICT_HTTP_UPGRADE_PATH_PREFIX={prefix}\n")
+
+    # 6. acme.env (B1): what the renewal timer needs, only in RAM and in the vault
+    token = sec.get("duckdns_token", "")
+    provider = validate_dns_provider(sec.get("dns_provider", DEFAULT_DNS_PROVIDER))
+    provider_env = sec.get("dns_provider_env") or {}
+    if provider_env:  # P5: read by acme-duckdns.sh, exported to lego only
+        for k, v in provider_env.items():
+            if not re.fullmatch(_ENV_KEY_RE, str(k)) or "\n" in str(v) or not str(v):
+                raise SystemExit(f"Refusing a malformed DNS provider credential {k!r}")
+        _write_placed(RAM_DIR / "dns-provider.env", "".join(f"{k}={v}\n" for k, v in provider_env.items()))
+    if token or provider != DEFAULT_DNS_PROVIDER:
+        env = {"FORTRESS_DOMAIN": sec["domain"], "FORTRESS_SERVER_IPV4": sec["server_ipv4"],
+               "DUCKDNS_TOKEN": token, "ACME_EMAIL": sec.get("acme_email", ""),
+               "FORTRESS_DNS_PROVIDER": provider,
+               "FORTRESS_DUCKDNS_FOLLOW_IP": "1" if parse_bool(sec.get("duckdns_follow_ip", True), "duckdns_follow_ip") else "0"}
+        if public_dns_enabled(sec):
+            env["FORTRESS_DNS_DOMAIN"] = sec["dns_domain"]  # F3: second order, apex + wildcard
+        for k, v in env.items():
+            if not re.fullmatch(r"[A-Za-z0-9@._:+-]*", str(v)):
+                raise SystemExit(f"Refusing unsafe characters in {k} for acme.env")
+        _write_placed(RAM_DIR / "acme.env", "".join(f"{k}={v}\n" for k, v in env.items()))
+
+
+def _load_runtime_secrets() -> dict:
+    """The root-only master copy; falls back to a v2 portal.json, which held every secret."""
+    master = RAM_DIR / SECRETS_FILE
+    if master.exists():
+        return json.loads(master.read_text(encoding="utf-8"))
+    legacy = RAM_DIR / "portal.json"
+    if legacy.exists():
+        sec = json.loads(legacy.read_text(encoding="utf-8"))
+        if "reality_private_key" in sec:
+            return sec
+    raise FileNotFoundError(f"{master} missing (vault locked?)")
+
+
+# --------------------------------------------------------------------------- B2 / B3 state
+RAM_KEY_FILE = ".vault-key"     # salt + derived AES key while unlocked; never the passphrase
+UNLOCKED_MARKER = ".unlocked"   # services carry ConditionPathExists= on this (B2)
+# sing-box before fortress-nginx: it must leave port 443 before nginx takes it (F3).
+SERVICES = ("adguardhome", "sing-box", "fortress-wg", "wstunnel", "fortress-portal", "fortress-nginx")
+
+
+def _bundle(sec: dict) -> dict:
+    return {"secrets": sec, "tls_files": _collect_tls_tree()}
+
+
+def _remember_key(salt: bytes, key: bytes) -> None:
+    """Keep the derived key in RAM (root 0600) so the renewal hook can re-seal unattended.
+    It unlocks nothing that RAM does not already hold in plaintext while running."""
+    _write_placed(RAM_DIR / RAM_KEY_FILE, json.dumps({
+        "salt": base64.b64encode(salt).decode("ascii"), "key": base64.b64encode(key).decode("ascii")}))
+
+
+def _ram_key() -> tuple[bytes, bytes] | None:
+    p = RAM_DIR / RAM_KEY_FILE
+    if not p.exists():
+        return None
+    d = json.loads(p.read_text(encoding="utf-8"))
+    return base64.b64decode(d["salt"]), base64.b64decode(d["key"])
+
+
+def _mark_unlocked() -> None:
+    _write_placed(RAM_DIR / UNLOCKED_MARKER, time.strftime("%Y-%m-%dT%H:%M:%SZ\n", time.gmtime()))
+
+
+def _seal_with_passphrase(sec: dict, pw: str) -> None:
+    salt, key = seal_vault(_bundle(sec), pw)
+    _remember_key(salt, key)
+
+
+def _verified_passphrase(args: argparse.Namespace, confirm_new: bool = True) -> str:
+    """Read the passphrase. If a vault exists it must open it, so a typo can never re-seal the
+    vault under a passphrase nobody knows (which would lock you out at the next reboot)."""
+    new_vault = not VAULT_PATH.exists()
+    pw = read_passphrase(args, confirm=new_vault and confirm_new)
+    if not new_vault:
+        try:
+            unseal_vault(pw)
+        except Exception:
+            raise SystemExit("That passphrase does not open the existing vault; nothing changed.")
+    return pw
+
+
+def _existing_state(pw: str) -> tuple[dict | None, str]:
+    """Running RAM state first (it is what clients use right now), then the sealed vault."""
+    try:
+        return _load_runtime_secrets(), "running RAM state"
+    except FileNotFoundError:
+        pass
+    if VAULT_PATH.exists():
+        return unseal_vault(pw)["secrets"], "sealed vault"
+    return None, ""
+
+
+def _restart_services() -> None:
+    # From the boot-time unlock unit, queue the restarts instead of waiting on them.
+    no_block = ["--no-block"] if os.environ.get("FORTRESS_UNLOCK_FROM_SYSTEMD") == "1" else []
+    if not (RAM_DIR / NGINX_CONF).exists():
+        # DoH on 443 switched off: nginx must release port 443 before sing-box takes it back.
+        subprocess.run(["systemctl", *no_block, "stop", "fortress-nginx"], check=False)
+    # dns_resolver = recursive: AdGuard's upstream, so it starts first (its unit also carries
+    # ConditionPathExists= on the config, so with "spread" it simply stays stopped).
+    unbound = "restart" if (RAM_DIR / UNBOUND_CONF).exists() else "stop"
+    subprocess.run(["systemctl", *no_block, unbound, "fortress-unbound"], check=False)
+    for u in SERVICES:
+        subprocess.run(["systemctl", *no_block, "restart", u], check=False)
+
+
+def _wanted_settings(args: argparse.Namespace) -> dict:
+    """Settings that clients depend on: changing a stored value needs --apply-settings."""
+    wanted = {"domain": args.domain, "server_ipv4": args.ipv4, "reality_sni": args.sni}
+    if args.nextdns_id:
+        wanted["nextdns_id"] = args.nextdns_id  # empty argument = keep whatever is stored
+    if getattr(args, "dns_vip", ""):
+        validate_dns_vip(args.dns_vip, getattr(args, "wan_cidr", ""))
+        wanted["dns_vip"] = args.dns_vip
+    provider = validate_dns_provider(getattr(args, "dns_provider", ""))
+    validate_main_domain(args.domain, provider)
+    dns_domain = getattr(args, "dns_domain", "")
+    if dns_domain:  # F3; "off" turns public DNS off again
+        wanted["dns_domain"] = "" if dns_domain == "off" else validate_dns_domain(dns_domain, args.domain, provider)
+    return wanted
+
+
+def _feature_settings(args: argparse.Namespace) -> dict:
+    """Settings that never break a working client: set when given, kept when empty. The F6
+    backup route only adds (or takes away) one profile member; every other protocol keeps working."""
+    out: dict = {}
+    if getattr(args, "doh_on_443", ""):
+        out["doh_on_443"] = parse_bool(args.doh_on_443, "doh_on_443")
+    if getattr(args, "admin_access", ""):
+        out["admin_access"] = args.admin_access
+    if getattr(args, "reality_target", ""):
+        out["reality_target"] = args.reality_target
+    if getattr(args, "dnscrypt", ""):
+        out["dnscrypt_enabled"] = parse_bool(args.dnscrypt, "dnscrypt_enabled")
+    if getattr(args, "duckdns_follow_ip", ""):
+        out["duckdns_follow_ip"] = parse_bool(args.duckdns_follow_ip, "duckdns_follow_ip")
+    if getattr(args, "dns_provider", ""):
+        out["dns_provider"] = validate_dns_provider(args.dns_provider)
+    if getattr(args, "dns_resolver", ""):
+        out["dns_resolver"] = validate_dns_resolver(args.dns_resolver)
+    if getattr(args, "cdn_host", ""):  # F6; "off" switches the backup route off again
+        out["cdn_host"] = "" if args.cdn_host == "off" else validate_cdn_host(args.cdn_host, {"domain": args.domain})
+    validate_feature_settings(out)
+    return out
+
+
+def _device_names(args: argparse.Namespace) -> list[str]:
+    raw = getattr(args, "devices", "") or ""
+    return [validate_device_name(n.strip()) for n in raw.split(",") if n.strip()]
+
+
+def _settings_diff(sec: dict, args: argparse.Namespace, source: str) -> dict:
+    wanted = _wanted_settings(args)
+    # A setting the stored state does not have yet (added by a newer version) is simply set.
+    diff = {k: (sec.get(k, ""), v) for k, v in wanted.items()
+            if str(sec.get(k, "")) not in ("", str(v))}
+    if diff and not args.apply_settings:
+        lines = "\n".join(f"  {k}: stored={old!r} requested={new!r}" for k, (old, new) in diff.items())
+        raise SystemExit(
+            f"Existing deployment found ({source}) with different settings:\n{lines}\n"
+            "Nothing changed. Keys are kept either way; to change these settings re-run with "
+            "--apply-settings (deploy.sh: FORTRESS_APPLY_SETTINGS=1), then re-sync every client."
+        )
+    return diff
+
+
+def cmd_preflight(args: argparse.Namespace) -> None:
+    """Run by deploy.sh before it changes anything: the passphrase must open the existing vault
+    and the requested settings must match the existing deployment (unless --apply-settings)."""
+    pw = _verified_passphrase(args, confirm_new=False)
+    if args.upstreams:
+        validate_upstreams(args.upstreams)
+    _feature_settings(args)
+    _device_names(args)
+    if getattr(args, "acme_email", "") not in ("", "none"):
+        validate_acme_email(args.acme_email)
+    sec, source = _existing_state(pw)
+    if sec is None:
+        _wanted_settings(args)  # validates dns_domain / dns_vip
+        print("Fresh install: new keys will be generated.")
+        return
+    _settings_diff(sec, args, source)
+    print(f"Existing deployment ({source}): every key will be reused; passphrase opens the vault.")
+
+
+def _apply_server_settings(sec: dict, args: argparse.Namespace) -> None:
+    """Upstreams, F3 features, the VPS address and device ClientIDs (no client re-sync needed)."""
+    if args.upstreams:
+        sec["upstreams"] = validate_upstreams(args.upstreams)
+    sec.update(_feature_settings(args))
+    if getattr(args, "wan_cidr", ""):
+        sec["vnic_ip"] = str(ipaddress.ip_interface(args.wan_cidr).ip)  # F3: public DoT/DoQ bind here
+    # P8: devices exist with or without public DNS; each has its own VPN logins.
+    names = _device_names(args) or ([] if sec.get("devices") else list(DEFAULT_DEVICES))
+    for name in ensure_devices(sec, names):
+        print(f"Registered device '{name}' (see `fortressctl device list`).")
+    for name in ensure_device_logins(sec):
+        print(f"Device '{name}' has its own VPN logins now (P8).")
+    validate_feature_settings(sec)
+    if doh_on_443_active(sec) and sec.get("reality_target", "external") == "external":
+        print("WARNING: DoH on 443 with an external Reality target: a prober who connects with the DNS "
+              "name sees a different site than one using the borrowed SNI on the same address.")
+    if cdn_active(sec):
+        print(f"Backup route (F6) on: clients dial {sec['cdn_host']}, which must forward to "
+              f"https://{sec['domain']}/ (README: Backup route through a CDN). Re-sync clients to get it.")
+        if sec["cdn_host"].endswith(CLOUDFLARE_SUFFIXES):
+            print("WARNING: that is a Cloudflare name. Cloudflare's terms (Self-Serve Subscription Agreement "
+                  "2.2.1(j)) forbid using its services for a VPN or similar proxy; they may close the account.")
+
+
+def cmd_init(args: argparse.Namespace) -> None:
+    """B3: idempotent. An existing deployment keeps every key; only a fresh host generates."""
+    pw = _verified_passphrase(args)
+    sec, source = _existing_state(pw)
+    wanted = _wanted_settings(args)
+    if sec is None:
+        sec = generate_secrets(args.domain, args.ipv4, args.sni, args.nextdns_id)
+        sec.update(wanted)
+        print("Fresh install: generated new keys.")
+    else:
+        diff = _settings_diff(sec, args, source)
+        sec.update(wanted)
+        print(f"Reusing every existing key from the {source} (B3); current clients keep working.")
+        if diff:
+            print("Settings changed: " + ", ".join(diff) + ". Re-sync clients.")
+    _apply_server_settings(sec, args)
+    token = os.environ.get("DUCKDNS_TOKEN", "").strip()
+    if token:
+        sec["duckdns_token"] = token  # B1: unattended renewal needs it; lives only in vault + RAM
+    env_file = os.environ.get("FORTRESS_DNS_PROVIDER_ENV", "").strip()
+    if env_file:
+        sec["dns_provider_env"] = read_provider_env(env_file)  # P5: vault + RAM only, like the token
+    # P14: no invented contact address. Empty = Let's Encrypt account without an email
+    # (renewal is automatic; there are just no expiry warning mails).
+    if getattr(args, "acme_email", ""):
+        sec["acme_email"] = "" if args.acme_email == "none" else validate_acme_email(args.acme_email)
+    upgrade_secrets(sec)
+    render_configs(sec)
+    _seal_with_passphrase(sec, pw)  # B2: sealing is mandatory
+    _mark_unlocked()
+    print(f"Vault sealed at {VAULT_PATH}.")
+
+
+def cmd_seal(args: argparse.Namespace) -> None:
+    sec = _load_runtime_secrets()
+    if args.ram_key:
+        rk = _ram_key()
+        if rk is None:
+            raise SystemExit("No vault key in RAM (vault locked); seal with the passphrase instead")
+        seal_vault(_bundle(sec), None, salt=rk[0], key=rk[1])
+        print(f"Re-sealed {VAULT_PATH} with the in-RAM key.")
+        return
+    _seal_with_passphrase(sec, _verified_passphrase(args))
+    print(f"Sealed RAM runtime state & TLS cert tree into {VAULT_PATH}")
+
+
+def cmd_unlock(args: argparse.Namespace) -> None:
+    if args.if_locked:
+        try:
+            _load_runtime_secrets()
+        except FileNotFoundError:
+            pass
+        else:
+            print("RAM already holds the running state; the vault is not restored over it.")
+            return
+    pw = read_passphrase(args)
+    bundle, salt, key = unseal_vault_with_key(pw)
+    sec = bundle["secrets"]
+    upgraded = upgrade_secrets(sec)
+    _restore_tls_tree(bundle.get("tls_files", {}))
+    render_configs(sec)
+    if upgraded:
+        salt, key = seal_vault(_bundle(sec), pw)
+        print(f"Vault upgraded to v{SECRETS_VERSION} (existing keys preserved) and re-sealed.")
+    _remember_key(salt, key)
+    _mark_unlocked()
+    print("Unlocked encrypted vault into RAM runtime.")
+    if args.start:
+        _restart_services()
+
+
+def cmd_rotate(args: argparse.Namespace) -> None:
+    """B3: the only way keys change. Keeps an encrypted backup of the previous vault."""
+    groups = list(ROTATION_GROUPS) if args.protocol == "all" else [args.protocol]
+    sec = _load_runtime_secrets()
+    pw = _verified_passphrase(args, confirm_new=False)
+    if VAULT_PATH.exists():
+        backup = VAULT_PATH.with_name(f"{VAULT_PATH.name}.bak-{time.strftime('%Y%m%d-%H%M%S')}")
+        shutil.copy2(VAULT_PATH, backup)
+        os.chmod(backup, 0o600)
+        print(f"Previous vault kept at {backup} (same passphrase).")
+    for g in groups:
+        sec.update(ROTATION_GROUPS[g]())
+        rotate_device_logins(sec, g)
+    render_configs(sec)
+    _seal_with_passphrase(sec, pw)
+    if not args.no_restart:
+        _restart_services()
+    print(f"Rotated: {', '.join(groups)}. Every client must re-sync (fortress_sync.py sync or the portal).")
+
+
+def cmd_admin_password_reset(args: argparse.Namespace) -> None:
+    sec = _load_runtime_secrets()
+    pw = _verified_passphrase(args)
+    set_admin_password(sec)
+    render_configs(sec)
+    _seal_with_passphrase(sec, pw)
+    subprocess.run(["systemctl", "restart", "adguardhome"], check=False)
+    print("AdGuard admin password reset, vault re-sealed, AdGuard restarted.")
+
+
+def cmd_lock(args: argparse.Namespace) -> None:
+    for u in reversed(SERVICES):
+        subprocess.run(["systemctl", "stop", u], check=False)
+    for name in (UNLOCKED_MARKER, RAM_KEY_FILE):
+        (RAM_DIR / name).unlink(missing_ok=True)
+    if args.purge_ram and RAM_DIR.exists():
+        for p in sorted(RAM_DIR.rglob("*"), reverse=True):
+            if p.is_file():
+                try:
+                    sz = p.stat().st_size
+                    with open(p, "r+b") as f:
+                        f.write(b"\x00" * sz)
+                        f.flush()
+                except OSError:
+                    pass
+                p.unlink(missing_ok=True)
+            elif p.is_dir():
+                try:
+                    p.rmdir()
+                except OSError:
+                    pass
+        print("Purged RAM secrets & halted VPN/DNS/Portal services (SSH 2FA unaffected).")
+
+
+def cmd_render(args: argparse.Namespace) -> None:
+    render_configs(_load_runtime_secrets())
+    print("Re-rendered configs in RAM.")
+
+
+def cmd_adguard_capture(args: argparse.Namespace) -> None:
+    """Run by fortress-agh-capture.path after AdGuard rewrites its settings: keep the owner's
+    dashboard choices in the vault (re-sealed with the in-RAM key; no passphrase needed)."""
+    sec = _load_runtime_secrets()
+    captured = capture_adguard_user(RAM_DIR / AGH_RUNNING)
+    if captured is None or captured == sec.get("adguard_user"):
+        print("AdGuard dashboard settings unchanged.")
+        return
+    rk = _ram_key()
+    if rk is None:
+        raise SystemExit("Vault locked; AdGuard dashboard settings not saved")
+    sec["adguard_user"] = captured
+    _write_placed(RAM_DIR / SECRETS_FILE, json.dumps(sec, indent=2))
+    seal_vault(_bundle(sec), None, salt=rk[0], key=rk[1])
+    print("AdGuard dashboard settings saved into the vault.")
+
+
+def cmd_client_params(args: argparse.Namespace) -> None:
+    device = validate_device_name(args.device) if getattr(args, "device", "") else ""
+    print(json.dumps(client_params(_load_runtime_secrets(), device), indent=2))
+
+
+def cmd_features(args: argparse.Namespace) -> None:
+    """For deploy.sh and the firewall: which optional listeners the current state wants."""
+    sec = _load_runtime_secrets()
+    public = public_dns_enabled(sec)
+    print(f"public_dns={int(public)}")
+    print(f"public_doh={int(public and sec.get('admin_access', 'public') == 'public')}")
+    print(f"doh_on_443={int(doh_on_443_active(sec))}")
+    print(f"dns_domain={sec.get('dns_domain', '') if public else ''}")
+    print(f"dns_recursive={int(validate_dns_resolver(sec.get('dns_resolver', 'spread')) == 'recursive')}")
+    print(f"cdn={int(cdn_active(sec))}")         # F6 backup route
+    print(f"nginx={int(nginx_wanted(sec))}")     # the SNI router owns TCP 443 (F3 and/or F6)
+
+
+def _print_device(sec: dict, name: str) -> None:
+    lg = (sec.get("device_logins") or {}).get(name)
+    portal = f"https://{sec['domain']}:{sec.get('portal_port', 8443)}/portal/"
+    print(f"{name}:")
+    if lg:
+        print(f"  portal   {portal}{lg['sub_token']}   (this device's profiles; keep it private)")
+        print(f"  wg       {lg['wg_ip']}")
+    if public_dns_enabled(sec):
+        print(f"  clientid {sec['devices'][name]}")
+        for label, value in device_endpoints(sec, name).items():
+            print(f"  {label:8} {value}")
+
+
+def cmd_device(args: argparse.Namespace) -> None:
+    """P8: each device has its own VPN logins, WireGuard peer and portal page; F3: its ClientID
+    (only registered devices get answers from the public resolver). Removing a device revokes
+    all of them at once."""
+    sec = _load_runtime_secrets()
+    devices = dict(sec.get("devices") or {})
+    if args.action == "list":
+        for name in sorted(devices):
+            _print_device(sec, name)
+        return
+    name = validate_device_name(args.name or "")
+    if args.action == "add":
+        if name in devices:
+            raise SystemExit(f"Device '{name}' already exists")
+        ensure_devices(sec, [name])
+    else:
+        if name not in devices:
+            raise SystemExit(f"No device '{name}'")
+        if len(devices) == 1:
+            raise SystemExit("Refusing to remove the last device (nothing could connect any more)")
+        del devices[name]
+        sec["devices"] = devices
+    ensure_device_logins(sec)
+    rk = _ram_key()
+    if rk is None:
+        raise SystemExit("Vault locked; run `fortressctl unlock` first")
+    render_configs(sec)
+    seal_vault(_bundle(sec), None, salt=rk[0], key=rk[1])
+    # New or revoked logins take effect at once; open connections of a removed device end here.
+    for unit in ("sing-box", "adguardhome"):
+        subprocess.run(["systemctl", "restart", unit], check=False)
+    _reload_wireguard_peers()
+    if args.action == "add":
+        _print_device(sec, name)
+    else:
+        print(f"Removed device '{name}': its VPN logins, WireGuard peer, portal page and ClientID no longer work.")
+    print("Vault re-sealed; sing-box and AdGuard restarted (a few seconds without VPN); "
+          "WireGuard peers updated in place.")
+
+
+def _reload_wireguard_peers() -> None:
+    """P8: apply peer changes to the running wg0 in place (`wg syncconf`), so the other devices
+    keep their WireGuard sessions while one device is added or removed. Falls back to restarting
+    the tunnel when wg0 is not up or the live update fails. The key goes through a pipe, never
+    argv or disk."""
+    conf = str(RAM_DIR / "wg" / "wg0.conf")
+    strip = subprocess.run(["wg-quick", "strip", conf], capture_output=True, text=True, check=False)
+    if strip is not None and strip.returncode == 0 and strip.stdout.strip():
+        sync = subprocess.run(["wg", "syncconf", "wg0", "/dev/stdin"], input=strip.stdout,
+                              capture_output=True, text=True, check=False)
+        if sync is not None and sync.returncode == 0:
+            return
+    subprocess.run(["systemctl", "restart", "fortress-wg"], check=False)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="Sovereign Fortress RAM Vault Manager")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_init = sub.add_parser("init")
+    p_init.add_argument("--domain", required=True)
+    p_init.add_argument("--ipv4", required=True)
+    p_init.add_argument("--sni", required=True,
+                        help="Reality handshake target (S14: no default; TLS 1.3 + h2 site near the VPS)")
+    # S1: no default resolver profile. Empty = Traffic-mode profile not offered (until F4).
+    p_init.add_argument("--nextdns-id", dest="nextdns_id", default="",
+                        help="Your own NextDNS profile ID (optional, empty by default)")
+    p_init.add_argument("--seal", action="store_true", help="Accepted for v2 compatibility; init always seals (B2)")
+    pass_help = "Read the vault passphrase from stdin (one line), never from argv"
+    p_pre = sub.add_parser("preflight", help="Check passphrase and settings before deploy changes anything")
+    for p in (p_init, p_pre):
+        if p is p_pre:
+            p.add_argument("--domain", required=True)
+            p.add_argument("--ipv4", required=True)
+            p.add_argument("--sni", required=True)
+            p.add_argument("--nextdns-id", dest="nextdns_id", default="")
+        p.add_argument("--dns-vip", dest="dns_vip", default="",
+                       help=f"DNS address for every tunnel (F1; default {DEFAULT_DNS_VIP})")
+        p.add_argument("--wan-cidr", dest="wan_cidr", default="",
+                       help="The VPS's own subnet (e.g. 10.0.0.175/24), checked for overlap with --dns-vip")
+        p.add_argument("--upstreams", default="",
+                       help="Comma-separated encrypted DNS upstreams for AdGuard (B17); empty keeps the stored list")
+        p.add_argument("--dns-domain", dest="dns_domain", default="",
+                       help="Second DuckDNS name for public DoH/DoT/DoQ (F3); empty keeps, 'off' disables")
+        p.add_argument("--doh-on-443", dest="doh_on_443", default="", choices=["", "true", "false"],
+                       help="Also serve DoH on TCP 443 through the nginx SNI router (F3; default true)")
+        p.add_argument("--admin-access", dest="admin_access", default="", choices=["", *ADMIN_ACCESS],
+                       help="AdGuard login page for anyone (public) or only through the VPN (F3)")
+        p.add_argument("--reality-target", dest="reality_target", default="", choices=["", *REALITY_TARGETS],
+                       help="external = borrowed SNI (today); self is not built yet")
+        p.add_argument("--dnscrypt", default="", choices=["", "true", "false"],
+                       help="DNSCrypt via dnsdist (not built yet; only false is accepted)")
+        p.add_argument("--devices", default="",
+                       help="Comma-separated device names that must have a ClientID (added, never removed)")
+        p.add_argument("--duckdns-follow-ip", dest="duckdns_follow_ip", default="", choices=["", "true", "false"],
+                       help="DuckDNS names follow the address DuckDNS sees from the VPS (B11; default true)")
+        p.add_argument("--dns-provider", dest="dns_provider", default="",
+                       help="lego DNS provider for the certificates (P5; default duckdns)")
+        p.add_argument("--dns-resolver", dest="dns_resolver", default="", choices=["", *DNS_RESOLVERS],
+                       help="spread = each lookup to one of the upstreams (default); recursive = own Unbound")
+        p.add_argument("--acme-email", dest="acme_email", default="",
+                       help="Let's Encrypt contact (P14); empty keeps the stored one, 'none' registers without one")
+        p.add_argument("--cdn-host", dest="cdn_host", default="",
+                       help="F6 backup route: the CDN name clients dial (e.g. a CloudFront distribution's "
+                            "<id>.cloudfront.net); empty keeps the stored one, 'off' disables")
+        p.add_argument("--apply-settings", action="store_true",
+                       help="Allow changing domain/IP/SNI/profile of an existing deployment (keys kept)")
+        p.add_argument("--pass-stdin", action="store_true", help=pass_help)
+
+    p_seal = sub.add_parser("seal")
+    p_seal.add_argument("--pass-stdin", action="store_true", help=pass_help)
+    p_seal.add_argument("--ram-key", action="store_true",
+                        help="Re-seal with the key kept in RAM while unlocked (renewal hook, B1)")
+    p_un = sub.add_parser("unlock")
+    p_un.add_argument("--start", action="store_true")
+    p_un.add_argument("--pass-stdin", action="store_true", help=pass_help)
+    p_un.add_argument("--pass-file", default="",
+                      help="Read the passphrase from a file, e.g. a systemd credential (B2 tpm/keyfile modes)")
+    p_un.add_argument("--if-locked", action="store_true",
+                      help="Do nothing if RAM already holds a running state (deploy.sh, B3)")
+
+    p_rot = sub.add_parser("rotate", help="Generate new keys for one group or all (B3); backs up the old vault")
+    p_rot.add_argument("--protocol", choices=["all", *ROTATION_GROUPS], default="all")
+    p_rot.add_argument("--pass-stdin", action="store_true", help=pass_help)
+    p_rot.add_argument("--no-restart", action="store_true")
+
+    p_lk = sub.add_parser("lock")
+    p_lk.add_argument("--purge-ram", action="store_true")
+
+    sub.add_parser("render")
+    sub.add_parser("adguard-capture", help="Keep the AdGuard dashboard choices in the vault")
+    p_cp = sub.add_parser("client-params", help="One device's client parameters (P8; default pc)")
+    p_cp.add_argument("--device", default="")
+    sub.add_parser("features", help="Optional listeners the current state wants (for deploy.sh)")
+    p_dev = sub.add_parser("device", help="Devices: own VPN logins (P8) and Fortress DNS ClientIDs (F3)")
+    p_dev.add_argument("action", choices=["add", "remove", "list"])
+    p_dev.add_argument("name", nargs="?", default="")
+    p_reset = sub.add_parser("admin-password-reset", help="New AdGuard admin password (S9)")
+    p_reset.add_argument("--pass-stdin", action="store_true", help=pass_help)
+    return ap
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    {
+        "init": cmd_init,
+        "seal": cmd_seal,
+        "unlock": cmd_unlock,
+        "lock": cmd_lock,
+        "render": cmd_render,
+        "adguard-capture": cmd_adguard_capture,
+        "client-params": cmd_client_params,
+        "admin-password-reset": cmd_admin_password_reset,
+        "rotate": cmd_rotate,
+        "preflight": cmd_preflight,
+        "features": cmd_features,
+        "device": cmd_device,
+    }[args.cmd](args)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

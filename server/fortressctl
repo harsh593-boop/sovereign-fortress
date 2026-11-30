@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 the owner of this repository. All rights reserved.
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 -- see LICENSE and NOTICE.
+# No commercial or corporate use, redistribution or modification without written permission.
+# Sovereign Fortress management entry point (S5).
+#
+# The only program the SSH user may run as root without a password
+# (/etc/sudoers.d/fortress). Subcommands are fixed, arguments are checked against fixed
+# lists, and nothing from the caller is passed through to other programs. Secrets arrive on
+# stdin only.
+set -euo pipefail
+umask 077
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+VAULT=/opt/fortress/server/fortress-vault.py
+RAM_DIR=/mnt/fortress-ram
+SERVICES=(adguardhome sing-box fortress-wg wstunnel fortress-portal fortress-nginx)
+ROTATE_GROUPS="all uuid reality hysteria2 tuic shadowsocks wireguard tokens"
+
+usage() {
+  cat >&2 <<EOF
+Usage: sudo fortressctl <command>
+  status          Vault state, services, certificate expiry, next renewal
+  client-params [device]
+                  Print one device's client connection parameters (JSON; default pc)
+  unlock          Unseal the vault into RAM and start services (passphrase on stdin)
+  seal            Re-seal the current RAM state into the vault (passphrase on stdin)
+  renew           Run the certificate renewal now (renews only when due)
+  rotate [group]  New keys for one group or all (passphrase on stdin; old vault backed up)
+                  groups: ${ROTATE_GROUPS}
+  admin-password reset
+                  New AdGuard admin password, shown once (passphrase on stdin)
+  device list     Devices: portal page, WireGuard address (P8), DoH / DoT / DoQ addresses (F3)
+  device add <name> | device remove <name>
+                  Add a device (own VPN logins, WireGuard peer, portal page, ClientID) or
+                  revoke all of them at once (1-20 of a-z 0-9 -)
+EOF
+  exit 2
+}
+
+if [[ ${EUID} -ne 0 ]]; then
+  echo "fortressctl: run it with sudo" >&2
+  exit 1
+fi
+[[ $# -ge 1 ]] || usage
+cmd="$1"
+shift
+if [[ "$cmd" == "admin-password" ]]; then
+  [[ $# -eq 1 && "$1" == "reset" ]] || usage
+  exec python3 -I "$VAULT" admin-password-reset --pass-stdin
+fi
+if [[ "$cmd" == "device" ]]; then
+  action="${1:-}"
+  case "$action" in
+    list) [[ $# -eq 1 ]] || usage; exec python3 -I "$VAULT" device list ;;
+    add|remove)
+      [[ $# -eq 2 && "$2" =~ ^[a-z0-9][a-z0-9-]{0,19}$ ]] || usage
+      exec python3 -I "$VAULT" device "$action" "$2" ;;
+    *) usage ;;
+  esac
+fi
+if [[ "$cmd" == "client-params" ]]; then
+  [[ $# -eq 0 ]] && exec python3 -I "$VAULT" client-params
+  [[ $# -eq 1 && "$1" =~ ^[a-z0-9][a-z0-9-]{0,19}$ ]] || usage
+  exec python3 -I "$VAULT" client-params --device "$1"
+fi
+if [[ "$cmd" == "rotate" ]]; then
+  [[ $# -le 1 ]] || usage
+  group="${1:-all}"
+  [[ " ${ROTATE_GROUPS} " == *" ${group} "* ]] || usage
+  exec python3 -I "$VAULT" rotate --protocol "$group" --pass-stdin
+fi
+[[ $# -eq 0 ]] || usage
+
+case "$cmd" in
+  status)
+    if [[ -f "${RAM_DIR}/.unlocked" ]]; then echo "vault           unlocked"; else echo "vault           LOCKED (run: sudo fortressctl unlock)"; fi
+    for u in "${SERVICES[@]}"; do
+      printf '%-16s %s\n' "$u" "$(systemctl is-active "$u" 2>/dev/null || true)"
+    done
+    if [[ -f "${RAM_DIR}/tls/fullchain.pem" ]]; then
+      printf '%-16s %s\n' "certificate" "$(openssl x509 -in "${RAM_DIR}/tls/fullchain.pem" -noout -enddate | cut -d= -f2)"
+    fi
+    if [[ -f "${RAM_DIR}/tls/dns/fullchain.pem" ]]; then
+      printf '%-16s %s\n' "dns certificate" "$(openssl x509 -in "${RAM_DIR}/tls/dns/fullchain.pem" -noout -enddate | cut -d= -f2)"
+    fi
+    printf '%-16s %s\n' "next renewal" "$(systemctl list-timers fortress-renew.timer --no-legend 2>/dev/null | awk '{print $1, $2, $3}')"
+    # B12: measured, so the tmpfs and memory caps can be sized from real numbers.
+    printf '%-16s %s\n' "RAM tmpfs" "$(df -h --output=used,size "$RAM_DIR" 2>/dev/null | awk 'NR==2 {print $1 " of " $2}')"
+    printf '%-16s %s\n' "memory" "$(free -m | awk '/^Mem:/ {print $3 " MB used of " $2 " MB"}')"
+    printf '%-16s %s\n' "zram swap" "$(swapon --show=NAME,SIZE,USED --noheadings 2>/dev/null | awk '/zram/ && !n++ {print $2 " (" $3 " used)"}')"
+    # B11: written by the DuckDNS updater when the public address no longer matches the profiles.
+    if [[ -s "${RAM_DIR}/public-ip-changed" ]]; then echo "WARNING: $(head -c 300 "${RAM_DIR}/public-ip-changed")"; fi
+    ;;
+  unlock) exec python3 -I "$VAULT" unlock --pass-stdin --start ;;
+  seal) exec python3 -I "$VAULT" seal --pass-stdin ;;
+  renew)
+    rc=0
+    systemctl start fortress-renew.service || rc=$?
+    journalctl -u fortress-renew.service -n 15 --no-pager -o cat || true
+    exit "$rc"
+    ;;
+  *) usage ;;
+esac

@@ -1,0 +1,70 @@
+# Changelog
+
+## v3.0.0 (unreleased, branch `v3-hardening`)
+
+### Upgrading from v2
+Run `deploy.sh` again with the same arguments: every key is kept. Afterwards:
+- Re-sync every client. The Windows PC and the existing profiles keep working, because the device `pc` inherits the old shared logins, but SS-2022 is now multi-user and needs the new profile, Full mode needs the DNS VIP, and Fortress DNS needs its own certificate name.
+- Note the AdGuard admin login printed once by the first v3 deploy.
+- After any reboot the vault must be unlocked: `sudo fortressctl unlock`.
+- Open the new ports in the cloud firewall if you turn on Fortress DNS.
+
+### Security
+- No default resolver profile anywhere (no one else's NextDNS ID).
+- The portal does each TLS handshake in its own thread with timeouts; connections and failures are bounded.
+- The SSH host key is verified (pinned fingerprint or known_hosts) before any authentication.
+- The vault passphrase travels on stdin only, never on a command line.
+- No login factors are stored or parsed from notes: `fortress.toml` holds the SSH settings, the passphrase lives in the OS keyring, the SSH user may run only `fortressctl` through sudo, and `requirements.txt` lists the client's Python packages.
+- The privacy checker holds detectors only; owner-specific strings live in a local, ignored deny list.
+- Windows client secrets are readable by SYSTEM and Administrators only.
+- `route_localnet` is off; no packets for 127.0.0.0/8 from other interfaces.
+- The AdGuard admin page needs a generated login (bcrypt, cost 12), shown once.
+- One system account per service, each with only its own files; the master secrets are root-only.
+- Tunnel clients cannot reach private, special-purpose or metadata addresses or the server itself (except its own DNS and portal ports, reached via loopback); clients reach their own server outside the tunnel.
+- wstunnel accepts only a secret WebSocket upgrade path.
+- Hysteria 2 inbounds answer probes as an ordinary web page.
+- No borrowed default Reality target; the target is checked from the server before anything changes.
+
+### Fixes
+- Certificates renew twice a day through a timer and a deploy hook that re-seals the vault.
+- Sealing is mandatory; after a reboot the services start only after an unlock (manual, TPM or key file).
+- Re-running deploy keeps every key, checks the passphrase and settings before changing anything, and waits for unattended-upgrades.
+- One DNS address, 10.255.255.53, for every tunnel; AdGuard on port 53; the old port-53 redirects are gone.
+- Public DoT/DoQ exist now.
+- WireGuard over wstunnel keeps the VPS outside the tunnel; loopback DNS is not rate-limited.
+- The Windows client fails closed: sing-box runs as a restarting service, an opt-in kill switch, a tunnel-down warning, and a mode switch that can never leave the PC without internet.
+- Browser DoH policies use the names browsers really read, in Full mode only, restored exactly.
+- Traffic mode no longer hijacks DNS.
+- DuckDNS names follow the server's public address (`duckdns_follow_ip`) with a warning when profiles are out of date; Hysteria 2 and TUIC dial the name; the README explains reserving the IP.
+- Compressed RAM swap (zram) instead of disk swap; AdGuard memory capped; `fortressctl status` shows memory use.
+- The firewall lives in its own chains, so other rules survive a re-deploy (migration tested in a lab).
+- README table of Oracle ingress rules and `tools/oci_open_ports.sh`.
+- Native schema-35 AdGuard template; deploy stops on a bad AdGuard config.
+- AdGuard uses encrypted upstreams only; the upstreams are a setting, with named presets (Quad9, Mullvad, Cloudflare, Control D by default; also Google, AdGuard, NextDNS, DNS4EU). Each lookup goes to one service only (`dns_resolver = "spread"`), so no DNS service sees all of them; `dns_resolver = "recursive"` runs an own Unbound resolver instead, with no DNS service at all.
+- Changes made in AdGuard's dashboard (block lists, rules, blocked services...) are kept in the vault and survive deploys and reboots.
+- Hysteria uses BBR instead of fixed rates; failover covers all five transports every minute; the SS-2022 share link is SIP002.
+- README rewritten from the real configuration and checked by a test.
+
+### Portability
+- PC-specific helpers are the owner's own opt-in hook files, kept outside the project; another VPN adapter is detected and reported instead of killed.
+- arm64 and amd64 binaries pinned by version and SHA-256 in `server/binaries.lock`, with `tools/bump_versions.py`.
+- Deploy checks for Ubuntu 22.04/24.04 or Debian 12.
+- Certificates through any lego DNS provider (`dns_provider`), not only DuckDNS.
+- Install guide in the README: requirements, quick start, clients, unlock after reboot, upgrade, uninstall, troubleshooting. Licence: PolyForm Strict 1.0.0 (`LICENSE`, `NOTICE`): source-available, noncommercial use only; commercial or corporate use, redistribution and changes need the owner's written permission. A plain-language legal notice (`DISCLAIMER.md`): no warranty or liability, lawful use only, not advice, AI-assisted work, third-party software.
+- Deploy asks for the DuckDNS token instead of taking it as an argument; curl gets it on stdin.
+- Every device has its own VPN logins, WireGuard peer, portal page and DNS ID (`fortressctl device add|remove|list`). Adding or removing one changes the WireGuard peers in place, so other WireGuard devices stay connected.
+- The portal states the minimum sing-box version and serves a 1.12-compatible variant; the mobile guide covers NekoBox's remote DNS.
+- GitHub Actions run the offline suite (with sing-box check and AdGuard check-config), shellcheck and gitleaks.
+- IPv4-only behaviour documented.
+- No invented ACME contact address.
+
+### Features
+- One DNS address for every tunnel.
+- Full mode sends every DNS lookup to Fortress AdGuard.
+- Fortress DNS (DoH, DoT, DoQ, DoH3) on its own name, for registered devices only, usable without the VPN.
+- Traffic mode: everything through the VPN except DNS, which works exactly as without it; optional `dns_path = "tunnel"`. IPv6 is refused first, before the sniff rules, so it is refused while the connection is set up: before, the tunnel accepted an IPv6 connection and then closed it, and Chrome's own DNS client (which finds IPv6 addresses in Traffic mode) failed with `ERR_CONNECTION_CLOSED` on such sites, the NextDNS test page among them. Same rule in Full mode and on phones.
+- DNS-only mode: no VPN, Windows' own DoH to Fortress DNS; `off` restores the exact previous state.
+- Optional backup route for when a censor blocks the server's address: VMess over WebSocket + TLS through a CDN (Amazon CloudFront's Free plan) to the server's main name on TCP 443, where the SNI router hands it to a loopback inbound. Not Cloudflare: its Self-Serve Subscription Agreement (2.2.1(j)) forbids using its services for a VPN, and deploy warns about a Cloudflare name. Off by default (`cdn_host`, `FORTRESS_CDN_HOST`); no new port. It is the last member of every profile's automatic choice (portal JSON and its 1.12 variant, Windows Full and Traffic, a `vmess://` NekoBox link). Each device logs in with its own key, and the CDN sees only encrypted VMess, never the sites you visit; the secret path rotates with `tokens`. Turning it on needs only a re-sync of the clients that should use it.
+- Protocol choice: every profile's `proxy` group is a picker with `auto` (fastest, the default), `stealth` (only VLESS-Reality and then the backup route, the two that look like an ordinary HTTPS website) or one protocol. Windows: `fortress.ps1 protocol <choice>` without admin rights, and the previous choice comes back if the new one does not connect. `[client] protocol` in `fortress.toml` sets the default; phones pick in the app or with `&protocol=` on the portal link.
+- Fortress starts with Windows: the last mode chosen (Full, Traffic or DNS-only) starts at boot, before anyone logs in, and a start-up task keeps it working (it restarts a tunnel that stops answering, retries a failed start, and keeps YogaDNS paused where the mode needs it). Off ends both, so another tool can take over; `[client] start_on_boot = false` turns it off. Before, every boot started with Fortress off.
+- The Fortress window (`client/windows/fortress_app.py`, Start menu → Sovereign Fortress): status, the four modes, the protocol picker with a plain explanation of each choice (the same texts as the portal's "Which protocol?" card) and a connection test, with no admin prompts (it runs `fortress.ps1`'s fixed commands). Windows profiles turn on sing-box's local status API (`127.0.0.1:19190`, random secret readable only by SYSTEM, Administrators and the installing user) so it can show the protocol in use and each protocol's delay.

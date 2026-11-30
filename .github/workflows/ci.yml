@@ -1,0 +1,92 @@
+# Copyright (c) 2026 the owner of this repository. All rights reserved.
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 -- see LICENSE and NOTICE.
+# No commercial or corporate use, redistribution or modification without written permission.
+# P12: offline suite, shellcheck, sing-box check, AdGuard --check-config and gitleaks on every
+# push and pull request. Binaries are pinned by version and SHA-256: sing-box and AdGuard Home
+# from server/binaries.lock (the same pins the server installs), gitleaks below.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    env:
+      FORTRESS_CI: "1"   # P7: the sing-box, AdGuard and PowerShell checks fail instead of skipping
+      GITLEAKS_VER: "8.30.1"
+      GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0   # gitleaks scans the full history
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Python dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Unbound (unbound-checkconf for dns_resolver = recursive)
+        run: |
+          set -euo pipefail
+          sudo apt-get -o DPkg::Lock::Timeout=300 update -qq
+          sudo apt-get -o DPkg::Lock::Timeout=300 install -y -qq --no-install-recommends unbound
+          unbound-checkconf -h | head -n 1 || true
+
+      - name: Pinned sing-box and AdGuard Home (server/binaries.lock)
+        run: |
+          set -euo pipefail
+          pin() { sed -n "s/^$1=//p" server/binaries.lock; }
+          fetch() {  # url sha256 out
+            curl -fsSL --retry 3 -o "$3" "$1"
+            echo "$2  $3" | sha256sum -c -
+          }
+          mkdir -p "$RUNNER_TEMP/bin"
+          v="$(pin SINGBOX_VER)"
+          fetch "https://github.com/SagerNet/sing-box/releases/download/v${v}/sing-box-${v}-linux-amd64.tar.gz" \
+            "$(pin SINGBOX_LINUX_AMD64_SHA256)" "$RUNNER_TEMP/sb.tgz"
+          # Whole archives are extracted (member names may carry a "./" prefix), as install-binaries.sh does.
+          mkdir -p "$RUNNER_TEMP/sb" "$RUNNER_TEMP/agh"
+          tar -xzf "$RUNNER_TEMP/sb.tgz" -C "$RUNNER_TEMP/sb"
+          install -m 0755 "$(find "$RUNNER_TEMP/sb" -type f -name sing-box | head -n 1)" "$RUNNER_TEMP/bin/sing-box"
+          v="$(pin ADGUARD_VER)"
+          fetch "https://github.com/AdguardTeam/AdGuardHome/releases/download/v${v}/AdGuardHome_linux_amd64.tar.gz" \
+            "$(pin ADGUARD_LINUX_AMD64_SHA256)" "$RUNNER_TEMP/agh.tgz"
+          tar -xzf "$RUNNER_TEMP/agh.tgz" -C "$RUNNER_TEMP/agh"
+          install -m 0755 "$(find "$RUNNER_TEMP/agh" -type f -name AdGuardHome | head -n 1)" "$RUNNER_TEMP/bin/AdGuardHome"
+          echo "FORTRESS_SINGBOX=$RUNNER_TEMP/bin/sing-box" >> "$GITHUB_ENV"
+          echo "FORTRESS_ADGUARDHOME=$RUNNER_TEMP/bin/AdGuardHome" >> "$GITHUB_ENV"
+
+      - name: Offline suite (sing-box check, AdGuard --check-config, PowerShell parser; none skipped)
+        run: |
+          pwsh --version
+          python -m unittest tests.test_offline_suite -v
+
+      - name: Repository privacy gate
+        run: python tools/check_repo_privacy.py
+
+      - name: shellcheck
+        # Errors fail the build; warnings are shown. Raise to -S warning once the scripts are clean.
+        run: |
+          shellcheck --version
+          shellcheck -S warning server/*.sh server/fortressctl server/fortress-cert-deployed tests/*.sh tools/*.sh || true
+          shellcheck -S error server/*.sh server/fortressctl server/fortress-cert-deployed tests/*.sh tools/*.sh
+
+      - name: gitleaks (full git history and working tree)
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/gl.tgz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VER}/gitleaks_${GITLEAKS_VER}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gl.tgz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/gl"
+          tar -xzf "$RUNNER_TEMP/gl.tgz" -C "$RUNNER_TEMP/gl"
+          gl="$(find "$RUNNER_TEMP/gl" -type f -name gitleaks | head -n 1)"
+          "$gl" git --no-banner --redact .
+          "$gl" dir --no-banner --redact .

@@ -1,0 +1,144 @@
+# Copyright (c) 2026 the owner of this repository. All rights reserved.
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 -- see LICENSE and NOTICE.
+# No commercial or corporate use, redistribution or modification without written permission.
+# Sovereign Fortress AdGuard Home config: native schema 35 for AdGuard Home v1.0.0 (B16).
+# fortress-vault.py renders it into /mnt/fortress-ram/adguard; __NAME__ are placeholders.
+http:
+  # F3: AdGuard binds its HTTPS listener (DoH + login page, port 8445) to this address.
+  # 127.0.0.1 while public DNS is off; 0.0.0.0 (admin_access public) or the DNS VIP (vpn-only)
+  # with it. Plain port 3001 is never opened in the firewall.
+  address: __HTTP_ADDRESS__
+  session_ttl: 168h
+  pprof:
+    enabled: false
+    port: 6060
+  doh:
+    routes:
+      - GET /dns-query/{ClientID}
+      - POST /dns-query/{ClientID}
+    insecure_enabled: false
+# S9: generated at init, bcrypt cost 12, stored only as a hash in the vault.
+users:
+  - name: "__ADMIN_USER__"
+    password: "__ADMIN_BCRYPT__"
+auth_attempts: 5
+block_auth_min: 30
+http_proxy: ""
+language: en
+theme: dark
+dns:
+  # F1: loopback and the DNS VIP that every tunnel uses. F3 adds the VPS's own address for
+  # public DoT/DoQ (port 53 there stays closed in the firewall). Not 0.0.0.0, which would
+  # collide with systemd-resolved on 127.0.0.53.
+  bind_hosts: __BIND_HOSTS__
+  port: 53
+  anonymize_client_ip: true
+  ratelimit: 30
+  # B7: tunnel queries arrive from the VIP or loopback; one shared limit would throttle every
+  # device together. Public listeners keep the per-IP limit (F3: DoH via the port 443 router
+  # shares one source address, so it is exempt too; it still needs a ClientID).
+  ratelimit_whitelist: __RATELIMIT_WHITELIST__
+  ratelimit_subnet_len_ipv4: 24
+  ratelimit_subnet_len_ipv6: 56
+  refuse_any: true
+  # B17: encrypted upstreams only (setting `upstreams`; presets resolved), or the local Unbound
+  # with dns_resolver = "recursive". The line below expands to one entry each.
+  upstream_dns:
+    - __UPSTREAMS__
+  upstream_dns_file: ""
+  # Bootstrap only resolves the upstream host names.
+  bootstrap_dns:
+    - tls://9.9.9.9
+    - 149.112.112.112
+  fallback_dns:
+    - https://dns11.quad9.net/dns-query
+  # Privacy: each lookup goes to ONE upstream, so no single DNS service sees all of them.
+  upstream_mode: load_balance
+  fastest_timeout: 1s
+  # F3: with public DNS on, only the internal addresses (loopback, VIP, WireGuard) and the
+  # registered device ClientIDs get answers; anything else is REFUSED. Empty = internal only.
+  allowed_clients: __ALLOWED_CLIENTS__
+  disallowed_clients: []
+  # F3: nobody may set X-Forwarded-For / X-Real-IP. AdGuard's default trusts 127.0.0.0/8, and
+  # the port 443 router connects from loopback, so a forged header could pose as an
+  # allowed address and skip the ClientID check.
+  trusted_proxies: []
+  serve_http3: __SERVE_HTTP3__
+  use_http3_upstreams: false
+  blocked_hosts:
+    - version.bind
+    - id.server
+    - hostname.bind
+  cache_enabled: true
+  cache_size: 4194304
+  cache_ttl_min: 60
+  cache_ttl_max: 86400
+  cache_optimistic: true
+  cache_optimistic_answer_ttl: 30s
+  cache_optimistic_max_age: 12h
+  bogus_nxdomain: []
+  aaaa_disabled: true
+  enable_dnssec: true
+  edns_client_subnet:
+    custom_ip: ""
+    enabled: false
+    use_custom: false
+  max_goroutines: 100
+  handle_ddr: false
+  ipset: []
+  filtering_enabled: true
+  filters_update_interval: 24
+  parental_enabled: false
+  safebrowsing_enabled: true
+  protection_enabled: true
+tls:
+  enabled: true
+  # F3: the DNS name (DoT/DoQ ClientIDs are sub-names of it, hence the wildcard certificate
+  # in tls/dns); the main domain and tls/ while public DNS is off.
+  server_name: __TLS_SERVER_NAME__
+  force_https: __FORCE_HTTPS__
+  port_https: __PORT_HTTPS__
+  port_dns_over_tls: 853
+  port_dns_over_quic: 853
+  certificate_path: __AGH_TLS_DIR__/fullchain.pem
+  private_key_path: __AGH_TLS_DIR__/privkey.pem
+querylog:
+  enabled: false
+  file_enabled: false
+  interval: 24h
+  size_memory: 0
+  ignored: []
+  ignored_enabled: false
+statistics:
+  enabled: false
+  interval: 24h
+  ignored: []
+  ignored_enabled: false
+filters:
+  - enabled: true
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_1.txt
+    name: AdGuard DNS filter
+    id: 1
+  - enabled: true
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_49.txt
+    name: HaGeZi Light Blocklist
+    id: 2
+whitelist_filters: []
+user_rules:
+  - '@@||api.ipify.org^'
+  - '@@||ipinfo.io^'
+  - '@@||icanhazip.com^'
+  # F2: Firefox's canary domain (NXDOMAIN turns off its automatic DoH) and iCloud Private
+  # Relay, which would otherwise carry Safari's DNS around AdGuard.
+  - '||use-application-dns.net^$dnsrewrite=NXDOMAIN;;'
+  - '||mask.icloud.com^$dnsrewrite=NXDOMAIN;;'
+  - '||mask-h2.icloud.com^$dnsrewrite=NXDOMAIN;;'
+dhcp:
+  enabled: false
+# B16: explicit, so AdGuard no longer logs "reading logging settings: no value". Logs go to
+# stderr (the volatile journal); no log file on disk.
+log:
+  enabled: true
+  file: ""
+  verbose: false
+schema_version: 35

@@ -1,0 +1,39 @@
+# Secrets, credentials, and host-specific artifacts
+*.key
+*.pem
+*.crt
+*.p12
+*.enc
+*.luks
+keys.txt
+topt.txt
+totp*.txt
+.env
+.env.*
+params.json
+fortress_config.json
+client_profiles.txt
+fortress-wireguard*.conf
+fortress.toml
+vault.pass
+# Owner-specific literals for tools/check_repo_privacy.py (never commit)
+.privacy-denylist.txt
+!*.example.*
+!*.template.*
+
+# Generated / downloaded runtime files and binaries
+*.exe
+*.dll
+*.zip
+*.tar.gz
+*.log
+__pycache__/
+*.pyc
+.pytest_cache/
+bin/
+dist/
+build/
+.last_ssh_step
+full.json
+traffic.json
+logs/

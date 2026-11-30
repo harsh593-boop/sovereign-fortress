@@ -1,0 +1,286 @@
+{
+  "log": {
+    "level": "warn",
+    "timestamp": true
+  },
+  "dns": {
+    "servers": [
+      {
+        "tag": "local",
+        "type": "local"
+      }
+    ],
+    "final": "local",
+    "strategy": "ipv4_only"
+  },
+  "inbounds": [
+    {
+      "type": "tun",
+      "tag": "tun-in",
+      "interface_name": "fortress0",
+      "address": [
+        "172.19.0.1/30",
+        "fdfe:dcba:9876::1/126"
+      ],
+      "mtu": 1400,
+      "auto_route": true,
+      "strict_route": true,
+      "stack": "gvisor",
+      "route_address": [
+        "0.0.0.0/1",
+        "128.0.0.0/1",
+        "::/1",
+        "8000::/1",
+        "__DNS_SERVER_ROUTES__"
+      ],
+      "dns_mode": "disabled"
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "selector",
+      "tag": "proxy",
+      "outbounds": [
+        "auto",
+        "stealth",
+        "vless-reality",
+        "hy2-std",
+        "tuic-v5",
+        "ss2022",
+        "hy2-sal",
+        "__CDN_MEMBER__"
+      ],
+      "default": "__DEFAULT_PROTOCOL__",
+      "interrupt_exist_connections": true
+    },
+    {
+      "type": "urltest",
+      "tag": "auto",
+      "outbounds": [
+        "vless-reality",
+        "hy2-std",
+        "tuic-v5",
+        "ss2022",
+        "hy2-sal",
+        "__CDN_MEMBER__"
+      ],
+      "url": "https://www.gstatic.com/generate_204",
+      "interval": "1m",
+      "tolerance": 80
+    },
+    {
+      "type": "urltest",
+      "tag": "stealth",
+      "outbounds": [
+        "vless-reality",
+        "__CDN_MEMBER__"
+      ],
+      "url": "https://www.gstatic.com/generate_204",
+      "interval": "1m",
+      "tolerance": 30000
+    },
+    {
+      "type": "vless",
+      "tag": "vless-reality",
+      "server": "__SERVER_IPV4__",
+      "server_port": 443,
+      "uuid": "__UUID__",
+      "flow": "xtls-rprx-vision",
+      "tls": {
+        "enabled": true,
+        "server_name": "__REALITY_SNI__",
+        "utls": {
+          "enabled": true,
+          "fingerprint": "chrome"
+        },
+        "reality": {
+          "enabled": true,
+          "public_key": "__REALITY_PUBLIC_KEY__",
+          "short_id": "__REALITY_SHORT_ID__"
+        }
+      }
+    },
+    {
+      "type": "hysteria2",
+      "tag": "hy2-std",
+      "server": "__DOMAIN__",
+      "server_port": 8443,
+      "password": "__HY2_PASSWORD__",
+      "tls": {
+        "enabled": true,
+        "server_name": "__DOMAIN__",
+        "alpn": [
+          "h3"
+        ]
+      }
+    },
+    {
+      "type": "tuic",
+      "tag": "tuic-v5",
+      "server": "__DOMAIN__",
+      "server_port": 443,
+      "uuid": "__UUID__",
+      "password": "__TUIC_PASSWORD__",
+      "congestion_control": "bbr",
+      "udp_relay_mode": "native",
+      "tls": {
+        "enabled": true,
+        "server_name": "__DOMAIN__",
+        "alpn": [
+          "h3"
+        ]
+      }
+    },
+    {
+      "type": "shadowsocks",
+      "tag": "ss2022",
+      "server": "__SERVER_IPV4__",
+      "server_port": 10443,
+      "method": "2022-blake3-aes-256-gcm",
+      "password": "__SS2022_PASSWORD__"
+    },
+    {
+      "type": "hysteria2",
+      "tag": "hy2-sal",
+      "server": "__DOMAIN__",
+      "server_port": 9444,
+      "password": "__HY2_PASSWORD__",
+      "obfs": {
+        "type": "salamander",
+        "password": "__SALAMANDER_PASSWORD__"
+      },
+      "tls": {
+        "enabled": true,
+        "server_name": "__DOMAIN__",
+        "alpn": [
+          "h3"
+        ]
+      }
+    },
+    "__CDN_OUTBOUND__",
+    {
+      "type": "direct",
+      "tag": "direct"
+    }
+  ],
+  "experimental": {
+    "clash_api": {
+      "external_controller": "127.0.0.1:19190",
+      "secret": "__CLASH_SECRET__"
+    }
+  },
+  "route": {
+    "rule_set": [
+      {
+        "tag": "doh-providers",
+        "type": "inline",
+        "rules": [
+          {
+            "domain_suffix": [
+              "__DOH_DOMAINS__"
+            ]
+          }
+        ]
+      }
+    ],
+    "rules": [
+      {
+        "type": "logical",
+        "mode": "and",
+        "rules": [
+          {
+            "ip_version": 6
+          },
+          {
+            "port": [
+              53,
+              853
+            ],
+            "invert": true
+          }
+        ],
+        "action": "reject"
+      },
+      {
+        "port": [
+          443
+        ],
+        "action": "sniff",
+        "timeout": "1s"
+      },
+      {
+        "port": [
+          443
+        ],
+        "invert": true,
+        "action": "sniff"
+      },
+      {
+        "ip_cidr": [
+          "__SERVER_IPV4__/32"
+        ],
+        "outbound": "direct"
+      },
+      {
+        "ip_cidr": [
+          "__DNS_VIP__/32"
+        ],
+        "outbound": "proxy"
+      },
+      {
+        "ip_version": 4,
+        "ip_is_private": true,
+        "outbound": "direct"
+      },
+      {
+        "protocol": "dns",
+        "outbound": "__DNS_OUTBOUND__"
+      },
+      {
+        "port": [
+          53,
+          853
+        ],
+        "outbound": "__DNS_OUTBOUND__"
+      },
+      {
+        "rule_set": [
+          "doh-providers"
+        ],
+        "outbound": "__DNS_OUTBOUND__"
+      },
+      {
+        "ip_cidr": [
+          "__DOH_IPS__"
+        ],
+        "port": [
+          443
+        ],
+        "outbound": "__DNS_OUTBOUND__"
+      },
+      {
+        "process_name": [
+          "__DNS_PROCESSES__"
+        ],
+        "outbound": "__DNS_OUTBOUND__"
+      },
+      {
+        "domain_suffix": [
+          "__DNS_TLS_NAME__"
+        ],
+        "outbound": "__DNS_OUTBOUND__"
+      },
+      {
+        "ip_version": 6,
+        "action": "reject"
+      },
+      {
+        "ip_is_private": true,
+        "outbound": "direct"
+      }
+    ],
+    "final": "proxy",
+    "default_domain_resolver": "local",
+    "auto_detect_interface": true
+  }
+}

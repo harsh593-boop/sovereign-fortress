@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 the owner of this repository. All rights reserved.
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 -- see LICENSE and NOTICE.
+# No commercial or corporate use, redistribution or modification without written permission.
+# lego deploy hook (B1). lego runs it only when a certificate was actually created or renewed.
+# Installs the new certificate into RAM, restarts the services that load it once at start,
+# and re-seals the vault so a reboot never restores a stale certificate.
+#
+# FORTRESS_DOMAIN      certificate name (default: FORTRESS_DOMAIN from acme.env, the main name)
+# FORTRESS_TLS_SUBDIR  "" for the main certificate (tls/), "dns" for the F3 DNS name (tls/dns/)
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+RAM_DIR=/mnt/fortress-ram
+ENV_FILE="${RAM_DIR}/acme.env"
+DOMAIN="${FORTRESS_DOMAIN:-}"
+if [[ -z "$DOMAIN" && -f "$ENV_FILE" ]]; then
+  DOMAIN="$(sed -n 's/^FORTRESS_DOMAIN=//p' "$ENV_FILE" | sed -n 1p)"
+fi
+[[ "$DOMAIN" =~ ^[A-Za-z0-9.-]+$ ]] || { echo "fortress-cert-deployed: no valid domain" >&2; exit 1; }
+SUB="${FORTRESS_TLS_SUBDIR:-}"
+[[ -z "$SUB" || "$SUB" == dns ]] || { echo "fortress-cert-deployed: FORTRESS_TLS_SUBDIR must be empty or dns" >&2; exit 1; }
+
+LEGO_PATH="${FORTRESS_LEGO_PATH:-${RAM_DIR}/lego}"
+[[ "$LEGO_PATH" == "${RAM_DIR}/"* ]] || { echo "fortress-cert-deployed: lego path must be under ${RAM_DIR}" >&2; exit 1; }
+SRC="${LEGO_PATH}/certificates/${DOMAIN}"
+install -d -o root -g fortress-tls -m 0750 "${RAM_DIR}/tls"
+TLS_DIR="${RAM_DIR}/tls${SUB:+/${SUB}}"
+install -d -o root -g fortress-tls -m 0750 "$TLS_DIR"
+# Write next to the target, then rename: readers never see a half-written file. Key first,
+# then certificate, keeps the mismatch window to one rename.
+install -m 0640 -o root -g fortress-tls "${SRC}.key" "${TLS_DIR}/privkey.pem.new"
+install -m 0640 -o root -g fortress-tls "${SRC}.crt" "${TLS_DIR}/fullchain.pem.new"
+mv -f "${TLS_DIR}/privkey.pem.new" "${TLS_DIR}/privkey.pem"
+mv -f "${TLS_DIR}/fullchain.pem.new" "${TLS_DIR}/fullchain.pem"
+
+# sing-box watches its certificate files and reloads them by itself (verified on 1.14.3).
+# The DNS certificate is used by AdGuard only; nginx routes on SNI and holds no certificate.
+if [[ "$SUB" == dns ]]; then UNITS=(adguardhome); else UNITS=(adguardhome fortress-portal wstunnel); fi
+for unit in "${UNITS[@]}"; do
+  systemctl try-restart "$unit" || echo "WARNING: restart of ${unit} failed" >&2
+done
+
+if [[ -f "${RAM_DIR}/.vault-key" ]]; then
+  python3 -I /opt/fortress/server/fortress-vault.py seal --ram-key
+else
+  echo "Vault not unlocked yet (first issuance during deploy); deploy seals it next."
+fi
+logger -t fortress-renew "certificate for ${DOMAIN} installed: $(openssl x509 -in "${TLS_DIR}/fullchain.pem" -noout -enddate)"

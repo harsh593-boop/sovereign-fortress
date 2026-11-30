@@ -1,0 +1,301 @@
+# Sovereign Fortress
+
+A self-hosted VPN and private DNS on one small cloud server, built to keep working on networks that block or inspect VPN traffic. Secrets live only in RAM and in an encrypted vault, the VPN speaks five protocols with automatic failover (plus an optional backup route through a CDN for when the server's own address is blocked), and AdGuard Home answers DNS without logging it. The Windows client switches between Full, Traffic and DNS-only modes and can always put the PC back exactly as it was. Phones use the official sing-box app.
+
+- **Server** (`server/`): Ubuntu 22.04/24.04 or Debian 12, amd64 or arm64 (an Oracle Cloud Always Free VM is the reference).
+- **Windows 11 client** (`client/windows/`): sing-box with a TUN adapter, controlled by `fortress.ps1`.
+- **Phones** (`client/mobile/README.md`): sing-box, NekoBox or WireGuard, each device with its own logins.
+- **Tools** (`tools/`) and **tests** (`tests/`): sync, version pins, Oracle firewall helper, offline suite, live checks, labs.
+
+**Licence:** source-available under the PolyForm Strict License 1.0.0 ([LICENSE](LICENSE), [NOTICE](NOTICE)): noncommercial use only; commercial or corporate use, redistribution and modified versions need the copyright holder's written permission. Provided as is, without warranty or liability, at your own risk; use it only where and how it is lawful for you. Read the [legal notice](DISCLAIMER.md) before you use it. Large parts of the code were written with an AI assistant and then reviewed and tested by the maintainer ([AI-assisted work](DISCLAIMER.md#ai-assisted-work)). Copyright (c) 2026 the owner of this repository; all rights reserved except those the licence grants. Changes: see [CHANGELOG.md](CHANGELOG.md).
+
+## Contents
+1. [What you need](#what-you-need)
+2. [Install the server](#install-the-server)
+3. [Set up Windows](#set-up-windows)
+4. [Phones and other devices](#phones-and-other-devices)
+5. [After a server reboot](#after-a-server-reboot)
+6. [Upgrade](#upgrade)
+7. [Uninstall](#uninstall)
+8. [Troubleshooting](#troubleshooting)
+9. [Reference](#reference): modes, protocol choice, devices, Fortress DNS, backup route through a CDN, Reality target, DNS providers, Oracle ingress rules, keeping the address, IPv4 only, how it is built, verification
+
+## What you need
+- A VPS with a public IPv4 address, 1 GB RAM or more, and a supported OS (above). `deploy.sh` stops on anything else (`FORTRESS_ALLOW_UNSUPPORTED_OS=1` tries anyway).
+- A DNS name for it: a free [DuckDNS](https://www.duckdns.org) name and its token (the default), or your own domain at any [DNS provider lego supports](https://go-acme.github.io/lego/dns/) ([below](#another-dns-provider-instead-of-duckdns)).
+- A Reality target: a real TLS 1.3 + HTTP/2 website near your VPS ([below](#choosing-a-reality-target)).
+- The cloud firewall opened for the VPN ports ([Oracle ingress rules](#oracle-cloud-ingress-rules)).
+- For Windows: Python 3.11 or newer, and an administrator account for the one-time install.
+- Optional: an AWS account for the [backup route](#backup-route-through-a-cdn) through Amazon CloudFront (free plan).
+
+## Install the server
+On the VPS, as a user with sudo:
+
+```
+git clone <this repository> sovereign-fortress
+cd sovereign-fortress/server
+sudo ./deploy.sh <name>.duckdns.org - <public IPv4> <reality target>
+```
+
+- `-` makes deploy ask for the DuckDNS token instead of taking it on the command line.
+- deploy asks for a **vault passphrase** (twice on the first run). Keep it safe: it is the only way to start the VPN after a reboot.
+- On the first run it prints the **AdGuard admin login** once. Note it.
+- Optional settings are environment variables listed at the top of `deploy.sh` and explained in `fortress.example.toml`, for example `FORTRESS_DNS_DOMAIN=dns.<name>.duckdns.org` for [Fortress DNS](#fortress-dns-without-the-vpn).
+
+What deploy does, in order: checks the passphrase and settings against an existing deployment, checks the Reality target from the VPS, installs pinned and SHA-256-verified binaries (`server/binaries.lock`), creates the RAM disk and service accounts, gets Let's Encrypt certificates (DNS-01), renders every config into RAM, seals the vault, applies the firewall and starts the services. Running it again keeps every key, so existing clients keep working.
+
+Then open the cloud firewall ([Oracle ingress rules](#oracle-cloud-ingress-rules)), and reserve the public IP ([why](#keep-the-servers-address)).
+
+Each device's portal page is listed by `sudo fortressctl device list`.
+
+## Set up Windows
+One-time, in a normal PowerShell in the repository folder:
+
+1. `pip install -r requirements.txt`
+2. Copy `fortress.example.toml` to `%LOCALAPPDATA%\SovereignFortress\fortress.toml` and fill in `[client.ssh]`. Pin the server's SSH key: run `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the server console and put the `SHA256:...` value in `host_key_fingerprint`.
+3. Load your SSH key into the Windows "OpenSSH Authentication Agent" (`ssh-add <key>`) or set `key_file`.
+4. Store the vault passphrase in Windows Credential Manager: `python tools\fortress_sync.py vault-pass set`.
+5. `python tools\fortress_sync.py sync` fetches this PC's parameters (`[client] device`, default `pc`) and stages verified sing-box, wstunnel and WinSW binaries and the client files. You type the 2FA code at each SSH login.
+6. In an **administrator** PowerShell: `powershell -ExecutionPolicy Bypass -File client\windows\fortress.ps1 install`. This is the only UAC prompt: it installs to `C:\Program Files\SovereignFortress` and registers scheduled tasks so mode switches need no admin rights.
+
+Day to day (no admin needed): `fortress.ps1 full`, `traffic`, `dns-only`, `off` and `status` ([modes](#modes)). `fortress.ps1 killswitch on` blocks all traffic outside the tunnel while a mode is on. `fortress.ps1 protocol stealth` (or `auto`, or one protocol) picks the protocol ([protocol choice](#protocol-choice)).
+
+**The Fortress window**: Start menu → **Sovereign Fortress** (install adds it when Python's `pythonw.exe` is present). It shows the mode, kill switch, protocol choice, the protocol in use right now and whether the backup route is on. It has buttons for the four modes, a protocol picker that says what the selected protocol is for ([which protocol?](#which-protocol)) and **Test connection**, which shows the address the internet sees and how fast each protocol answers. It runs the same `fortress.ps1` commands, so it never asks for admin rights.
+
+## Phones and other devices
+Every device has its own logins. `pc` and `phone` exist from the start; `sudo fortressctl device add tablet` adds one. Open the device's portal page (from `fortressctl device list`) on that device and import a profile. Details for Android and iOS: [client/mobile/README.md](client/mobile/README.md).
+
+## After a server reboot
+The secrets live in RAM, so after a reboot the VPN stays off until the vault is unlocked (`unlock_mode = "manual"`, the default):
+- from Windows: `python tools\fortress_sync.py unlock-vps`
+- or on the server: `sudo fortressctl unlock` (asks for the passphrase)
+
+While the server is locked, a PC in Full mode with the kill switch on has no internet at all, and in Full or DNS-only mode its DNS goes through the server, so the server's own name does not resolve. `unlock-vps` handles this: if it cannot reach the server while the VPN is on, it turns the VPN off, unlocks, and turns the same mode back on (also after a failed unlock, so the kill switch keeps protecting you). For an SSH login of your own, use the server's IP address, or run `fortress.ps1 off` first.
+
+`tpm` (sealed to the VM's TPM2, systemd 250+) and `keyfile` unlock automatically; see `unlock_mode` in `fortress.example.toml` for what each one trades away.
+
+## Upgrade
+- **Fortress:** `git pull`, then run the same `deploy.sh` command again. Keys, devices and settings are kept; deploy says when clients need a re-sync.
+- **Pinned binaries:** `python tools/bump_versions.py singbox --latest-patch` (or `all --fill-missing`) updates `server/binaries.lock` with new versions and SHA-256 sums and runs the offline suite; deploy then installs them.
+- **Windows client:** `python tools\fortress_sync.py sync`, then `fortress.ps1 install` again (administrator).
+- **OS release upgrades** (for example Ubuntu 22.04 to 24.04): lock the vault first (`sudo python3 -I /opt/fortress/server/fortress-vault.py lock`), upgrade and reboot, then unlock and run `deploy.sh` again.
+
+## Uninstall
+- **Windows:** `fortress.ps1 off`, then `fortress.ps1 uninstall` (administrator). This restores the DNS and firewall state from before the first mode, removes the services and tasks, and gives back anything a hook set aside.
+- **Server:**
+  ```
+  sudo systemctl disable --now fortress-renew.timer fortress-duckdns.timer fortress-nginx fortress-portal wstunnel fortress-wg sing-box adguardhome fortress-dns-vip
+  sudo rm -f /etc/systemd/system/{fortress-*,adguardhome,sing-box,wstunnel}.{service,timer} /etc/sudoers.d/fortress /etc/sysctl.d/99-fortress.conf
+  sudo systemctl daemon-reload
+  sudo umount /mnt/fortress-ram; sudo rm -rf /opt/fortress /var/lib/fortress
+  ```
+  `/var/lib/fortress` holds the encrypted vault and its backups; keep a copy if you may come back. Last, the firewall: open the policies **first** (the `FORTRESS-IN` chain is what lets SSH in), then remove the chains and save:
+  ```
+  sudo iptables -P INPUT ACCEPT; sudo iptables -P FORWARD ACCEPT; sudo ip6tables -P INPUT ACCEPT; sudo ip6tables -P FORWARD ACCEPT
+  for t in "filter INPUT FORTRESS-IN" "filter FORWARD FORTRESS-FWD" "nat POSTROUTING FORTRESS-NAT"; do set -- $t
+    sudo iptables -t $1 -D $2 -j $3; sudo iptables -t $1 -F $3; sudo iptables -t $1 -X $3; done
+  for t in "INPUT FORTRESS-IN6" "FORWARD FORTRESS-FWD6"; do set -- $t
+    sudo ip6tables -D $1 -j $2; sudo ip6tables -F $2; sudo ip6tables -X $2; done
+  sudo netfilter-persistent save
+  ```
+
+## Troubleshooting
+- **Every protocol times out from outside:** the cloud firewall. Check the [Oracle ingress rules](#oracle-cloud-ingress-rules) (ports in *Destination* Port Range), or run `tools/oci_open_ports.sh`.
+- **Only the backup route works on one network:** that network blocks the server's address. The profiles keep working through the CDN ([backup route](#backup-route-through-a-cdn)); everything else stays the same.
+- **The VPN stopped after the server rebooted:** the vault is locked. [Unlock it](#after-a-server-reboot). `sudo fortressctl status` shows "LOCKED".
+- **No internet on the PC in Full mode:** run `fortress.ps1 off` (always restores the previous state), then `fortress.ps1 status` and `C:\ProgramData\SovereignFortress\last-error.log` (administrator) for the reason.
+- **"Another VPN looks active":** WireGuard, OpenVPN, Tailscale and similar fight over routes and DNS. Disconnect it, or let a [hook](#modes) of your own do it.
+- **The server's address changed:** `sudo fortressctl status` says so; run `FORTRESS_APPLY_SETTINGS=1 ./deploy.sh` with the new address and re-sync the clients ([why](#keep-the-servers-address)).
+- **Certificates:** `sudo fortressctl status` shows their expiry and the next renewal; `sudo fortressctl renew` renews now if due. Test a new setup against Let's Encrypt staging with `FORTRESS_ACME_SERVER=letsencrypt-staging`.
+- **A device was lost:** `sudo fortressctl device remove <name>` revokes its logins, WireGuard peer, portal page and DNS ID at once.
+
+## Reference
+
+### Modes
+| Mode | Traffic goes | DNS answered by | Changes DNS settings? |
+| --- | --- | --- | --- |
+| `full` | VPN | Fortress AdGuard, forced (`dns_mode: hijack`; YogaDNS paused, browser DoH policies off) | Yes; restored on `off` |
+| `traffic` | VPN | Whatever this PC already uses (`dns_mode: disabled`) | No |
+| `dns-only` | Direct, no VPN | Fortress AdGuard over Windows' own DoH, with this device's ID | Yes; restored on `off` |
+| `off` | Direct | Whatever this PC already uses | Restores the pre-Fortress state |
+
+- **Traffic mode** keeps every DNS setup working exactly as without the VPN: the router or campus resolver, a manual address, Windows DoH, browser Secure DNS, YogaDNS, dnscrypt-proxy, the NextDNS app. DNS leaves from your own connection (plain DNS, port 853, the DoH resolvers in `client/common/doh-providers.json` and the DNS programs listed there go direct); everything else, WebRTC/STUN included, goes through the tunnel. It stops no program and changes no setting. With `dns_path = "tunnel"` (`[client.traffic]`; the portal offers both profiles) that same DNS travels through the VPN to the same public resolver instead, using the device's `-traffic` login so the server passes it on rather than answering from AdGuard; LAN and campus resolvers stay direct. Your own DNS servers are added as `/32` tunnel routes, and if Windows' `strict_route` firewall rules still block your DNS, the client drops `strict_route` for this mode (`status` shows which).
+- **DNS-only** needs Fortress DNS. It points every network adapter at the VPS address with a Windows DoH template for this PC's device ID (`https://<dns name>/dns-query/<id>`, port 443), pauses YogaDNS and sets browser DoH policies. It checks that a known ad domain is now blocked, and turns itself off again if not.
+- **Off** restores exactly what was there before the first mode started: firewall, interface DNS servers, Windows DoH entries and per-adapter DoH settings, browser policies, and YogaDNS (started again only if it was running before).
+- sing-box runs as a Windows service that restarts within seconds if it exits; a per-user watchdog warns if the tunnel stays down. The install registers `SYSTEM` scheduled tasks (`\SovereignFortress\`) so mode switches need no UAC prompt.
+- **Starts with Windows:** the last mode you chose (Full, Traffic or DNS-only) starts again at every boot, before anyone logs in, once a network is up. A start-up task then checks every 30 seconds that it works: it restarts the tunnel after three failed checks in a row (the kill switch stays on meanwhile), tries a failed start again after 30 seconds and then up to every 5 minutes (you have your normal connection in between), and keeps YogaDNS paused in Full and DNS-only mode even though YogaDNS starts itself at logon. Choosing **Off** stops all of it, so Windows starts with Fortress off and another VPN or DNS tool can take over; the next mode you choose becomes the start-up mode again. `fortress.ps1 status` and the window show it ("Start-up" / "Starts with Windows"); the task's log is `C:\ProgramData\SovereignFortress\logs\autostart.log`. `start_on_boot = false` in `[client]` of `fortress.toml` turns it off (every boot starts with Fortress off).
+- Before Full or Traffic mode starts, the client warns when another VPN adapter is up and asks when someone is at the keyboard; it stops nothing by itself. Helpers for one particular PC (for example, one that pauses another VPN app while Full mode runs) are your own PowerShell files, `hooks\<name>.ps1` next to `fortress.toml`; none ship with Fortress and they stay on your computer. `<name> = true` under `[client.hooks]` turns one on; `fortress.example.toml` shows what a hook defines.
+- The sync and verification tools are Python, so they keep working where local firewall rules block network access for `powershell.exe` or `curl.exe`.
+
+### Protocol choice
+Every profile's `proxy` group is a picker. The sing-box apps on phones show it as a list.
+
+| Choice | What it does |
+| --- | --- |
+| `auto` (default) | The fastest protocol that works, checked every minute. |
+| `stealth` | Only the two protocols that look like an ordinary HTTPS website: VLESS-Reality while it works, then the [backup route](#backup-route-through-a-cdn) (when it is on). It never falls back to the others, because they are easier to recognise; on a network that blocks both, there is no connection, so use `auto` there. |
+| one protocol | `vless-reality`, `hy2-std`, `tuic-v5`, `ss2022`, `hy2-sal`, or `cdn-vmess` (the backup route, only while it is on). A single protocol that gets blocked stays blocked. |
+
+#### Which protocol?
+The same texts are on each device's portal page and under the picker in the Fortress window ([Set up Windows](#set-up-windows)).
+
+| Protocol | Port | What it is for |
+| --- | --- | --- |
+| VLESS-Reality (`vless-reality`) | TCP 443 | Looks like a visit to a real, well-known website, so it is the hardest to spot. Fast. The first choice on filtered networks. |
+| Hysteria 2 (`hy2-std`) | UDP 8443 | QUIC. The fastest on slow, lossy or far-away connections such as mobile data or weak Wi-Fi. Some networks block or slow down QUIC. |
+| TUIC v5 (`tuic-v5`) | UDP 443 | Another fast QUIC protocol, on the HTTP/3 port; a spare when Hysteria 2 is blocked. |
+| Shadowsocks-2022 (`ss2022`) | TCP + UDP 10443 | Simple and light on battery and CPU. Its traffic is random-looking bytes, which strict firewalls notice, so it suits networks that only block known VPN apps. |
+| Hysteria 2 Salamander (`hy2-sal`) | UDP 9444 | Hysteria 2 with scrambled packets, for networks that recognise and block QUIC but let other UDP through. |
+| Backup route (`cdn-vmess`) | TCP 443 via Amazon CloudFront | You connect to Amazon, not to your server, so it still works when the server's address is blocked. The slowest; the free plan has a monthly allowance (1 million requests, 100 GB), and going over can make it slower but never costs money. |
+| WireGuard | UDP 51820 | For the WireGuard app instead of sing-box. Simple, fast and easy on the battery, but easy to recognise and block. |
+| WireGuard over TCP | TCP 8080 | The same WireGuard inside an HTTPS WebSocket (wstunnel), for networks that block UDP. Needs the wstunnel program running next to WireGuard. |
+
+WireGuard is not in the sing-box profiles or the picker: it is its own app, and the profiles already have TCP routes (VLESS-Reality, SS-2022, the backup route). Only VLESS-Reality and the backup route are in `stealth`: Hysteria 2 and TUIC are recognisable QUIC, SS-2022 and Salamander are random-looking bytes that strict firewalls flag, and WireGuard has a well-known handshake.
+
+- **Windows:** `fortress.ps1 protocol <choice>` needs no admin rights. Each choice runs as its own fixed scheduled task, and a VPN mode that is on restarts with the new choice. If the choice does not connect on this network, the previous one comes back, so a choice never leaves the PC without internet. `fortress.ps1 protocol` alone shows the current choice. The starting choice is `[client] protocol` in `fortress.toml`; an install resets to it.
+- **Phones:** pick in the app, or add `&protocol=<choice>` to a portal profile link to start with it.
+- Windows profiles also turn on sing-box's local status API on `127.0.0.1:19190`, so the Fortress window can show which protocol is in use. Its random secret is readable only by SYSTEM, Administrators and the user who installed Fortress.
+
+### Devices
+Every device has its own logins: a VLESS/TUIC UUID, Hysteria 2 and TUIC passwords, an SS-2022 user key (behind the server key), a WireGuard peer and address, a portal page with its own subscription link, and a Fortress DNS ID.
+
+```
+sudo fortressctl device list            # each device's portal page, WireGuard address and DNS addresses
+sudo fortressctl device add tablet      # new logins; open its portal page on the tablet
+sudo fortressctl device remove tablet   # revokes all of them at once
+```
+
+Adding or removing a device restarts sing-box and AdGuard (a few seconds without VPN); WireGuard peers change in place, so other WireGuard devices stay connected. Each device also has a second login set, `<device>-traffic`, used only by Traffic mode with `dns_path = "tunnel"`. On a deployment from before per-device logins, `pc` keeps the logins every client used so far, so nothing stops working; other devices get new ones on their next sync. SS-2022 becomes multi-user, so its profile works again only after a re-sync, and the other protocols cover it meanwhile. A Windows PC picks its device with `[client] device` in `fortress.toml`.
+
+### Fortress DNS without the VPN
+AdGuard can get its own name, so any phone, PC, browser or router can use Fortress DNS with or without the VPN. Only registered devices get answers; an unknown or missing device ID gets `REFUSED`.
+
+1. Pick the name: one label under your VPN name, such as `dns.<you>.duckdns.org` (nothing to create; DuckDNS answers every name below yours), or a second DuckDNS name such as `<you>-dns.duckdns.org`, which you can share without revealing the VPN name.
+2. Deploy with it: `FORTRESS_DNS_DOMAIN=<name> ./deploy.sh ...` (other Fortress DNS settings are in `fortress.example.toml`). Deploy gets a Let's Encrypt certificate for the name and `*.<name>` and points the DuckDNS record(s) at the VPS.
+3. Each device's addresses: its portal page, or `sudo fortressctl device list`.
+
+| What | Address | Port |
+| --- | --- | --- |
+| DoH (HTTP/2 and HTTP/3) | `https://<name>:8445/dns-query/<device id>` | TCP + UDP 8445 |
+| DoH on 443 (`doh_on_443`, default on) | `https://<name>/dns-query/<device id>` | TCP 443 |
+| DoT (Android "Private DNS") | `<device id>.<name>` | TCP 853 |
+| DoQ | `quic://<device id>.<name>` | UDP 853 |
+| AdGuard login page | `https://<name>:8445/` | TCP 8445 (`admin_access = "vpn-only"` limits it to the VPN) |
+
+How it is kept closed:
+- AdGuard's `allowed_clients` lists only the internal addresses (loopback, the DNS VIP, the WireGuard pool) and the device IDs. The VPS's own address is not in it, so everything from the internet needs a device ID.
+- DoH on 443 uses an nginx `stream` SNI router: the DNS name and its sub-names go to AdGuard, every other name to VLESS-Reality (moved to `127.0.0.1:4443`; with the [backup route](#backup-route-through-a-cdn) on, the main name goes to that route). nginx only reads the TLS server name and holds no certificate. It connects to AdGuard from `127.0.0.2`, which is not allowlisted, and AdGuard trusts no `X-Forwarded-For` header (`trusted_proxies: []`). Without that setting, a forged header sent through port 443 got answers with an unknown device ID; `tests/lab_f3.sh xff` shows it.
+- TLS 1.2+ with forward-secrecy ciphers only; 5 wrong passwords block that address for 30 minutes; plain DNS (53) and AdGuard's plain HTTP port (3001) are never opened.
+- `tests/lab_f3.sh` (Linux, root) runs the real rendered AdGuard + nginx configs in a throwaway network namespace and checks all of the above.
+
+**Your dashboard changes are kept.** Block and allow lists, custom rules, blocked services, safe search, rewrites, and the query log and statistics switches you set in AdGuard's dashboard are saved into the encrypted vault within seconds (`fortress-agh-capture.path`) and put back on every deploy, unlock after a reboot and device change. Only `https://` lists are kept, and Fortress's own rules always stay. Everything that keeps AdGuard closed (listeners, login, certificates, allowed devices, upstreams, rate limits) always comes from Fortress; change those through `fortress.toml` and a deploy.
+
+Clients that use Full mode must be re-synced after the first deploy with Fortress DNS: AdGuard's DoT certificate is then for the DNS name, and the updated profiles expect it.
+
+### Backup route through a CDN
+Every protocol above dials the server's one IP address, so a censor who blocks that address blocks them all. The backup route goes to a CDN instead (Amazon CloudFront), and the CDN carries it to the server. It is optional and off by default (`cdn_host = ""`).
+
+Set it up (CloudFront's Free plan; no domain needed):
+1. Make an AWS account at [aws.amazon.com](https://aws.amazon.com/free/). The AWS Free plan charges nothing, but it closes itself after 6 months unless the account is switched to the paid plan (a card on file). CloudFront's own Free plan stays at $0 either way.
+2. CloudFront console → **Create distribution** → the **Free** plan. Origin: your server's main name (`<name>.duckdns.org`), **HTTPS only**, port 443, minimum origin TLS 1.2.
+3. Default behaviour: viewer protocol **HTTPS only**, allowed methods **GET, HEAD**, cache policy **CachingDisabled**, origin request policy **AllViewerExceptHostHeader**. That policy passes the WebSocket headers but not the client's `Host`; with `Host` passed on, the server's certificate would not match. Create it, and note its name, `<id>.cloudfront.net`.
+4. Deploy the server with it: `FORTRESS_CDN_HOST=<id>.cloudfront.net ./deploy.sh ...`. Later deploys keep it; `FORTRESS_CDN_HOST=off` turns it off.
+5. Re-sync every client (Windows: `fortress_sync.py sync`, then `fortress.ps1 install`; phones: import the profile again from the portal page). The portal page says the backup route is in its profiles.
+
+How it works:
+- The client opens TLS (HTTP/1.1) to the CloudFront name and sends a WebSocket on a secret path (`cdn_path`, made at deploy). CloudFront opens it again as `https://<main name>/` to the server.
+- On TCP 443 the SNI router sends the main name to a VMess-over-WebSocket inbound (`127.0.0.1:4444`) with the main name's Let's Encrypt certificate. Any other path gets a bare 404, and VMess checks the device's own login (each device and its `-traffic` twin, as for the other protocols). CloudFront holds no secret, so rotating the path (`fortressctl rotate --protocol tokens`) needs no change there.
+- It is the last member of each profile's automatic choice (sing-box, the 1.12 variant, the Windows profiles and a `vmess://` link in the NekoBox subscription). A round trip through the CDN is slower than a direct protocol, so it is chosen only when the direct ones fail.
+- No new port: it arrives on TCP 443, which is already open (no new Oracle ingress rule).
+
+What each side sees: the censor sees an ordinary TLS connection to Amazon CloudFront. Amazon sees your IP address, when you connect and how much you send, but not which sites, because VMess is encrypted with the device's own key, which Amazon never has. AWS's [Acceptable Use Policy](https://aws.amazon.com/aup/) has no rule against VPNs. **Cloudflare is not an option:** its [Self-Serve Subscription Agreement](https://www.cloudflare.com/terms/), section 2.2.1(j), says you may not "use the Services to provide a virtual private network or other similar proxy services", free plans included, so `deploy.sh` warns about a Cloudflare name.
+
+Limits:
+- CloudFront's Free plan includes 1 million requests and 100 GB a month. Each new connection through the backup route is one request, and the automatic choice tests it once a minute.
+- Some networks block `cloudfront.net` names. A name of your own on CloudFront (an alternate domain name with an AWS certificate) avoids that; deploy with it as `FORTRESS_CDN_HOST`. A DuckDNS name cannot be used, because DuckDNS points straight at the server.
+- `tests/verify_live.py --phase server` checks the route from outside when it is on, and the offline suite runs the real sing-box client and server with a CDN-like relay between them on localhost.
+### Choosing a Reality target
+Reality borrows the TLS handshake of a real site. A famous name served from a small cloud IP (an Apple hostname on an Oracle address, say) is an easy mismatch for a censor to spot, so there is no default target:
+1. On the VPS, scan nearby addresses with [XTLS RealiTLScanner](https://github.com/XTLS/RealiTLScanner) and prefer a site on the same provider or region as your VPS.
+2. Confirm the candidate from the VPS: `server/check-reality-target.sh <host>` must report TLS 1.3, X25519, HTTP/2 and a trusted certificate. It also shows how far the target is from the VPS, and warns above 50 ms: Reality contacts the target for every new connection, so that time is added to each one. A site the VPS reaches within a few milliseconds keeps connections fast.
+3. Pass it to `deploy.sh` as the 4th argument; deploy runs the same check and stops if it fails (`FORTRESS_SKIP_REALITY_CHECK=1` skips it).
+
+Existing deployments keep the target stored in their vault. A self-hosted target (`reality_target = "self"`) is planned; until then only `external` is accepted.
+
+### Another DNS provider instead of DuckDNS
+Certificates are proven with a DNS-01 challenge through [lego](https://go-acme.github.io/lego/dns/), so any provider lego supports works, for example your own domain on Cloudflare:
+
+1. Create the A records yourself: the VPN name and the DNS name (if any) point at the VPS, plus `*.<dns name>` (DoT/DoQ send the device ID as a sub-name).
+2. Put the provider's credentials in a file only root can read, with the variable names lego documents for it:
+   ```
+   sudo install -m 600 /dev/null /root/dns-provider.env
+   echo 'CF_DNS_API_TOKEN=<token with Zone:DNS:Edit>' | sudo tee /root/dns-provider.env >/dev/null
+   ```
+3. Deploy with `FORTRESS_DNS_PROVIDER=cloudflare FORTRESS_DNS_PROVIDER_ENV=/root/dns-provider.env sudo -E ./deploy.sh vpn.example.com - <ip> <reality target>` (the token argument is `-`). The credentials are copied into the vault, so the file can then be deleted. Give `FORTRESS_DNS_PROVIDER` on every later deploy too.
+
+With another provider, nothing updates DuckDNS and `duckdns_follow_ip` has no effect: if the server's address changes, change the A records.
+
+### Oracle Cloud ingress rules
+Oracle's cloud firewall (the VCN security list, or a network security group) allows only TCP 22 by default, so every protocol fails until these ports are open. Add them as ingress rules with source `0.0.0.0/0` and the port in **Destination Port Range** (leave Source Port Range empty; a port there opens nothing).
+
+| Protocol | Destination port | Used by | When |
+| --- | --- | --- | --- |
+| TCP | 22 | SSH | always |
+| TCP | 443 | VLESS-Reality (and DoH on 443 and the backup route, through the SNI router) | always |
+| UDP | 443 | TUIC v5 | always |
+| TCP | 8443 | subscription portal | always |
+| UDP | 8443 | Hysteria 2 | always |
+| UDP | 9444 | Hysteria 2 Salamander | always |
+| TCP + UDP | 10443 | Shadowsocks-2022 | always |
+| TCP | 8080 | WireGuard over wstunnel | always |
+| UDP | 51820 | WireGuard (direct) | always |
+| TCP + UDP | 853 | DoT / DoQ | Fortress DNS |
+| TCP + UDP | 8445 | DoH, DoH over HTTP/3, AdGuard login | Fortress DNS |
+
+Or let `tools/oci_open_ports.sh` add the missing ones with the OCI CLI (Oracle Cloud Shell has it set up). It only adds rules, never removes one, warns about ports put in Source Port Range, and changes nothing without `--apply`:
+
+```
+tools/oci_open_ports.sh --instance <instance OCID> --public-dns --public-doh           # show what is missing
+tools/oci_open_ports.sh --instance <instance OCID> --public-dns --public-doh --apply   # add it
+```
+
+The list is read from `server/configure-firewall.sh`, the VPS's own firewall, so the two always agree. Network security groups are not handled by the tool; add the same rules there by hand.
+
+### Keep the server's address
+An Oracle instance's ordinary ("ephemeral") public IP changes after a stop/start, and Oracle may stop idle Always Free instances. **Reserve the IP:** Networking → IP Management → Reserved public IPs → Reserve, then on the instance's VNIC → IPv4 addresses → edit the primary private IP and pick the reserved IP. Do this before handing out profiles: the address changes once, so run `FORTRESS_APPLY_SETTINGS=1 ./deploy.sh` with the new address and re-sync every client afterwards. Always Free includes one reserved IP.
+
+If the address does change anyway:
+- The DuckDNS updater (`fortress-duckdns.timer`, every 5 minutes) lets DuckDNS point your names at the address it sees from the VPS (`duckdns_follow_ip`, default on).
+- Hysteria 2, Salamander and TUIC dial the DuckDNS name, so they keep working. They already send the name as their TLS server name, so dialing it reveals nothing new. VLESS-Reality and SS-2022 keep dialing the IP, so the client never looks the name up for them and Reality's borrowed name stays the only one they show.
+- `sudo fortressctl status` prints a warning with the new address: run `FORTRESS_APPLY_SETTINGS=1 ./deploy.sh` with it (the address is a setting clients depend on, so deploy asks for that confirmation) and re-sync the clients.
+
+### IPv4 only
+Fortress is IPv4-only for now. The server's firewall drops all unsolicited IPv6, AdGuard answers with IPv4 addresses only, the profiles resolve with `ipv4_only` and refuse IPv6 inside the tunnel, so nothing leaks around the VPN over IPv6. The refusal comes while the connection is being set up (a TCP reset or ICMP unreachable, before any other route rule), so a browser that finds a site's IPv6 address, as Chrome's own DNS client does in Traffic mode, moves on to IPv4 at once instead of failing. On an IPv6-only network the VPN cannot connect. Optional IPv6 may come later.
+
+### How it is built
+**Server**
+- **RAM-only secrets:** every secret (keys, passwords, tokens, the TLS private keys) and every rendered config lives in a `tmpfs` at `/mnt/fortress-ram` (64 MB, mode 0750), owned per service. On disk there is only the encrypted vault `/var/lib/fortress/vault.enc` (AES-256-GCM, key derived from the passphrase with PBKDF2-HMAC-SHA256) and public, SHA-256-verified binaries in `/opt/fortress/bin`. `fortress-vault.py lock --purge-ram` wipes the RAM copy and stops the VPN while SSH stays up.
+- **No secrets on disk otherwise:** disk swap and core dumps are off (compressed RAM swap with zram instead), journald is volatile (`RuntimeMaxUse=8M`), services run as their own accounts in hardened systemd units.
+- **VPN (sing-box, pinned in `server/binaries.lock`), wstunnel and WireGuard:**
+  1. **VLESS + XTLS-Vision + Reality** (TCP 443): borrows a real site's TLS handshake; the primary protocol for filtered networks.
+  2. **Hysteria 2** (UDP 8443, Let's Encrypt certificate): fast QUIC with BBR.
+  3. **TUIC v5** (UDP 443, Let's Encrypt certificate, BBR).
+  4. **Shadowsocks-2022** (TCP + UDP 10443, `2022-blake3-aes-256-gcm`, one user key per device).
+  5. **Hysteria 2 Salamander** (UDP 9444, obfuscated packets).
+  6. **WireGuard** (UDP 51820, or over WebSocket through wstunnel on TCP 8080), one peer per device.
+  7. **Backup route** (optional): VMess over WebSocket + TLS through Amazon CloudFront, arriving on TCP 443 through the SNI router, for when the server's address is blocked.
+  Tunnel clients can never reach private, link-local or metadata addresses, or the server itself except its own DNS and portal ports.
+- **DNS:** AdGuard Home in RAM with query log and statistics off. Every tunnel uses one DNS address, `10.255.255.53`, answered over encrypted upstreams only. Optional public Fortress DNS.
+  - **Who sees your lookups.** AdGuard answers from its cache and block lists itself; everything else goes to an upstream, which sees the name and the *server's* address, never your device's (no client subnet is sent). With `dns_resolver = "spread"` (the default) each lookup goes, encrypted, to only **one** of the `upstreams` (by default Quad9, Mullvad, Cloudflare and Control D, each in its malware-blocking variant), so no single DNS service sees all of them. Named presets: `quad9`, `mullvad`, `cloudflare`, `controld`, `google`, `adguard`, `nextdns`, `dns4eu`.
+  - **No DNS service at all:** `dns_resolver = "recursive"` runs Unbound on the server (loopback only, no logs, DNSSEC, QNAME minimisation), which asks each domain's own name servers. Trade-offs: about 40 MB more memory, slightly slower first visits, and those questions leave the server unencrypted (as all recursive DNS does), each name server seeing only the part of the name it needs.
+- **Portal** (TCP 8443): a decoy page for everyone; each device's token opens its own page with its sing-box, NekoBox and WireGuard profiles, QR codes made offline, and its DNS addresses. Tokens are compared in constant time and failed attempts are rate-limited.
+- **Firewall:** in its own iptables chains (`FORTRESS-IN`, `FORTRESS-FWD`, `FORTRESS-NAT`), so rules from Docker or added by hand survive a re-deploy.
+
+**Windows client**
+- sing-box with a Wintun TUN adapter (`fortress0`, gVisor stack, `strict_route`), so WebRTC and IPv6 cannot leak around the tunnel. The profiles fail over between all five protocols every minute, and to the backup route when it is on.
+
+### Verification
+- `tests/test_offline_suite.py`: config schemas, `sing-box check` and AdGuard `--check-config` on every rendered config, the vault, the portal, the Windows client's mode logic, the tools. Runs on Windows and Linux, and in CI (`.github/workflows/ci.yml`, with shellcheck and gitleaks).
+- `tests/verify_live.py`: live checks against a deployed server: listeners, certificates, portal, Fortress DNS from outside, each Windows mode, and the exact restore on `off`.
+- `tests/lab_f3.sh`, `tests/lab_firewall.sh` (Linux, root, throwaway network namespaces) and `tests/lab_p8_logins.py` (localhost): the public DNS hardening, the firewall migration and the per-device logins with the real programs.
+- `tools/check_repo_privacy.py`: refuses commits that contain secrets, tokens, keys or personal paths.

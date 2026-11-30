@@ -1,0 +1,2 @@
+# Reviewed false positives (gitleaks fingerprints). Each entry needs a reason.
+# None at present: test fixtures build their fake tokens from pieces, so nothing looks like a key.

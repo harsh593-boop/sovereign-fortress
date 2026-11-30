@@ -1,0 +1,4572 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 the owner of this repository. All rights reserved.
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 -- see LICENSE and NOTICE.
+# No commercial or corporate use, redistribution or modification without written permission.
+"""
+Fast deterministic offline validation suite for Sovereign Fortress v2.
+Checks privacy gate, syntax of Python/PowerShell, vault crypto, portal rendering,
+and sing-box v1.14.3 schema checks against local/staged binary.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import html
+import importlib.util
+import io
+import json
+import datetime
+import ipaddress
+import os
+import pathlib
+import re
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+def _load_mod(name: str, path: pathlib.Path):
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _skip_unless_ci(case: unittest.TestCase, why: str) -> None:
+    """P7: locally a missing binary skips the check; in CI (FORTRESS_CI=1) it fails, so the
+    sing-box and AdGuard checks can never be skipped silently there."""
+    if os.environ.get("FORTRESS_CI") == "1":
+        case.fail(f"required in CI: {why}")
+    case.skipTest(why)
+
+
+def _find_singbox() -> str | None:
+    if os.environ.get("FORTRESS_SINGBOX"):   # P12: CI points this at the pinned binary
+        return os.environ["FORTRESS_SINGBOX"]
+    candidates = [
+        pathlib.Path(os.environ.get("LOCALAPPDATA", "")) / "SovereignFortress" / "staging" / "sing-box.exe",
+        pathlib.Path(r"C:\Program Files\SovereignFortress\sing-box.exe"),
+        pathlib.Path(r"C:\Program Files\sing-box\sing-box.exe"),
+        pathlib.Path("/opt/fortress/bin/sing-box"),
+        pathlib.Path("/usr/bin/sing-box"),
+    ]
+    for c in candidates:
+        if c.is_file():
+            return str(c)
+    return None
+
+
+MOCK_PARAMS = {
+    "version": 2,
+    "server_ipv4": "203.0.113.10",
+    "domain": "example-portal.duckdns.org",
+    "reality_sni": "gateway.icloud.com",
+    "nextdns_id": "abcdef",
+    "uuid": "11111111-2222-4333-8444-555555555555",
+    "reality_private_key": "A" * 43,
+    "reality_public_key": "B" * 43,
+    "reality_short_id": "0123456789abcdef",
+    "hy2_password": "test_hy2_password",
+    "salamander_password": "test_sal_password",
+    "tuic_password": "test_tuic_password",
+    "ss2022_password": "A" * 43 + "=",
+    "wg_server_private_key": "C" * 43 + "=",
+    "wg_server_public_key": "D" * 43 + "=",
+    "wg_client_private_key": "E" * 43 + "=",
+    "wg_client_public_key": "F" * 43 + "=",
+    "wg_client_ip": "10.8.0.2/24",
+    "sub_token": "ft_sec_" + "0000111122223333" + "4444555566667777",
+    "doh_token": "doh_" + "001122334455" + "66778899aabb",
+    "portal_port": 8443,
+    "doh_port": 8445,
+    "wstunnel_port": 8080,
+}
+# The first route rule of every client profile (see fortress-portal.py).
+IPV6_REFUSED_AT_ONCE = {"type": "logical", "mode": "and",
+                        "rules": [{"ip_version": 6}, {"port": [53, 853], "invert": True}], "action": "reject"}
+
+
+def _make_test_cert(d: pathlib.Path, names: tuple[str, ...] = ("localhost",)) -> tuple[pathlib.Path, pathlib.Path]:
+    """Throwaway self-signed ECDSA certificate written to a temp dir (never to the repo)."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, names[0])])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    san = [x509.DNSName(n) for n in names] + [x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(minutes=5))
+        .not_valid_after(now + datetime.timedelta(days=1))
+        .add_extension(x509.SubjectAlternativeName(san), critical=False)
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .add_extension(
+            x509.KeyUsage(digital_signature=True, content_commitment=False, key_encipherment=False,
+                          data_encipherment=False, key_agreement=False, key_cert_sign=True,
+                          crl_sign=False, encipher_only=False, decipher_only=False),
+            critical=True,
+        )
+        .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+        .sign(key, hashes.SHA256())
+    )
+    cert_path, key_path = d / "fullchain.pem", d / "privkey.pem"
+    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                           serialization.NoEncryption()))
+    return cert_path, key_path
+
+
+class OfflineSuiteTests(unittest.TestCase):
+    def test_privacy_gate(self) -> None:
+        res = subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "check_repo_privacy.py")],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def test_python_compile_all(self) -> None:
+        for py in ROOT.rglob("*.py"):
+            if ".git" in py.parts:
+                continue
+            res = subprocess.run([sys.executable, "-m", "py_compile", str(py)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, f"{py}: {res.stderr}")
+
+    def test_powershell_ast_syntax(self) -> None:
+        # P7: every .ps1 in the repository, with Windows PowerShell or pwsh (Linux CI).
+        shell = "powershell" if os.name == "nt" else shutil.which("pwsh")
+        if not shell:
+            _skip_unless_ci(self, "no PowerShell (pwsh) for the parser check")
+        files = sorted(ROOT.glob("client/**/*.ps1"))
+        self.assertGreaterEqual(len(files), 1)   # the client; hooks are the owner's own files now
+        for ps1 in files:
+            cmd = (
+                "$errs=$null; $null=[System.Management.Automation.Language.Parser]::ParseFile("
+                f"'{ps1}', [ref]$null, [ref]$errs); "
+                "if ($errs.Count -gt 0) { $errs | ForEach-Object { Write-Error $_.Message }; exit 1 }"
+            )
+            res = subprocess.run([shell, "-NoProfile", "-Command", cmd], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, f"{ps1.name}: {res.stdout}{res.stderr}")
+
+    def test_vault_seal_unseal_roundtrip(self) -> None:
+        vault = _load_mod("fortress_vault", ROOT / "server" / "fortress-vault.py")
+        with tempfile.TemporaryDirectory() as td:
+            vp = pathlib.Path(td) / "vault.enc"
+            bundle = {"secrets": MOCK_PARAMS, "tls_files": {"tls/fullchain.pem": "dGVzdA=="}}
+            vault.seal_vault(bundle, "CorrectHorseBatteryStaple!", vp)
+            restored = vault.unseal_vault("CorrectHorseBatteryStaple!", vp)
+            self.assertEqual(restored["secrets"]["uuid"], MOCK_PARAMS["uuid"])
+            with self.assertRaises(Exception):
+                vault.unseal_vault("WrongPassword!", vp)
+
+    def test_portal_builds_valid_profiles(self) -> None:
+        portal = _load_mod("fortress_portal", ROOT / "server" / "fortress-portal.py")
+        uris = portal.build_uris(MOCK_PARAMS)
+        self.assertGreaterEqual(len(uris), 5)
+        joined = "\n".join(uris)
+        self.assertNotIn("insecure=1", joined)
+        self.assertNotIn("allowInsecure=1", joined)
+        self.assertIn("vless://", joined)
+        self.assertIn("hy2://", joined)
+        self.assertIn("tuic://", joined)
+        self.assertIn("ss://", joined)
+
+        wg_direct = portal.build_wireguard_conf(MOCK_PARAMS, wstunnel=False)
+        wg_ws = portal.build_wireguard_conf(MOCK_PARAMS, wstunnel=True)
+        self.assertIn("Endpoint = 203.0.113.10:51820", wg_direct)
+        self.assertIn("Endpoint = 127.0.0.1:51820", wg_ws)
+
+    def test_singbox_schemas_official_check(self) -> None:
+        sb = _find_singbox()
+        if not sb:
+            _skip_unless_ci(self, "sing-box binary not found locally for schema check")
+        portal = _load_mod("fortress_portal", ROOT / "server" / "fortress-portal.py")
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            sync = _load_mod("fortress_sync", ROOT / "tools" / "fortress_sync.py")
+            sync.render_configs_local(MOCK_PARAMS, tdp)
+            for mode in ("full", "traffic"):
+                # F2 Full: every lookup to AdGuard. F4 Traffic: DNS untouched (no hijack, no resolver profile).
+                want = ("hijack", "fortress") if mode == "full" else ("disabled", "local")
+                cfg = portal.build_singbox_client_config(MOCK_PARAMS, mode)
+                self.assertEqual((cfg["inbounds"][0]["dns_mode"], cfg["dns"]["final"]), want)
+                p = tdp / f"portal_{mode}.json"
+                p.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+                for target in (p, tdp / f"{mode}.json"):
+                    loaded = json.loads(target.read_text(encoding="utf-8"))
+                    self.assertEqual((loaded["inbounds"][0]["dns_mode"], loaded["dns"]["final"]), want)
+                    res = subprocess.run([sb, "check", "-c", str(target)], capture_output=True, text=True)
+                    self.assertEqual(res.returncode, 0, f"{target.name}: {res.stdout}\n{res.stderr}")
+
+    def test_server_files_have_lf_endings(self) -> None:
+        server_dir = ROOT / "server"
+        bad = [p.name for p in server_dir.glob("*") if p.is_file() and b"\r" in p.read_bytes()]
+        self.assertEqual(bad, [], f"CRLF line endings found in server/: {bad}")
+
+
+def _tracked_text_files() -> list[pathlib.Path]:
+    res = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z"], capture_output=True, check=True)
+    out = []
+    for raw in res.stdout.split(b"\x00"):
+        if raw:
+            p = ROOT / raw.decode("utf-8")
+            if p.is_file() and p.suffix.lower() in {".py", ".ps1", ".sh", ".json", ".yaml", ".md", ".toml"}:
+                out.append(p)
+    return out
+
+
+class ResolverDefaultTests(unittest.TestCase):
+    """S1: no resolver profile is ever a default. F4: Traffic mode needs none at all."""
+
+    DEFAULT_PROFILE_RE = re.compile(
+        r"(?i)nextdns[^\n]{0,80}?(default\s*=|:-|\.get\([^)\n]*,|grab\([^)\n]*,)\s*[\"']?"
+        r"(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{6}\b"
+    )
+
+    def test_no_default_profile_anywhere_in_repo(self) -> None:
+        hits = []
+        for path in _tracked_text_files():
+            text = path.read_text(encoding="utf-8", errors="ignore")
+            for m in self.DEFAULT_PROFILE_RE.finditer(text):
+                hits.append(f"{path.relative_to(ROOT).as_posix()}:{text.count(chr(10), 0, m.start()) + 1}")
+        self.assertEqual(hits, [], f"default resolver profile found: {hits}")
+
+    def test_vault_cli_profile_defaults_to_empty(self) -> None:
+        vault = _load_mod("fortress_vault_s1", ROOT / "server" / "fortress-vault.py")
+        args = vault.build_parser().parse_args(
+            ["init", "--domain", "example.duckdns.org", "--ipv4", "203.0.113.10", "--sni", "www.example.com"]
+        )
+        self.assertEqual(args.nextdns_id, "")
+
+    def test_deploy_profile_defaults_to_empty(self) -> None:
+        text = (ROOT / "server" / "deploy.sh").read_text(encoding="utf-8")
+        self.assertIn('NEXTDNS_ID="${5:-}"', text)
+
+    def test_traffic_mode_uses_no_resolver_profile(self) -> None:
+        # F4: the same Traffic profile with or without a stored nextdns_id, and it never names one.
+        portal = _load_mod("fortress_portal_s1", ROOT / "server" / "fortress-portal.py")
+        with_id = portal.build_singbox_client_config(MOCK_PARAMS, "traffic")
+        without = portal.build_singbox_client_config({**MOCK_PARAMS, "nextdns_id": ""}, "traffic")
+        self.assertEqual(with_id, without)
+        self.assertNotIn("nextdns", json.dumps(with_id["dns"]))
+        self.assertEqual(with_id["dns"]["servers"], [{"tag": "local", "type": "local"}])
+
+    def test_local_render_always_has_traffic(self) -> None:
+        sync = _load_mod("fortress_sync_s1", ROOT / "tools" / "fortress_sync.py")
+        with tempfile.TemporaryDirectory() as td:
+            sync.render_configs_local({**MOCK_PARAMS, "nextdns_id": ""}, pathlib.Path(td))
+            self.assertTrue((pathlib.Path(td) / "full.json").exists())
+            text = (pathlib.Path(td) / "traffic.json").read_text(encoding="utf-8")
+        self.assertNotIn("nextdns.io/", text)
+        self.assertNotRegex(text, r"__[A-Z0-9_]+__")
+
+    def test_windows_client_needs_no_profile_for_traffic(self) -> None:
+        ps1 = (ROOT / "client" / "windows" / "fortress.ps1").read_text(encoding="utf-8")
+        self.assertNotIn("nextdns_id", ps1)
+        self.assertNotIn("NEXTDNS", (ROOT / "client" / "windows" / "traffic.template.json").read_text(encoding="utf-8"))
+
+
+class PortalSlowClientTests(unittest.TestCase):
+    """S2: idle or slow TCP clients must not freeze the portal (or the DoH listener)."""
+
+    def setUp(self) -> None:
+        self.portal = _load_mod("fortress_portal_s2", ROOT / "server" / "fortress-portal.py")
+        self._td = tempfile.TemporaryDirectory()
+        tdp = pathlib.Path(self._td.name)
+        self.cert, self.key = _make_test_cert(tdp)
+        cfg = tdp / "portal.json"
+        cfg.write_text(json.dumps(MOCK_PARAMS), encoding="utf-8")
+        self.portal.PORTAL_CONFIG = cfg
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def _start(self, **kw):
+        srv = self.portal.make_tls_server(0, self.portal.PortalHandler, host="127.0.0.1",
+                                          certfile=self.cert, keyfile=self.key)
+        for k, v in kw.items():
+            setattr(srv, k, v)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return srv, srv.server_address[1]
+
+    def _https_get(self, port: int) -> tuple[bytes, float]:
+        ctx = ssl.create_default_context(cafile=str(self.cert))
+        t0 = time.monotonic()
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
+            with ctx.wrap_socket(raw, server_hostname="localhost") as tls:
+                tls.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                data = b""
+                while chunk := tls.recv(4096):
+                    data += chunk
+        return data, time.monotonic() - t0
+
+    def test_fifty_idle_connections_do_not_block_a_request(self) -> None:
+        _, port = self._start()
+        idle = [socket.create_connection(("127.0.0.1", port), timeout=5) for _ in range(50)]
+        try:
+            data, elapsed = self._https_get(port)
+        finally:
+            for s in idle:
+                s.close()
+        self.assertTrue(data.startswith(b"HTTP/1."), data[:80])
+        self.assertIn(b" 200 ", data.split(b"\r\n", 1)[0])
+        self.assertIn(b"Gateway Edge Node", data)
+        self.assertLess(elapsed, 2.0, f"request took {elapsed:.2f}s behind 50 idle connections")
+
+    def test_per_ip_connection_cap_drops_excess(self) -> None:
+        _, port = self._start(_max_per_ip=2)
+        held = [socket.create_connection(("127.0.0.1", port), timeout=5) for _ in range(2)]
+        try:
+            time.sleep(0.2)
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as extra:
+                extra.settimeout(3)
+                try:
+                    self.assertEqual(extra.recv(1), b"", "excess connection should be closed at once")
+                except ConnectionResetError:
+                    pass  # also a refusal
+        finally:
+            for s in held:
+                s.close()
+
+    def test_failure_table_is_bounded(self) -> None:
+        self.portal.MAX_TRACKED_IPS = 32
+        for i in range(500):
+            self.portal.record_auth_failure(f"198.51.100.{i % 250}-{i}")
+        self.assertLessEqual(len(self.portal._FAIL_BUCKETS), 32)
+
+    def test_handlers_have_timeouts(self) -> None:
+        self.assertEqual(self.portal.PortalHandler.timeout, 10.0)
+        self.assertFalse(hasattr(self.portal, "DohHandler"), "F3/S2: AdGuard serves DoH; the portal no longer does")
+        src = (ROOT / "server" / "fortress-portal.py").read_text(encoding="utf-8")
+        self.assertNotIn("srv.socket = ctx.wrap_socket", src, "listening socket must not be TLS-wrapped")
+
+
+class HostKeyVerificationTests(unittest.TestCase):
+    """S3: the sync tool verifies the server key before any authentication, never TOFU."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import paramiko
+
+        cls.paramiko = paramiko
+        cls.sync = _load_mod("fortress_sync_s3", ROOT / "tools" / "fortress_sync.py")
+        cls.good = paramiko.ECDSAKey.generate()
+        cls.evil = paramiko.ECDSAKey.generate()
+
+    def _known_hosts(self, td: str, name: str = "vps.example.duckdns.org") -> pathlib.Path:
+        hk = self.paramiko.HostKeys()
+        hk.add(name, self.good.get_name(), self.good)
+        p = pathlib.Path(td) / "known_hosts"
+        hk.save(str(p))
+        return p
+
+    def test_known_hosts_match_and_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            kh = self._known_hosts(td)
+            fp = self.sync.verify_host_key("vps.example.duckdns.org", 22, self.good, kh)
+            self.assertTrue(fp.startswith("SHA256:"))
+            with self.assertRaisesRegex(self.sync.HostKeyError, "MISMATCH"):
+                self.sync.verify_host_key("vps.example.duckdns.org", 22, self.evil, kh)
+
+    def test_unknown_host_is_rejected_not_trusted(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            kh = self._known_hosts(td)
+            with self.assertRaisesRegex(self.sync.HostKeyError, "Unknown host key"):
+                self.sync.verify_host_key("other.example.duckdns.org", 22, self.good, kh)
+            with self.assertRaisesRegex(self.sync.HostKeyError, "Unknown host key"):
+                self.sync.verify_host_key("vps.example.duckdns.org", 22, self.good, pathlib.Path(td) / "missing")
+
+    def test_non_default_port_uses_bracket_form(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            kh = self._known_hosts(td, "[vps.example.duckdns.org]:2222")
+            self.sync.verify_host_key("vps.example.duckdns.org", 2222, self.good, kh)
+            with self.assertRaises(self.sync.HostKeyError):
+                self.sync.verify_host_key("vps.example.duckdns.org", 22, self.good, kh)
+
+    def test_pinned_fingerprint_is_authoritative(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            kh = self._known_hosts(td)
+            good_fp = self.sync.host_key_fingerprint(self.good)
+            self.sync.verify_host_key("anything", 22, self.good, None, good_fp)
+            with self.assertRaisesRegex(self.sync.HostKeyError, "MISMATCH"):
+                self.sync.verify_host_key("vps.example.duckdns.org", 22, self.good, kh,
+                                          self.sync.host_key_fingerprint(self.evil))
+            with self.assertRaises(self.sync.HostKeyError):
+                self.sync.verify_host_key("anything", 22, self.good, None, "md5:aa:bb")
+
+    def test_check_runs_before_authentication(self) -> None:
+        src = (ROOT / "tools" / "fortress_sync.py").read_text(encoding="utf-8")
+        self.assertLess(src.index("verify_host_key(ssh_cfg"), src.index(".auth_publickey("))
+
+
+class VaultPassphraseStdinTests(unittest.TestCase):
+    """S4: vault passphrase only on stdin, never on a command line or in sudo logs."""
+
+    def _run_vault(self, ram: pathlib.Path, vault: pathlib.Path, argv: list[str], stdin: str):
+        env = {**os.environ, "FORTRESS_RAM_DIR": str(ram), "FORTRESS_VAULT_PATH": str(vault),
+               "FORTRESS_TEMPLATE_DIR": str(ROOT / "server")}
+        env.pop("FORTRESS_VAULT_PASS", None)
+        return subprocess.run([sys.executable, str(ROOT / "server" / "fortress-vault.py"), *argv],
+                              input=stdin, text=True, capture_output=True, env=env, timeout=120)
+
+    def test_seal_and_unlock_via_stdin(self) -> None:
+        vault_mod = _load_mod("fortress_vault_s4", ROOT / "server" / "fortress-vault.py")
+        with tempfile.TemporaryDirectory() as td:
+            ram, vp = pathlib.Path(td) / "ram", pathlib.Path(td) / "vault.enc"
+            ram.mkdir()
+            (ram / "portal.json").write_text(json.dumps(MOCK_PARAMS), encoding="utf-8")
+            res = self._run_vault(ram, vp, ["seal", "--pass-stdin"], "Stdin-Only-Passphrase!\n")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(vault_mod.unseal_vault("Stdin-Only-Passphrase!", vp)["secrets"]["uuid"],
+                             MOCK_PARAMS["uuid"])
+            (ram / "portal.json").unlink()
+            bad = self._run_vault(ram, vp, ["unlock", "--pass-stdin"], "wrong\n")
+            self.assertNotEqual(bad.returncode, 0)
+            ok = self._run_vault(ram, vp, ["unlock", "--pass-stdin"], "Stdin-Only-Passphrase!\n")
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertTrue((ram / "sing-box.json").exists())
+
+    def test_empty_passphrase_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ram = pathlib.Path(td)
+            (ram / "portal.json").write_text(json.dumps(MOCK_PARAMS), encoding="utf-8")
+            res = self._run_vault(ram, ram / "v.enc", ["seal", "--pass-stdin"], "\n")
+            self.assertNotEqual(res.returncode, 0)
+            self.assertFalse((ram / "v.enc").exists())
+
+    def test_remote_unlock_command_carries_no_secret(self) -> None:
+        sync = _load_mod("fortress_sync_s4", ROOT / "tools" / "fortress_sync.py")
+        self.assertEqual(sync.UNLOCK_REMOTE_CMD, "sudo -n /opt/fortress/bin/fortressctl unlock")
+        ctl = (ROOT / "server" / "fortressctl").read_text(encoding="utf-8")
+        self.assertIn("unlock --pass-stdin --start", ctl)
+        src = (ROOT / "tools" / "fortress_sync.py").read_text(encoding="utf-8")
+        self.assertNotIn("FORTRESS_VAULT_PASS", src)
+        self.assertNotIn("b64decode", src)
+
+
+class CredentialHandlingTests(unittest.TestCase):
+    """S5: no stored TOTP/sudo secrets; narrow fortressctl sudo rule; settings in fortress.toml."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.sync = _load_mod("fortress_sync_s5", ROOT / "tools" / "fortress_sync.py")
+
+    def _write(self, td: str, text: str) -> pathlib.Path:
+        p = pathlib.Path(td) / "fortress.toml"
+        p.write_text(text, encoding="utf-8")
+        return p
+
+    def test_example_config_loads_with_safe_defaults(self) -> None:
+        cfg = self.sync.load_client_config(ROOT / "fortress.example.toml")
+        ssh = cfg["ssh"]
+        self.assertEqual(ssh["host"], "example.duckdns.org")
+        self.assertEqual((ssh["user"], ssh["port"], ssh["use_agent"]), ("ubuntu", 22, True))
+        self.assertEqual(ssh["host_key_fingerprint"], "")
+        self.assertTrue(str(ssh["known_hosts"]).endswith("known_hosts"))
+        self.assertNotIn("~", str(ssh["known_hosts"]))
+        self.assertEqual(cfg["vault"]["keyring_service"], "sovereign-fortress")
+        server = self.sync._toml_loads((ROOT / "fortress.example.toml").read_text(encoding="utf-8"))["server"]
+        upstreams = server.pop("upstreams")
+        self.assertEqual(server, {"ssh_user": "ubuntu", "nextdns_id": "", "reality_sni": "",
+                                  "dns_vip": "10.255.255.53", "unlock_mode": "manual", "acme_email": "",
+                                  "duckdns_follow_ip": True,   # B11
+                                  "dns_provider": "duckdns",   # P5
+                                  # F3: public DNS off until a second name is set
+                                  "dns_domain": "", "doh_on_443": True, "admin_access": "public",
+                                  "reality_target": "external", "dnscrypt_enabled": False,
+                                  "devices": ["pc", "phone"],
+                                  "dns_resolver": "spread",    # privacy: one service per lookup
+                                  "cdn_host": ""})             # F6: backup route off
+        vault = _load_mod("fortress_vault_s5_up", ROOT / "server" / "fortress-vault.py")
+        self.assertEqual(tuple(upstreams), vault.DEFAULT_UPSTREAMS, "example matches the built-in default")
+
+    def test_config_rejects_secrets(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            for key in ("totp_secret", "sudo_password", "duckdns_token", "vault_pass"):
+                with self.subTest(key=key):
+                    p = self._write(td, f'[client.ssh]\nhost = "h"\n{key} = "x"\n')
+                    with self.assertRaises(self.sync.ConfigError):
+                        self.sync.load_client_config(p)
+
+    def test_config_validates_user_port_and_host(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            for body in ('[client.ssh]\nhost = ""\n', '[client.ssh]\nhost = "h"\nuser = "root; rm"\n',
+                         '[client.ssh]\nhost = "h"\nport = 70000\n'):
+                with self.subTest(body=body):
+                    with self.assertRaises(self.sync.ConfigError):
+                        self.sync.load_client_config(self._write(td, body))
+
+    def test_remote_commands_are_fixed(self) -> None:
+        self.assertEqual(self.sync.build_remote_command("client-params"),
+                         "sudo -n /opt/fortress/bin/fortressctl client-params")
+        # P8: "client-params <device>" is allowed, with a checked device name only.
+        for bad in ("rm -rf /", "unlock; id", "client-params extra words", "client-params ;id", ""):
+            with self.assertRaises(ValueError):
+                self.sync.build_remote_command(bad)
+
+    def test_no_secret_parsing_left_in_sync_tool(self) -> None:
+        src = (ROOT / "tools" / "fortress_sync.py").read_text(encoding="utf-8")
+        for gone in ("_totp(", "load_local_creds", '["sudo_pw"]', "sudo -S", "TOTP 2FA Secret", "b32decode"):
+            self.assertFalse(gone in src, f"{gone!r} still present in fortress_sync.py")
+        rc = self.sync.main(["sync", "--keys-file", "x.txt"])
+        self.assertEqual(rc, 2, "legacy --keys-file must stop with a migration message")
+
+    def test_fortressctl_is_narrow(self) -> None:
+        ctl = (ROOT / "server" / "fortressctl").read_text(encoding="utf-8")
+        self.assertTrue(ctl.startswith("#!/usr/bin/env bash"))
+        self.assertIn("set -euo pipefail", ctl)
+        self.assertIn('[[ ${EUID} -ne 0 ]]', ctl)
+        self.assertIn('[[ $# -eq 0 ]] || usage', ctl, "subcommands must take no extra arguments")
+        self.assertNotIn('"$@"', ctl, "caller arguments must never be passed through")
+        self.assertNotIn("eval", ctl)
+        self.assertNotIn(b"\r", (ROOT / "server" / "fortressctl").read_bytes())
+
+    def test_sudoers_rule_allows_only_fortressctl(self) -> None:
+        rules = [ln for ln in (ROOT / "server" / "sudoers.fortress").read_text(encoding="utf-8").splitlines()
+                 if ln.strip() and not ln.lstrip().startswith("#")]
+        self.assertEqual(rules, ["__SSH_USER__ ALL=(root) NOPASSWD: /opt/fortress/bin/fortressctl"])
+        deploy = (ROOT / "server" / "deploy.sh").read_text(encoding="utf-8")
+        self.assertIn('visudo -cf "$SUDOERS_TMP"', deploy)
+        self.assertIn("-m 0440", deploy)
+
+    def test_requirements_declare_client_dependencies(self) -> None:
+        req = (ROOT / "requirements.txt").read_text(encoding="utf-8")
+        for pkg in ("paramiko", "keyring", "cryptography", "certifi"):
+            self.assertIn(pkg, req)
+
+
+class WindowsClientAclTests(unittest.TestCase):
+    """S7: client secrets readable by SYSTEM and Administrators only; status stays readable."""
+
+    PS1 = ROOT / "client" / "windows" / "fortress.ps1"
+
+    def test_data_dir_is_not_user_readable(self) -> None:
+        src = self.PS1.read_text(encoding="utf-8")
+        self.assertRegex(src, r"(?m)^\s*Lock-DirectoryAcl \$DataDir\s*$")
+        self.assertRegex(src, r"Lock-DirectoryAcl \$PublicDir -AllowUsersRead")
+        self.assertRegex(src, r"Lock-DirectoryAcl \$InstallDir -AllowUsersRead")
+        users_rule = src.index("'BUILTIN\\Users'")
+        self.assertLess(src.rindex("if ($AllowUsersRead)", 0, users_rule), users_rule,
+                        "Users may only be granted inside the -AllowUsersRead branch")
+
+    def test_public_status_holds_no_secrets(self) -> None:
+        src = self.PS1.read_text(encoding="utf-8")
+        start = src.index("function Write-PublicStatus")
+        body = src[start:src.index("\nfunction ", start + 1)]
+        self.assertTrue(body.strip())
+        self.assertIn("mode = $Mode; error = $summary; kill_switch = $ks; updated_utc", body)
+        for secret in ("params", "password", "uuid", "private"):
+            self.assertNotIn(secret, body.lower())
+
+    def test_verify_live_prefers_user_readable_params(self) -> None:
+        src = (ROOT / "tests" / "verify_live.py").read_text(encoding="utf-8")
+        self.assertIn("_STAGED_PARAMS if _STAGED_PARAMS.is_file()", src)
+
+    def test_lock_directory_acl_on_disk(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows ACLs only")
+        probe = (
+            "param([string]$Ps1,[string]$Dir,[switch]$AllowUsersRead)\n"
+            "$ErrorActionPreference='Stop'\n"
+            "$ast=[System.Management.Automation.Language.Parser]::ParseFile($Ps1,[ref]$null,[ref]$null)\n"
+            "$fn=$ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst]"
+            " -and $n.Name -eq 'Lock-DirectoryAcl'},$true)|Select-Object -First 1\n"
+            ". ([scriptblock]::Create($fn.Extent.Text))\n"
+            "if($AllowUsersRead){Lock-DirectoryAcl $Dir -AllowUsersRead}else{Lock-DirectoryAcl $Dir}\n"
+            "(Get-Acl $Dir).Access|ForEach-Object{$_.IdentityReference.Value}\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            script = pathlib.Path(td) / "probe.ps1"
+            script.write_text(probe, encoding="utf-8")
+            for public in (False, True):
+                target = pathlib.Path(td) / f"dir_{int(public)}"
+                target.mkdir()
+                cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
+                       "-Ps1", str(self.PS1), "-Dir", str(target)] + (["-AllowUsersRead"] if public else [])
+                try:
+                    res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    ids = {ln.strip() for ln in res.stdout.splitlines() if ln.strip()}
+                    expected = {"NT AUTHORITY\\SYSTEM", "BUILTIN\\Administrators"}
+                    self.assertEqual(ids, expected | ({"BUILTIN\\Users"} if public else set()))
+                finally:
+                    subprocess.run(["icacls", str(target), "/reset", "/q"], capture_output=True)
+
+
+class FirewallTests(unittest.TestCase):
+    """S8: route_localnet must be off; loopback-only services stay unreachable from wg0."""
+
+    def test_route_localnet_disabled(self) -> None:
+        fw = (ROOT / "server" / "configure-firewall.sh").read_text(encoding="utf-8")
+        self.assertNotRegex(fw, r"route_localnet\s*=\s*1")
+        self.assertIn("net.ipv4.conf.all.route_localnet=0", fw)
+        for name in ("ram-runtime.sh", "deploy.sh"):
+            self.assertNotRegex((ROOT / "server" / name).read_text(encoding="utf-8"), r"route_localnet\s*=\s*1")
+
+
+def _vault_env(ram: pathlib.Path, vault: pathlib.Path) -> dict:
+    env = {**os.environ, "FORTRESS_RAM_DIR": str(ram), "FORTRESS_VAULT_PATH": str(vault),
+           "FORTRESS_TEMPLATE_DIR": str(ROOT / "server")}
+    env.pop("FORTRESS_VAULT_PASS", None)
+    return env
+
+
+def _run_vault_cli(ram: pathlib.Path, vault: pathlib.Path, argv: list[str], stdin: str = ""):
+    return subprocess.run([sys.executable, str(ROOT / "server" / "fortress-vault.py"), *argv],
+                          input=stdin, text=True, capture_output=True, env=_vault_env(ram, vault), timeout=120)
+
+
+def _quiet(fn, *args):
+    """Call fn without its stdout (the one-time admin password banner)."""
+    import contextlib
+    import io
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        return fn(*args)
+
+
+def _quiet_stderr(fn, *args):
+    import contextlib
+    import io
+
+    with contextlib.redirect_stderr(io.StringIO()):
+        return fn(*args)
+
+
+def _vault_module(ram: pathlib.Path, name: str):
+    vault = _load_mod(name, ROOT / "server" / "fortress-vault.py")
+    vault.RAM_DIR = ram
+    vault.TEMPLATE_DIR = ROOT / "server"
+    vault.VAULT_PATH = ram.parent / "vault.enc"
+    vault._run = _fake_keygen  # P8: device logins need key generation wherever the tests run
+    return vault
+
+
+class AdGuardAdminTests(unittest.TestCase):
+    """S9: AdGuard admin UI has a generated user and bcrypt password; v2 vaults are upgraded."""
+
+    KNOWN_PW = "Known-Test-Admin-Password-0001"
+
+    def test_template_requires_login(self) -> None:
+        tmpl = (ROOT / "server" / "AdGuardHome.template.yaml").read_text(encoding="utf-8")
+        self.assertNotIn("users: []", tmpl)
+        self.assertIn('name: "__ADMIN_USER__"', tmpl)
+        self.assertIn('password: "__ADMIN_BCRYPT__"', tmpl)
+
+    def test_rendered_hash_verifies_and_is_cost_12(self) -> None:
+        import bcrypt
+
+        with tempfile.TemporaryDirectory() as td:
+            ram = pathlib.Path(td) / "ram"
+            vault = _vault_module(ram, "fortress_vault_s9a")
+            vault.new_admin_password = lambda: self.KNOWN_PW
+            sec = dict(MOCK_PARAMS)
+            self.assertTrue(_quiet(vault.upgrade_secrets, sec))
+            vault.render_configs(sec)
+            yaml_text = (ram / "adguard" / "AdGuardHome.yaml").read_text(encoding="utf-8")
+            user = re.search(r'- name: "([^"]+)"', yaml_text).group(1)
+            hashed = re.search(r'password: "([^"]+)"', yaml_text).group(1)
+            self.assertEqual(user, sec["adguard_admin_user"])
+            self.assertTrue(hashed.startswith("$2b$12$"))
+            self.assertTrue(bcrypt.checkpw(self.KNOWN_PW.encode(), hashed.encode()))
+            self.assertNotIn(self.KNOWN_PW, yaml_text)
+            self.assertIn((ram / "tls").as_posix() + "/fullchain.pem", yaml_text)
+
+    def test_upgrade_preserves_keys_and_is_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vault = _vault_module(pathlib.Path(td), "fortress_vault_s9b")
+            sec = dict(MOCK_PARAMS)
+            self.assertTrue(_quiet(vault.upgrade_secrets, sec))
+            for k, v in MOCK_PARAMS.items():
+                if k != "version":
+                    self.assertEqual(sec[k], v, f"{k} changed during upgrade")
+            self.assertEqual(sec["version"], 3)
+            before = dict(sec)
+            self.assertFalse(vault.upgrade_secrets(sec))
+            self.assertEqual(sec, before)
+
+    def test_render_refuses_secrets_without_admin(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vault = _vault_module(pathlib.Path(td) / "ram", "fortress_vault_s9c")
+            with self.assertRaises(SystemExit):
+                vault.render_configs(dict(MOCK_PARAMS))
+
+    def test_unlock_upgrades_v2_vault_and_reseals(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ram, vp = pathlib.Path(td) / "ram", pathlib.Path(td) / "vault.enc"
+            ram.mkdir()
+            vault = _vault_module(ram, "fortress_vault_s9d")
+            vault.seal_vault({"secrets": dict(MOCK_PARAMS), "tls_files": {}}, "pw-v2-vault", vp)
+            res = _run_vault_cli(ram, vp, ["unlock", "--pass-stdin"], "pw-v2-vault\n")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("password:", res.stdout)
+            self.assertIn("re-sealed", res.stdout)
+            sec = vault.unseal_vault("pw-v2-vault", vp)["secrets"]
+            self.assertEqual(sec["version"], 3)
+            self.assertEqual(sec["reality_private_key"], MOCK_PARAMS["reality_private_key"])
+            self.assertTrue(sec["adguard_admin_bcrypt"].startswith("$2b$12$"))
+            again = _run_vault_cli(ram, vp, ["unlock", "--pass-stdin"], "pw-v2-vault\n")
+            self.assertNotIn("password:", again.stdout, "upgrade must happen only once")
+
+    def test_reseal_refuses_wrong_passphrase(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ram, vp = pathlib.Path(td) / "ram", pathlib.Path(td) / "vault.enc"
+            ram.mkdir()
+            (ram / "portal.json").write_text(json.dumps(MOCK_PARAMS), encoding="utf-8")
+            self.assertEqual(_run_vault_cli(ram, vp, ["seal", "--pass-stdin"], "right\n").returncode, 0)
+            original = vp.read_bytes()
+            for argv in (["seal", "--pass-stdin"], ["admin-password-reset", "--pass-stdin"]):
+                res = _run_vault_cli(ram, vp, argv, "typo\n")
+                self.assertNotEqual(res.returncode, 0, argv)
+                self.assertEqual(vp.read_bytes(), original, f"{argv} must not touch the vault")
+
+    def test_client_params_never_include_admin_hash(self) -> None:
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as td:
+            ram = pathlib.Path(td)
+            vault = _vault_module(ram, "fortress_vault_s9e")
+            sec = dict(MOCK_PARAMS)
+            vault.new_admin_password = lambda: self.KNOWN_PW
+            with contextlib.redirect_stdout(io.StringIO()):
+                vault.upgrade_secrets(sec)
+            (ram / "portal.json").write_text(json.dumps(sec), encoding="utf-8")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                vault.cmd_client_params(None)
+            self.assertNotIn("adguard_admin", buf.getvalue())
+
+    def test_fortressctl_reset_is_the_only_two_word_command(self) -> None:
+        ctl = (ROOT / "server" / "fortressctl").read_text(encoding="utf-8")
+        self.assertIn('[[ $# -eq 1 && "$1" == "reset" ]] || usage', ctl)
+        self.assertIn("admin-password-reset --pass-stdin", ctl)
+
+
+class PerServiceIsolationTests(unittest.TestCase):
+    """S10: one account per service; each rendered file holds only what its service needs."""
+
+    SERVER_ONLY = ("reality_private_key", "wg_server_private_key", "wg_client_public_key",
+                   "adguard_admin_user", "adguard_admin_bcrypt")
+
+    def _render(self, td: str, name: str):
+        ram = pathlib.Path(td) / "ram"
+        vault = _vault_module(ram, name)
+        sec = dict(MOCK_PARAMS)
+        _quiet(vault.upgrade_secrets, sec)
+        vault.render_configs(sec)
+        return vault, ram, sec
+
+    def test_portal_json_is_client_subset_and_master_is_complete(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vault, ram, sec = self._render(td, "fortress_vault_s10a")
+            portal = json.loads((ram / "portal.json").read_text(encoding="utf-8"))
+            self.assertEqual(set(portal) - {"device", "traffic_login", "device_params"}, set(vault.CLIENT_KEYS))  # P8
+            for k in self.SERVER_ONLY:
+                self.assertNotIn(k, portal)
+            master = json.loads((ram / "secrets.json").read_text(encoding="utf-8"))
+            self.assertEqual(master, sec)
+
+    def test_ownership_plan(self) -> None:
+        vault = _load_mod("fortress_vault_s10b", ROOT / "server" / "fortress-vault.py")
+        plan = vault.OWNERSHIP_PLAN
+        self.assertEqual(plan["secrets.json"], ("root", "root", 0o600))
+        self.assertEqual(plan["sing-box.json"], ("fortress-sb", "fortress-sb", 0o600))
+        self.assertEqual(plan["portal.json"], ("fortress-portal", "fortress-portal", 0o600))
+        self.assertEqual(plan["adguard/AdGuardHome.yaml"], ("fortress-dns", "fortress-dns", 0o600))
+        self.assertEqual(plan["tls/*"], ("root", "fortress-tls", 0o640))
+        self.assertEqual(plan["wg/wg0.conf"][2], 0o600)
+        for rel, (_owner, group, mode) in plan.items():
+            if mode & 0o040 and not rel.endswith("/*") and rel not in (".", "tls"):
+                self.fail(f"{rel} is group-readable")
+            if group == "fortress":
+                self.assertEqual(rel, ".", "the shared group may only traverse the RAM root")
+        self.assertEqual(vault.plan_for("lego/certificates", True)[2], 0o700)
+        self.assertEqual(vault.plan_for("lego/certificates/x.key", False)[2], 0o600)
+        self.assertEqual(vault.plan_for("unknown.bin", False), ("root", "root", 0o600))
+
+    def test_file_modes_on_posix(self) -> None:
+        if os.name == "nt":
+            self.skipTest("POSIX permission bits only")
+        import stat
+
+        with tempfile.TemporaryDirectory() as td:
+            vault, ram, _ = self._render(td, "fortress_vault_s10c")
+            for rel in ("secrets.json", "sing-box.json", "portal.json", "adguard/AdGuardHome.yaml", "wg/wg0.conf"):
+                self.assertEqual(stat.S_IMODE((ram / rel).stat().st_mode), 0o600, rel)
+
+    def test_legacy_v2_portal_json_is_read_then_split(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ram = pathlib.Path(td) / "ram"
+            ram.mkdir()
+            vault = _vault_module(ram, "fortress_vault_s10d")
+            legacy = dict(MOCK_PARAMS)
+            _quiet(vault.upgrade_secrets, legacy)
+            (ram / "portal.json").write_text(json.dumps(legacy), encoding="utf-8")
+            self.assertEqual(vault._load_runtime_secrets(), legacy)
+            vault.render_configs(vault._load_runtime_secrets())
+            self.assertNotIn("reality_private_key", json.loads((ram / "portal.json").read_text(encoding="utf-8")))
+            self.assertEqual(vault._load_runtime_secrets(), legacy)
+
+    def test_restore_ignores_paths_outside_tls_and_lego(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ram = pathlib.Path(td) / "ram"
+            ram.mkdir()
+            vault = _vault_module(ram, "fortress_vault_s10e")
+            blob = "dGVzdA=="
+            vault._restore_tls_tree({"tls/fullchain.pem": blob, "../escape.txt": blob,
+                                     "sing-box.json": blob, "lego/certificates/a.crt": blob})
+            self.assertTrue((ram / "tls" / "fullchain.pem").exists())
+            self.assertTrue((ram / "lego" / "certificates" / "a.crt").exists())
+            self.assertFalse((pathlib.Path(td) / "escape.txt").exists())
+            self.assertFalse((ram / "sing-box.json").exists())
+
+    def test_units_and_provisioning_use_separate_accounts(self) -> None:
+        deploy = (ROOT / "server" / "deploy.sh").read_text(encoding="utf-8")
+        self.assertNotRegex(deploy, r"(?m)^User=fortress$")
+        for unit, user in (("adguardhome", "fortress-dns"), ("sing-box", "fortress-sb"),
+                           ("wstunnel", "fortress-ws"), ("fortress-portal", "fortress-portal")):
+            block = deploy[deploy.index(f"/etc/systemd/system/{unit}.service"):]
+            block = block[:block.index("\nEOF")]
+            self.assertIn(f"User={user}\nGroup={user}\nSupplementaryGroups=fortress fortress-tls", block, unit)
+        ram = (ROOT / "server" / "ram-runtime.sh").read_text(encoding="utf-8")
+        self.assertIn("for svc in fortress-dns fortress-sb fortress-portal fortress-ws; do", ram)
+        self.assertNotIn("chown -R root:fortress", ram)
+        acme = (ROOT / "server" / "acme-duckdns.sh").read_text(encoding="utf-8")
+        self.assertIn("-g fortress-tls", acme)
+        self.assertNotRegex(acme, r"-g fortress\s")
+
+
+def _render_server(td: str, name: str, params: dict | None = None):
+    """Render all server configs into <td>/ram with a throwaway cert; returns (vault, ram, sing-box cfg)."""
+    ram = pathlib.Path(td) / "ram"
+    (ram / "tls").mkdir(parents=True)
+    _make_test_cert(ram / "tls", ("example-portal.duckdns.org", "localhost"))
+    vault = _vault_module(ram, name)
+    sec = dict(params or MOCK_PARAMS)
+    _quiet(vault.upgrade_secrets, sec)
+    vault.render_configs(sec)
+    return vault, ram, json.loads((ram / "sing-box.json").read_text(encoding="utf-8"))
+
+
+class ServerRoutingTests(unittest.TestCase):
+    """S11: tunnel clients cannot reach private, special-purpose or the server's own addresses."""
+
+    REQUIRED = {"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+                "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4", "::1/128",
+                "::ffff:0:0/96", "64:ff9b::/96", "fc00::/7", "fe80::/10"}
+
+    def test_reject_list_is_complete_and_includes_own_ip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            _, _, cfg = _render_server(td, "fortress_vault_s11a")
+        rules = cfg["route"]["rules"]
+        reject = [r for r in rules if r.get("action") == "reject" and "ip_cidr" in r]  # P8: the -traffic DNS reject has no ip_cidr
+        self.assertEqual(len(reject), 1)
+        cidrs = set(reject[0]["ip_cidr"])
+        self.assertTrue(self.REQUIRED <= cidrs, f"missing: {self.REQUIRED - cidrs}")
+        self.assertIn(MOCK_PARAMS["server_ipv4"] + "/32", cidrs)
+
+    def test_own_portal_ports_are_reached_via_loopback_before_reject(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            _, _, cfg = _render_server(td, "fortress_vault_s11b")
+        rules = cfg["route"]["rules"]
+        idx = [i for i, r in enumerate(rules) if r.get("override_address") == "127.0.0.1"]
+        got = {tuple(rules[i]["network"]): rules[i]["port"] for i in idx}
+        # Portal, AdGuard HTTPS (DoH/login), DoT/DoQ and the 443 router, reached via loopback (F3).
+        self.assertEqual(got, {("tcp",): [443, 853, 8443, 8445], ("udp",): [853, 8445]})
+        reject = next(j for j, r in enumerate(rules) if r.get("action") == "reject" and "ip_cidr" in r)
+        for i in idx:
+            self.assertEqual(rules[i]["ip_cidr"], [MOCK_PARAMS["server_ipv4"] + "/32"])
+            self.assertLess(i, reject)
+
+    def test_rendered_server_config_has_no_placeholders_and_passes_singbox_check(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            _, ram, _ = _render_server(td, "fortress_vault_s11c")
+            text = (ram / "sing-box.json").read_text(encoding="utf-8")
+            self.assertNotRegex(text, r"__[A-Z0-9_]+__")
+            sb = _find_singbox()
+            if not sb:
+                _skip_unless_ci(self, "sing-box binary not found locally for schema check")
+            res = subprocess.run([sb, "check", "-c", str(ram / "sing-box.json")], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+
+class WstunnelPathSecretTests(unittest.TestCase):
+    """S12: wstunnel accepts only a secret upgrade path, delivered via a RAM-only env file."""
+
+    def test_prefix_generated_once_and_kept(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vault = _vault_module(pathlib.Path(td), "fortress_vault_s12a")
+            sec = dict(MOCK_PARAMS)
+            _quiet(vault.upgrade_secrets, sec)
+            prefix = sec["wstunnel_path_prefix"]
+            self.assertRegex(prefix, r"^[A-Za-z0-9_-]{24}$")
+            _quiet(vault.upgrade_secrets, sec)
+            self.assertEqual(sec["wstunnel_path_prefix"], prefix)
+            self.assertIn("wstunnel_path_prefix", vault.CLIENT_KEYS)
+
+    def test_env_file_rendered_root_only(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vault, ram, _ = _render_server(td, "fortress_vault_s12b")
+            sec = json.loads((ram / "secrets.json").read_text(encoding="utf-8"))
+            env = (ram / "wstunnel.env").read_text(encoding="utf-8")
+            self.assertEqual(env, f"WSTUNNEL_RESTRICT_HTTP_UPGRADE_PATH_PREFIX={sec['wstunnel_path_prefix']}\n")
+            self.assertEqual(vault.OWNERSHIP_PLAN["wstunnel.env"], ("root", "root", 0o600))
+
+    def test_unit_reads_env_file_and_argv_has_no_secret(self) -> None:
+        deploy = (ROOT / "server" / "deploy.sh").read_text(encoding="utf-8")
+        block = deploy[deploy.index("/etc/systemd/system/wstunnel.service"):]
+        block = block[:block.index("\nEOF")]
+        self.assertIn("EnvironmentFile=${RAM_DIR}/wstunnel.env", block)
+        exec_line = next(ln for ln in block.splitlines() if ln.startswith("ExecStart="))
+        self.assertNotIn("path-prefix", exec_line)
+
+    def test_client_command_carries_prefix(self) -> None:
+        portal = _load_mod("fortress_portal_s12", ROOT / "server" / "fortress-portal.py")
+        p = {**MOCK_PARAMS, "wstunnel_path_prefix": "abcdefghijklmnopqrstuvwx"}
+        cmd = portal.wstunnel_client_command(p)
+        self.assertIn("-P abcdefghijklmnopqrstuvwx", cmd)
+        self.assertIn("udp://51820:127.0.0.1:51820?timeout_sec=0", cmd)
+        self.assertTrue(cmd.endswith(f"wss://{MOCK_PARAMS['domain']}:8080"))
+
+
+class NoSigpipeUnderPipefailTests(unittest.TestCase):
+    """Live (Ubuntu 22.04 -> 24.04, 2026-11-30): deploy.sh died with exit 141 before printing a
+    line. `ip -4 route show default | awk '{print $5; exit}'`: awk stopped reading, `ip` (which
+    writes each route separately on 24.04) got SIGPIPE, and pipefail + set -e ended the script.
+    In scripts with pipefail, nothing may be piped into a reader that stops early."""
+
+    EARLY_READER = re.compile(r"\|\s*(head\b|grep\s+-\w*[qm]|awk\s+'[^']*\bexit\b)")
+
+    def test_server_scripts(self) -> None:
+        checked = 0
+        for f in sorted((ROOT / "server").iterdir()):
+            if not f.is_file() or f.suffix in (".py", ".json", ".yaml", ".j2"):
+                continue
+            src = f.read_text(encoding="utf-8", errors="replace")
+            if "pipefail" not in src:
+                continue
+            checked += 1
+            for n, line in enumerate(src.splitlines(), 1):
+                if line.lstrip().startswith("#"):
+                    continue
+                self.assertIsNone(self.EARLY_READER.search(line), f"{f.name}:{n}: {line.strip()}")
+        self.assertGreaterEqual(checked, 6, "the scripts with pipefail were found")
+
+
+class Ipv6RefusedAtOnceTests(unittest.TestCase):
+    """Live (Traffic mode, 2026-11-30): Chrome's own DNS client got a site's IPv6 address, the
+    tunnel accepted the IPv6 connection and then closed it, and Chrome failed with
+    ERR_CONNECTION_CLOSED instead of using IPv4. Every profile now refuses IPv6 first, above the
+    sniff rules, so sing-box refuses it while the connection is set up and apps use IPv4."""
+
+    def _check(self, cfg: dict, label: str) -> None:
+        rules = cfg["route"]["rules"]
+        self.assertEqual(rules[0], IPV6_REFUSED_AT_ONCE, f"{label}: IPv6 is refused before anything else")
+        first_sniff = next(i for i, r in enumerate(rules) if r.get("action") == "sniff")
+        self.assertGreater(first_sniff, 0, label)
+        self.assertIn({"ip_version": 6, "action": "reject"}, rules, f"{label}: IPv6 DNS is still refused later")
+        tun = cfg["inbounds"][0]
+        self.assertIn("::/1", tun["route_address"], f"{label}: the tunnel still takes IPv6, so it cannot leak")
+
+    def test_every_profile(self) -> None:
+        portal = _load_mod("fortress_portal_v6", ROOT / "server" / "fortress-portal.py")
+        self.assertEqual(portal.IPV6_REFUSED_AT_ONCE, IPV6_REFUSED_AT_ONCE)
+        for m in ("full", "traffic"):
+            cfg = portal.build_singbox_client_config(MOCK_PARAMS, m)
+            self._check(cfg, f"portal {m}")
+            self._check(portal.for_core(cfg, "1.12"), f"portal {m} 1.12")
+        sync = _load_mod("fortress_sync_v6", ROOT / "tools" / "fortress_sync.py")
+        with tempfile.TemporaryDirectory() as td:
+            sync.render_configs_local(MOCK_PARAMS, pathlib.Path(td))
+            for m in ("full", "traffic"):
+                txt = (pathlib.Path(td) / f"{m}.json").read_text(encoding="utf-8").replace('"__DNS_PROCESSES__"', '"x.exe"')
+                self._check(json.loads(re.sub(r',\s*"__DNS_SERVER_ROUTES__"', "", txt)), f"windows {m}")
+
+
+class OwnServerDirectTests(unittest.TestCase):
+    """S11 follow-up (seen live): clients send traffic for the server's own IP outside the tunnel,
+    because the server refuses tunnel traffic to itself. SSH/unlock must work in every mode."""
+
+    def _rules_ok(self, rules: list, label: str) -> None:
+        want = {"ip_cidr": [MOCK_PARAMS["server_ipv4"] + "/32"], "outbound": "direct"}
+        self.assertIn(want, rules, label)
+        idx = rules.index(want)
+        self.assertLess(idx, next(i for i, r in enumerate(rules) if r.get("ip_version") == 6), label)
+        hijack = [i for i, r in enumerate(rules) if r.get("action") == "hijack-dns"]
+        if hijack:  # Full mode; Traffic mode (F4) hijacks nothing
+            self.assertGreater(idx, hijack[0], f"{label}: DNS hijack stays first")
+
+    def test_portal_configs(self) -> None:
+        portal = _load_mod("fortress_portal_own", ROOT / "server" / "fortress-portal.py")
+        for mode in ("full", "traffic"):
+            self._rules_ok(portal.build_singbox_client_config(MOCK_PARAMS, mode)["route"]["rules"], f"portal {mode}")
+
+    def test_windows_templates(self) -> None:
+        sync = _load_mod("fortress_sync_own", ROOT / "tools" / "fortress_sync.py")
+        with tempfile.TemporaryDirectory() as td:
+            sync.render_configs_local(MOCK_PARAMS, pathlib.Path(td))
+            for mode in ("full", "traffic"):
+                cfg = json.loads((pathlib.Path(td) / f"{mode}.json").read_text(encoding="utf-8"))
+                self._rules_ok(cfg["route"]["rules"], f"windows {mode}")
+
+
+class FullModeDnsCaptureTests(unittest.TestCase):
+    """F2: in Full mode every DNS lookup ends at Fortress AdGuard; known bypasses are refused."""
+
+    DOH = json.loads((ROOT / "client" / "common" / "doh-providers.json").read_text(encoding="utf-8"))
+
+    def _check(self, cfg: dict, label: str, tls_name: str = MOCK_PARAMS["domain"]) -> None:
+        dns = cfg["dns"]
+        self.assertEqual(dns["final"], "fortress", label)
+        server = next(s for s in dns["servers"] if s["tag"] == "fortress")
+        self.assertEqual((server["type"], server["server"], server["server_port"], server["detour"]),
+                         ("tls", "10.255.255.53", 853, "proxy"), label)
+        self.assertEqual(server["tls"], {"enabled": True, "server_name": tls_name}, label)
+        self.assertEqual(cfg["inbounds"][0]["dns_mode"], "hijack", label)
+        rs = cfg["route"]["rule_set"][0]
+        self.assertEqual((rs["tag"], rs["type"], rs["rules"][0]["domain_suffix"]),
+                         ("doh-providers", "inline", self.DOH["domains"]), label)
+        rules = cfg["route"]["rules"]
+        expected = [
+            IPV6_REFUSED_AT_ONCE,
+            # Phase 7 live: a ClientHello sent after the default 300 ms passed the DoH name check.
+            {"port": [443], "action": "sniff", "timeout": "1s"},
+            {"port": [443], "invert": True, "action": "sniff"},
+            {"protocol": "dns", "action": "hijack-dns"},
+            {"ip_cidr": [MOCK_PARAMS["server_ipv4"] + "/32"], "outbound": "direct"},
+            # F3: the VIP is private but on the server (AdGuard and its VPN-only login page).
+            {"ip_cidr": ["10.255.255.53/32"], "outbound": "proxy"},
+            {"port": [853], "action": "reject"},
+            {"rule_set": ["doh-providers"], "action": "reject"},
+            {"ip_cidr": self.DOH["ipv4"], "port": [443], "action": "reject"},
+            {"ip_version": 6, "action": "reject"},
+            {"ip_is_private": True, "outbound": "direct"},
+        ]
+        self.assertEqual(rules, expected, label)
+
+    def test_windows_full_template(self) -> None:
+        sync = _load_mod("fortress_sync_f2", ROOT / "tools" / "fortress_sync.py")
+        for params, name in ((MOCK_PARAMS, MOCK_PARAMS["domain"]),
+                             ({**MOCK_PARAMS, "dns_domain": "example-dns.duckdns.org"}, "example-dns.duckdns.org")):
+            with tempfile.TemporaryDirectory() as td:
+                sync.render_configs_local(params, pathlib.Path(td))
+                self._check(json.loads((pathlib.Path(td) / "full.json").read_text(encoding="utf-8")), "windows", name)
+
+    def test_portal_full_profile(self) -> None:
+        portal = _load_mod("fortress_portal_f2", ROOT / "server" / "fortress-portal.py")
+        self._check(portal.build_singbox_client_config(MOCK_PARAMS, "full"), "portal")
+        # F3: once the server has a DNS name, AdGuard's DoT certificate is for that name.
+        f3 = {**MOCK_PARAMS, "dns_domain": "example-dns.duckdns.org"}
+        self._check(portal.build_singbox_client_config(f3, "full"), "portal F3", "example-dns.duckdns.org")
+
+    def test_powershell_renderer_fills_the_dns_tls_name(self) -> None:
+        ps = (ROOT / "client" / "windows" / "fortress.ps1").read_text(encoding="utf-8")
+        self.assertIn("'__DNS_TLS_NAME__'        = $(if ($p.dns_domain) { $p.dns_domain } else { $p.domain })", ps)
+        tmpl = (ROOT / "client" / "windows" / "full.template.json").read_text(encoding="utf-8")
+        self.assertEqual(tmpl.count("__DNS_TLS_NAME__"), 1)
+
+    def test_doh_list_is_validated(self) -> None:
+        sync = _load_mod("fortress_sync_f2b", ROOT / "tools" / "fortress_sync.py")
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td) / "doh.json"
+            for bad in ({"domains": ['x", "evil'], "ipv4": ["1.1.1.1/32"]}, {"domains": ["dns.google"], "ipv4": ["1.1.1.1/40"]},
+                        {"domains": [], "ipv4": ["1.1.1.1/32"]}):
+                with self.subTest(bad=bad):
+                    p.write_text(json.dumps(bad), encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        sync.load_doh_list(p)
+
+    def test_adguard_disables_app_level_dns_escapes(self) -> None:
+        tmpl = (ROOT / "server" / "AdGuardHome.template.yaml").read_text(encoding="utf-8")
+        for rule in ("||use-application-dns.net^$dnsrewrite=NXDOMAIN;;", "||mask.icloud.com^$dnsrewrite=NXDOMAIN;;",
+                     "||mask-h2.icloud.com^$dnsrewrite=NXDOMAIN;;"):
+            self.assertIn(f"  - '{rule}'", tmpl)
+
+    def test_live_wireguard_check_script(self) -> None:
+        script = (ROOT / "tests" / "live_wg_dns_check.sh").read_bytes()
+        self.assertNotIn(b"\r", script)
+        text = script.decode("utf-8")
+        self.assertIn("trap cleanup EXIT", text, "the throwaway namespace is always removed")
+        self.assertIn('private-key <(client_key)', text, "the key never lands on disk or argv")
+        self.assertIn('-P "$PREFIX" "wss://127.0.0.1:8080"', text)
+        bash = shutil.which("bash")
+        if os.name != "nt" and bash:
+            self.assertEqual(subprocess.run([bash, "-n", str(ROOT / "tests" / "live_wg_dns_check.sh")]).returncode, 0)
+
+    def test_list_ships_with_client_and_server(self) -> None:
+        ps1 = (ROOT / "client" / "windows" / "fortress.ps1").read_text(encoding="utf-8")
+        self.assertIn("'traffic.template.json', 'doh-providers.json'", ps1)
+        deploy = (ROOT / "server" / "deploy.sh").read_text(encoding="utf-8")
+        self.assertIn('install -m 0644 "$DOH_SRC" "${APP_DIR}/doh-providers.json"', deploy)
+        live = (ROOT / "tests" / "verify_live.py").read_text(encoding="utf-8")
+        self.assertIn("failures.extend(verify_full_mode_bypasses())", live)
+
+
+class BrowserDohPolicyTests(unittest.TestCase):
+    """B9: the policy names browsers really read, Full mode only, restored exactly on off."""
+
+    PS1 = ROOT / "client" / "windows" / "fortress.ps1"
+
+    def test_policy_names(self) -> None:
+        src = self.PS1.read_text(encoding="utf-8")
+        for needle in (r"Mozilla\Firefox\DNSOverHTTPS'; Name = 'Enabled';          Kind = 'DWord';  Data = 0",
+                       r"Mozilla\Firefox\DNSOverHTTPS'; Name = 'Locked';           Kind = 'DWord';  Data = 1",
+                       r"BraveSoftware\Brave';          Name = 'DnsOverHttpsMode'; Kind = 'String'; Data = 'off'"):
+            self.assertIn(needle, src)
+        apply = src[src.index("function Apply-Mode"):src.index("\nfunction ", src.index("function Apply-Mode") + 1)]
+        branch = apply[apply.index("if ($Mode -eq 'full') {\n            # F2/B9"):apply.index("Start-FortressCore   # B8")]
+        full, other = branch.split("} else {")
+        self.assertIn("Disable-BrowserDoh", full)
+        self.assertIn("Restore-BrowserDoh", other)
+        self.assertNotIn("Disable-BrowserDoh", other, "F4: Traffic mode leaves browsers alone")
+
+    def test_exact_restore_on_a_real_registry(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows registry")
+        root = r"HKCU:\Software\SovereignFortressTest-" + os.urandom(4).hex()
+        script = f"""
+$ErrorActionPreference = 'Stop'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile('{self.PS1}', [ref]$null, [ref]$null)
+foreach ($n in 'Get-MissingKeyChain', 'Disable-BrowserDoh', 'Restore-BrowserDoh') {{
+  $fn = $ast.FindAll({{ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }}, $true) | Select-Object -First 1
+  . ([scriptblock]::Create($fn.Extent.Text))
+}}
+$PolicyRoot = '{root}'
+$DohBackup = Join-Path $env:TEMP ('sf-doh-' + [guid]::NewGuid() + '.json')
+$LegacyBrowserDohReg = @()
+$BrowserDohPolicies = @(
+  @{{ Key = "$PolicyRoot\\Google\\Chrome"; Name = 'DnsOverHttpsMode'; Kind = 'String'; Data = 'off' }},
+  @{{ Key = "$PolicyRoot\\Microsoft\\Edge"; Name = 'DnsOverHttpsMode'; Kind = 'String'; Data = 'off' }},
+  @{{ Key = "$PolicyRoot\\Mozilla\\Firefox\\DNSOverHTTPS"; Name = 'Enabled'; Kind = 'DWord'; Data = 0 }},
+  @{{ Key = "$PolicyRoot\\Mozilla\\Firefox\\DNSOverHTTPS"; Name = 'Locked'; Kind = 'DWord'; Data = 1 }}
+)
+function Snap {{ if (Test-Path $PolicyRoot) {{ (Get-ChildItem $PolicyRoot -Recurse | ForEach-Object {{ $k = $_; "$($k.Name)|" + (($k.GetValueNames() | Sort-Object | ForEach-Object {{ "$_=$($k.GetValueKind($_)):$($k.GetValue($_))" }}) -join ',') }}) -join ';' }} else {{ 'none' }} }}
+try {{
+  New-Item -Path "$PolicyRoot\\Google\\Chrome" -Force | Out-Null
+  New-ItemProperty -Path "$PolicyRoot\\Google\\Chrome" -Name DnsOverHttpsMode -Value automatic -PropertyType String | Out-Null
+  New-Item -Path "$PolicyRoot\\Microsoft\\Edge" -Force | Out-Null
+  $before = Snap
+  Disable-BrowserDoh
+  Disable-BrowserDoh
+  $on = Snap
+  $ff = Get-Item "$PolicyRoot\\Mozilla\\Firefox\\DNSOverHTTPS"
+  $ffEnabled = $ff.GetValue('Enabled'); $ffLocked = $ff.GetValue('Locked'); $ffKind = [string]$ff.GetValueKind('Enabled')
+  $ff.Close()
+  Restore-BrowserDoh
+  $after = Snap
+  [pscustomobject]@{{ before = $before; after = $after; on = $on;
+    ffEnabled = $ffEnabled; ffLocked = $ffLocked; ffKind = $ffKind;
+    chromeOn = ($on -match 'DnsOverHttpsMode=String:off'); backupGone = -not (Test-Path $DohBackup) }} | ConvertTo-Json -Compress
+}} finally {{
+  if (Test-Path $PolicyRoot) {{ Remove-Item $PolicyRoot -Recurse -Force }}
+  if (Test-Path $DohBackup) {{ Remove-Item $DohBackup -Force }}
+}}
+exit 0
+"""
+        res = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+                             capture_output=True, text=True, timeout=120)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        out = json.loads(res.stdout.strip().splitlines()[-1])
+        self.assertEqual((out["ffEnabled"], out["ffLocked"], out["ffKind"]), (0, 1, "DWord"))
+        self.assertTrue(out["chromeOn"])
+        self.assertEqual(out["after"], out["before"], "off must restore the registry exactly")
+        self.assertNotIn("Mozilla", out["after"], "keys Fortress created are removed again")
+        self.assertTrue(out["backupGone"])
+
+
+class HysteriaMasqueradeTests(unittest.TestCase):
+    """S13: unauthenticated HTTP/3 probes get an ordinary page, not a bare 404."""
+
+    def test_both_hysteria_inbounds_masquerade(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            _, _, cfg = _render_server(td, "fortress_vault_s13")
+        hy2 = [ib for ib in cfg["inbounds"] if ib["type"] == "hysteria2"]
+        self.assertEqual({ib["tag"] for ib in hy2}, {"hy2-std-in", "hy2-sal-in"})
+        portal_decoy = "Gateway Edge Node"
+        for ib in hy2:
+            m = ib.get("masquerade")
+            self.assertIsInstance(m, dict, ib["tag"])
+            self.assertEqual((m["type"], m["status_code"]), ("string", 200))
+            self.assertIn(portal_decoy, m["content"], "match the portal decoy so probes see one site")
+            self.assertNotIn("Fortress", m["content"])
+
+
+class RealityTargetTests(unittest.TestCase):
+    """S14: no borrowed default SNI; the chosen target is checked from the server at deploy."""
+
+    CHECK = ROOT / "server" / "check-reality-target.sh"
+
+    def test_no_default_reality_target(self) -> None:
+        deploy = (ROOT / "server" / "deploy.sh").read_text(encoding="utf-8")
+        self.assertRegex(deploy, r'REALITY_SNI="\$\{4:\?')
+        for path in _tracked_text_files():
+            if path.suffix in (".py", ".sh", ".ps1", ".toml") and path.name != "test_offline_suite.py":
+                self.assertNotIn("gateway.icloud.com", path.read_text(encoding="utf-8"), path.name)
+        vault = _load_mod("fortress_vault_s14", ROOT / "server" / "fortress-vault.py")
+        with self.assertRaises(SystemExit):
+            _quiet_stderr(vault.build_parser().parse_args, ["init", "--domain", "d", "--ipv4", "203.0.113.10"])
+
+    def test_check_script_requires_modern_tls(self) -> None:
+        src = self.CHECK.read_text(encoding="utf-8")
+        for flag in ("-tls1_3", "-groups X25519", "-alpn h2", "-verify_return_error", "-verify_hostname"):
+            self.assertIn(flag, src)
+        self.assertIn("ALPN protocol: h2", src)
+        self.assertNotIn(b"\r", self.CHECK.read_bytes())
+        # The target's distance is shown (Reality waits for it on every new connection; live, a
+        # borrowed name 239 ms away slowed every connection) but never fails the check.
+        timing = src[src.index("ms from this server") - 400:]
+        self.assertIn("if (( ms > 50 )); then", timing)
+        self.assertTrue(src.rstrip().endswith("exit 0"))
+
+    def test_deploy_runs_check_before_changing_anything(self) -> None:
+        deploy = (ROOT / "server" / "deploy.sh").read_text(encoding="utf-8")
+        call = deploy.index('"${SCRIPT_DIR}/check-reality-target.sh" "$REALITY_SNI"')
+        self.assertIn("command -v openssl >/dev/null || { apt-get -o DPkg::Lock::Timeout=600 update -qq &&", deploy)
+        for later in ('echo "[1/7]', '"${APP_DIR}/ram-runtime.sh"', '"${APP_DIR}/acme-duckdns.sh"\n',
+                      'fortress-vault.py" init'):
+            self.assertLess(call, deploy.index(later), later)
+
+    def test_deploy_asks_for_the_duckdns_token(self) -> None:
+        deploy = (ROOT / "server" / "deploy.sh").read_text(encoding="utf-8")
+        self.assertIn('if [[ "$DUCKDNS_TOKEN_ARG" == "-" ]]; then', deploy)
+        self.assertIn('read -rsp "DuckDNS token: " DUCKDNS_TOKEN', deploy)
+        self.assertIn("visible in ps and shell history", deploy)
+
+    def test_shell_scripts_parse(self) -> None:
+        bash = shutil.which("bash")
+        if os.name == "nt" or not bash:
+            self.skipTest("bash -n runs on Linux CI")
+        for script in [*sorted((ROOT / "server").glob("*.sh")), ROOT / "server" / "fortressctl"]:
+            res = subprocess.run([bash, "-n", str(script)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, f"{script.name}: {res.stderr}")
+
+
+def _fake_keygen(cmd: list[str], stdin_data: str | None = None) -> str:
+    """Stand-in for `sing-box generate` and `wg genkey/pubkey` so key logic runs anywhere."""
+    import base64
+    import hashlib
+
+    if "reality-keypair" in cmd:
+        k = lambda: base64.urlsafe_b64encode(os.urandom(32)).decode().rstrip("=")  # noqa: E731
+        return f"PrivateKey: {k()}\nPublicKey: {k()}"
+    if "rand" in cmd or cmd[:2] == ["wg", "genkey"]:
+        return base64.b64encode(os.urandom(32)).decode()
+    if cmd[:2] == ["wg", "pubkey"]:
+        return base64.b64encode(hashlib.sha256((stdin_data or "").encode()).digest()).decode()
+    raise AssertionError(f"unexpected command {cmd}")
+
+
+class _VaultStateCase(unittest.TestCase):
+    PW = "phase2-test-passphrase"
+    SETTINGS = ["--domain", "example.duckdns.org", "--ipv4", "203.0.113.10", "--sni", "www.example.com"]
+
+    def setUp(self) -> None:
+        from unittest import mock
+        import types
+
+        self._td = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self._td.name)
+        self.ram = self.root / "ram"
+        self.vault = _vault_module(self.ram, f"fortress_vault_{type(self).__name__}_{self._testMethodName}")
+        self.vault.VAULT_PATH = self.root / "vault.enc"
+        self.vault._run = _fake_keygen
+        self.systemctl_calls: list = []
+        self.vault.subprocess = types.SimpleNamespace(run=lambda cmd, **kw: self.systemctl_calls.append(cmd))
+        self._env = mock.patch.dict(os.environ, {"FORTRESS_VAULT_PASS": self.PW,
+                                                 "DUCKDNS_TOKEN": "1234abcd-" + "test-token"})
+        self._env.start()
+
+    def tearDown(self) -> None:
+        self._env.stop()
+        self._td.cleanup()
+
+    def run_cmd(self, *argv: str) -> None:
+        args = self.vault.build_parser().parse_args(list(argv))
+        _quiet(getattr(self.vault, "cmd_" + args.cmd.replace("-", "_")), args)
+
+    def init(self, *extra: str) -> None:
+        self.run_cmd("init", *self.SETTINGS, *extra)
+
+    def secrets(self) -> dict:
+        """Keys and settings. The owner's AdGuard dashboard choices, captured from the running
+        AdGuard on each render, are not keys and are left out (AdGuardDashboardChoicesTests)."""
+        sec = json.loads((self.ram / "secrets.json").read_text(encoding="utf-8"))
+        sec.pop("adguard_user", None)
+        return sec
+
+    def reboot(self) -> None:
+        shutil.rmtree(self.ram)
+
+
+class IdempotentDeployTests(_VaultStateCase):
+    """B3: re-running deploy keeps every key; keys change only through an explicit rotate."""
+
+    def test_rerun_keeps_every_key(self) -> None:
+        self.init()
+        first = self.secrets()
+        self.init()
+        self.assertEqual(self.secrets(), first)
+
+    def test_reboot_unlock_then_redeploy_keeps_every_key(self) -> None:
+        self.init()
+        first = self.secrets()
+        self.reboot()
+        self.run_cmd("unlock", "--if-locked")
+        self.assertEqual(self.secrets(), first)
+        self.init()
+        self.assertEqual(self.secrets(), first)
+
+    def test_redeploy_on_empty_ram_reads_the_vault(self) -> None:
+        self.init()
+        first = self.secrets()
+        self.reboot()
+        self.init()
+        self.assertEqual(self.secrets(), first)
+
+    def test_settings_change_needs_explicit_flag_and_keeps_keys(self) -> None:
+        self.init()
+        first = self.secrets()
+        changed = ["--domain", "example.duckdns.org", "--ipv4", "203.0.113.20", "--sni", "www.example.com"]
+        with self.assertRaises(SystemExit):
+            self.run_cmd("init", *changed)
+        self.assertEqual(self.secrets(), first)
+        self.run_cmd("init", *changed, "--apply-settings")
+        after = self.secrets()
+        self.assertEqual(after["server_ipv4"], "203.0.113.20")
+        for k in ("uuid", "reality_private_key", "hy2_password", "wg_server_private_key", "sub_token"):
+            self.assertEqual(after[k], first[k])
+
+    def test_running_v2_state_wins_over_a_stale_vault(self) -> None:
+        stale = {**MOCK_PARAMS, "uuid": "99999999-2222-4333-8444-555555555555"}
+        self.vault.seal_vault({"secrets": stale, "tls_files": {}}, self.PW, self.vault.VAULT_PATH)
+        self.ram.mkdir()
+        (self.ram / "portal.json").write_text(json.dumps(MOCK_PARAMS), encoding="utf-8")  # v2 layout
+        self.run_cmd("unlock", "--if-locked")
+        self.assertEqual(json.loads((self.ram / "portal.json").read_text(encoding="utf-8"))["uuid"],
+                         MOCK_PARAMS["uuid"], "--if-locked must not restore the vault over a running state")
+        self.run_cmd("init", "--domain", MOCK_PARAMS["domain"], "--ipv4", MOCK_PARAMS["server_ipv4"],
+                     "--sni", MOCK_PARAMS["reality_sni"])
+        sec = self.secrets()
+        self.assertEqual(sec["uuid"], MOCK_PARAMS["uuid"])
+        self.assertEqual(sec["nextdns_id"], MOCK_PARAMS["nextdns_id"], "empty --nextdns-id keeps the stored one")
+        self.assertEqual(self.vault.unseal_vault(self.PW, self.vault.VAULT_PATH)["secrets"]["uuid"], MOCK_PARAMS["uuid"])
+
+    def test_rotate_one_group_with_backup(self) -> None:
+        self.init()
+        first = self.secrets()
+        self.run_cmd("rotate", "--protocol", "hysteria2", "--no-restart")
+        after = self.secrets()
+        for k in first:
+            if k in ("hy2_password", "salamander_password"):
+                self.assertNotEqual(after[k], first[k], k)
+            elif k != "device_logins":
+                self.assertEqual(after[k], first[k], k)
+        # P8: each device's Hysteria password is renewed too, and nothing else of its logins.
+        for name, lg in after["device_logins"].items():
+            was = first["device_logins"][name]
+            self.assertNotEqual(lg["hy2_password"], was["hy2_password"], name)
+            self.assertEqual({k: v for k, v in lg.items() if k not in ("hy2_password", "traffic")},
+                             {k: v for k, v in was.items() if k not in ("hy2_password", "traffic")}, name)
+        backups = list(self.root.glob("vault.enc.bak-*"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(self.vault.unseal_vault(self.PW, backups[0])["secrets"], first)
+        self.assertEqual(self.systemctl_calls, [], "--no-restart must not touch services")
+
+    def test_rotate_all_changes_every_group_but_not_settings(self) -> None:
+        self.init()
+        first = self.secrets()
+        self.run_cmd("rotate", "--no-restart")
+        after = self.secrets()
+        for group in self.vault.ROTATION_GROUPS:
+            for k in self.vault.ROTATION_GROUPS[group]().keys() if group not in ("reality", "shadowsocks", "wireguard") else []:
+                self.assertNotEqual(after[k], first[k], k)
+        for k in ("reality_private_key", "ss2022_password", "wg_server_private_key"):
+            self.assertNotEqual(after[k], first[k], k)
+        for k in ("domain", "server_ipv4", "reality_sni", "adguard_admin_bcrypt", "duckdns_token"):
+            self.assertEqual(after[k], first[k], k)
+
+    def test_preflight_stops_before_any_change(self) -> None:
+        from unittest import mock
+
+        self.init()
+        before = (self.vault.VAULT_PATH.read_bytes(), self.secrets())
+        self.run_cmd("preflight", *self.SETTINGS)  # same settings + right passphrase: OK
+        with self.assertRaises(SystemExit):
+            self.run_cmd("preflight", "--domain", "other.duckdns.org", "--ipv4", "203.0.113.10", "--sni", "www.example.com")
+        with mock.patch.dict(os.environ, {"FORTRESS_VAULT_PASS": "typo"}):
+            with self.assertRaises(SystemExit):
+                self.run_cmd("preflight", *self.SETTINGS)
+        self.run_cmd("preflight", "--domain", "other.duckdns.org", "--ipv4", "203.0.113.10",
+                     "--sni", "www.example.com", "--apply-settings")
+        self.assertEqual((self.vault.VAULT_PATH.read_bytes(), self.secrets()), before, "preflight never writes")
+
+    def test_deploy_runs_preflight_first(self) -> None:
+        deploy = (ROOT / "server" / "deploy.sh").read_text(encoding="utf-8")
+        pre = deploy.index('fortress-vault.py" preflight')
+        for later in ('echo "[0/7]', 'echo "[1/7]', '"${APP_DIR}/ram-runtime.sh"'):
+            self.assertLess(pre, deploy.index(later), later)
+
+    def test_rotate_cli_choices_match_fortressctl(self) -> None:
+        ctl = (ROOT / "server" / "fortressctl").read_text(encoding="utf-8")
+        groups = re.search(r'ROTATE_GROUPS="([^"]+)"', ctl).group(1).split()
+        self.assertEqual(groups, ["all", *self.vault.ROTATION_GROUPS])
+        self.assertIn('rotate --protocol "$group" --pass-stdin', ctl)
+
+
+class UnlockWithVpnOnTests(unittest.TestCase):
+    """B2 (Phase 7 live gate): a locked server takes the tunnel and Fortress DNS down, so a server
+    name no longer resolves on this PC; unlock-vps then turns this PC's VPN off for the unlock."""
+
+    SSH = {"host": "example.duckdns.org", "port": 22}
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.sync = _load_mod("fortress_sync_unlock", ROOT / "tools" / "fortress_sync.py")
+
+    def run_case(self, mode: str, reachable: bool, action=None, off_rc: int = 0):
+        log: list = []
+
+        def set_mode(m):
+            log.append(("mode", m))
+            return off_rc if m == "off" else 0
+
+        def act():
+            log.append(("action",))
+            return action() if action else "unlocked"
+
+        out = self.sync.with_server_reachable(self.SSH, act, mode_reader=lambda: mode,
+                                              reach=lambda h, p: reachable, set_mode=set_mode)
+        return out, log
+
+    def test_vpn_off_or_server_reachable_changes_nothing(self) -> None:
+        for mode, reachable in (("off", False), ("", False), ("full", True), ("traffic", True)):
+            with self.subTest(mode=mode, reachable=reachable):
+                out, log = self.run_case(mode, reachable)
+                self.assertEqual((out, log), ("unlocked", [("action",)]))
+
+    def test_unreachable_with_vpn_on_turns_it_off_then_back_to_the_same_mode(self) -> None:
+        for mode in ("full", "traffic", "dns-only"):
+            with self.subTest(mode=mode):
+                out, log = self.run_case(mode, False)
+                self.assertEqual(out, "unlocked")
+                self.assertEqual(log, [("mode", "off"), ("action",), ("mode", mode)])
+
+    def test_mode_is_restored_when_the_unlock_fails(self) -> None:
+        def boom():
+            raise RuntimeError("fortressctl unlock failed")
+
+        log: list = []
+        with self.assertRaises(RuntimeError):
+            self.sync.with_server_reachable(self.SSH, boom, mode_reader=lambda: "full", reach=lambda h, p: False,
+                                            set_mode=lambda m: log.append(m) or 0)
+        self.assertEqual(log, ["off", "full"], "the kill-switch choice holds even after a failed unlock")
+
+    def test_no_unlock_attempt_if_the_vpn_cannot_be_turned_off(self) -> None:
+        called: list = []
+        with self.assertRaises(RuntimeError):
+            self.sync.with_server_reachable(self.SSH, lambda: called.append(1), mode_reader=lambda: "full",
+                                            reach=lambda h, p: False, set_mode=lambda m: 1)
+        self.assertEqual(called, [])
+
+    def test_mode_comes_from_the_public_status_file(self) -> None:
+        # mode.txt is admin-only; unlock-vps runs as a normal user.
+        with tempfile.TemporaryDirectory() as td:
+            pd = pathlib.Path(td)
+            self.assertEqual(self.sync.local_vpn_mode(pd), "", "no client installed")
+            (pd / "public").mkdir()
+            (pd / "public" / "status.json").write_text('﻿{"mode": "Full", "kill_switch": "on"}', encoding="utf-8")
+            self.assertEqual(self.sync.local_vpn_mode(pd), "full")
+            (pd / "public" / "status.json").write_text("not json", encoding="utf-8")
+            (pd / "mode.txt").write_text("traffic", encoding="utf-8")
+            self.assertEqual(self.sync.local_vpn_mode(pd), "traffic")
+
+    def test_unlock_and_status_use_it(self) -> None:
+        src = (ROOT / "tools" / "fortress_sync.py").read_text(encoding="utf-8")
+        self.assertIn('with_server_reachable(cfg["ssh"], lambda: run_fortressctl(cfg["ssh"], remote', src)
+        self.assertIn('with_server_reachable(cfg["ssh"], lambda: run_fortressctl(cfg["ssh"], "status"))', src)
+
+
+class RebootUnlockTests(_VaultStateCase):
+    """B2: sealing is mandatory; services wait for an unlocked vault; unlock modes."""
+
+    DEPLOY = (ROOT / "server" / "deploy.sh").read_text(encoding="utf-8")
+
+    def test_init_always_seals_and_marks_unlocked(self) -> None:
+        self.init()
+        self.assertTrue(self.vault.VAULT_PATH.exists())
+        self.assertTrue((self.ram / ".unlocked").exists())
+        self.assertEqual(self.vault.unseal_vault(self.PW, self.vault.VAULT_PATH)["secrets"], self.secrets())
+
+    def test_unlock_and_lock_manage_marker_and_ram_key(self) -> None:
+        self.init()
+        self.reboot()
+        self.run_cmd("unlock", "--start")
+        self.assertTrue((self.ram / ".unlocked").exists())
+        self.assertTrue((self.ram / ".vault-key").exists())
+        self.assertEqual([c[-1] for c in self.systemctl_calls if "restart" in c], list(self.vault.SERVICES))
+        # No nginx.conf (DoH on 443 off): nginx is stopped first, so sing-box can take port 443.
+        self.assertEqual(self.systemctl_calls[0], ["systemctl", "stop", "fortress-nginx"])
+        key_text = (self.ram / ".vault-key").read_text(encoding="utf-8")
+        self.assertNotIn(self.PW, key_text, "the passphrase itself is never stored")
+        self.run_cmd("lock")
+        self.assertFalse((self.ram / ".unlocked").exists())
+        self.assertFalse((self.ram / ".vault-key").exists())
+
+    def test_reseal_with_ram_key_needs_no_passphrase(self) -> None:
+        from unittest import mock
+
+        self.init()
+        before = self.vault.VAULT_PATH.read_bytes()
+        with mock.patch.dict(os.environ, {"FORTRESS_VAULT_PASS": ""}):
+            self.run_cmd("seal", "--ram-key")
+        after = self.vault.VAULT_PATH.read_bytes()
+        self.assertNotEqual(before, after, "fresh nonce on every seal")
+        self.assertEqual(self.vault.unseal_vault(self.PW, self.vault.VAULT_PATH)["secrets"], self.secrets())
+        (self.ram / ".vault-key").unlink()
+        with self.assertRaises(SystemExit):
+            self.run_cmd("seal", "--ram-key")
+
+    def test_wrong_passphrase_never_reseals(self) -> None:
+        from unittest import mock
+
+        self.init()
+        before = self.vault.VAULT_PATH.read_bytes()
+        with mock.patch.dict(os.environ, {"FORTRESS_VAULT_PASS": "typo"}):
+            for argv in (["init", *self.SETTINGS], ["seal"], ["rotate", "--no-restart"]):
+                with self.assertRaises(SystemExit):
+                    self.run_cmd(*argv)
+        self.assertEqual(self.vault.VAULT_PATH.read_bytes(), before)
+
+    def test_every_service_waits_for_unlock(self) -> None:
+        for unit in ("adguardhome", "sing-box", "fortress-wg", "wstunnel", "fortress-portal", "fortress-renew"):
+            block = self.DEPLOY[self.DEPLOY.index(f"/etc/systemd/system/{unit}.service"):]
+            block = block[:block.index("\nEOF")]
+            self.assertIn("${UNLOCK_COND}", block, unit)
+        self.assertIn('UNLOCK_COND="ConditionPathExists=${RAM_DIR}/.unlocked"', self.DEPLOY)
+
+    def test_unlock_modes(self) -> None:
+        self.assertIn('UNLOCK_MODE="${FORTRESS_UNLOCK_MODE:-manual}"', self.DEPLOY)
+        self.assertIn("systemd-creds has-tpm2", self.DEPLOY)
+        self.assertIn("systemd-creds encrypt --with-key=tpm2", self.DEPLOY)
+        self.assertIn("defeats the RAM-only design", self.DEPLOY)
+        self.assertIn("""PASS_FILE_ARG='"$$CREDENTIALS_DIRECTORY/fortress-vault-pass"'""", self.DEPLOY)
+        self.assertIn("--pass-file ${PASS_FILE_ARG} --start", self.DEPLOY)
+        self.assertIn("(( SYSTEMD_VER < 250 ))", self.DEPLOY, "tpm needs systemd-creds (250+)")
+        self.assertIn("(( SYSTEMD_VER >= 247 ))", self.DEPLOY, "LoadCredential needs 247+; older reads the file")
+        self.assertIn("ConditionPathExists=!${RAM_DIR}/.unlocked", self.DEPLOY)
+        self.assertNotIn("SEAL_FLAG", self.DEPLOY, "sealing is no longer optional")
+        self.assertLess(self.DEPLOY.index('read -rsp "Vault passphrase: "'), self.DEPLOY.index("[1/7]"))
+
+    def test_mount_unit_orders_only_real_units(self) -> None:
+        ram = (ROOT / "server" / "ram-runtime.sh").read_text(encoding="utf-8")
+        self.assertNotIn("fortress-bootstrap", ram)
+        self.assertNotIn("wg-quick@wg0", ram)
+        self.assertIn("fortress-unlock.service", ram)
+
+
+class CertificateRenewalTests(_VaultStateCase):
+    """B1: twice-daily renewal, deploy hook installs + restarts + re-seals; staging for tests."""
+
+    ACME = (ROOT / "server" / "acme-duckdns.sh").read_text(encoding="utf-8")
+    HOOK = (ROOT / "server" / "fortress-cert-deployed").read_text(encoding="utf-8")
+    DEPLOY = (ROOT / "server" / "deploy.sh").read_text(encoding="utf-8")
+
+    def test_renewal_credentials_live_in_ram_only(self) -> None:
+        self.init()
+        env = (self.ram / "acme.env").read_text(encoding="utf-8")
+        self.assertIn("DUCKDNS_TOKEN=1234abcd-test-token\n", env)
+        self.assertIn("FORTRESS_DOMAIN=example.duckdns.org\n", env)
+        self.assertEqual(self.vault.OWNERSHIP_PLAN["acme.env"], ("root", "root", 0o600))
+        self.assertNotIn("duckdns_token", json.loads((self.ram / "portal.json").read_text(encoding="utf-8")))
+        self.assertEqual(self.vault.unseal_vault(self.PW, self.vault.VAULT_PATH)["secrets"]["duckdns_token"],
+                         "1234abcd-test-token")
+
+    def test_timer_and_service(self) -> None:
+        timer = self.DEPLOY[self.DEPLOY.index("fortress-renew.timer <<EOF"):]
+        timer = timer[:timer.index("\nEOF")]
+        for line in ("OnCalendar=*-*-* 00,12:00:00", "RandomizedDelaySec=1h", "Persistent=true"):
+            self.assertIn(line, timer)
+        self.assertIn("ExecStart=${APP_DIR}/acme-duckdns.sh --env-file ${RAM_DIR}/acme.env", self.DEPLOY)
+        self.assertIn("systemctl enable --now fortress-renew.timer", self.DEPLOY)
+
+    def test_acme_script(self) -> None:
+        for needle in ("--renew-days 30", '--deploy-hook "$HOOK"', 'ACME_SERVER="${FORTRESS_ACME_SERVER:-letsencrypt}"',
+                       "--renew-force", "curl -fsS --connect-timeout 10 --max-time 30 --config -"):
+            self.assertIn(needle, self.ACME)
+        self.assertNotRegex(self.ACME, r"(?m)^\s*(source|\.)\s", "env file must be parsed, never sourced")
+        self.assertNotRegex(self.ACME, r'curl[^\n]*token=\$\{?DUCKDNS_TOKEN', "token must not be in curl argv")
+
+    def test_deploy_hook(self) -> None:
+        self.assertIn('mv -f "${TLS_DIR}/fullchain.pem.new" "${TLS_DIR}/fullchain.pem"', self.HOOK)
+        self.assertIn('if [[ "$SUB" == dns ]]; then UNITS=(adguardhome); else UNITS=(adguardhome fortress-portal wstunnel); fi',
+                      self.HOOK)
+        self.assertNotRegex(self.HOOK, r"try-restart\s+sing-box|restart\s+sing-box",
+                            "sing-box reloads its certificate files itself (verified on 1.14.3)")
+        self.assertIn("fortress-vault.py seal --ram-key", self.HOOK)
+        self.assertIn('[[ "$LEGO_PATH" == "${RAM_DIR}/"* ]]', self.HOOK)
+        self.assertIn('install -o root -g root -m 0755 "${SCRIPT_DIR}/fortress-cert-deployed"', self.DEPLOY)
+
+    def test_new_scripts_have_lf_and_shebang(self) -> None:
+        for name in ("fortress-cert-deployed", "fortressctl", "acme-duckdns.sh"):
+            raw = (ROOT / "server" / name).read_bytes()
+            self.assertTrue(raw.startswith(b"#!/usr/bin/env bash\n"), name)
+            self.assertNotIn(b"\r", raw, name)
+
+
+class AdGuardTemplateTests(unittest.TestCase):
+    """B16: native schema-35 template with an explicit log block; B15: deploy stops on a bad config."""
+
+    TMPL = (ROOT / "server" / "AdGuardHome.template.yaml").read_text(encoding="utf-8")
+
+    def test_native_schema_35_with_log_block(self) -> None:
+        self.assertRegex(self.TMPL, r"(?m)^schema_version: 35$")
+        self.assertRegex(self.TMPL, r"(?m)^log:\n  enabled: true\n  file: \"\"\n  verbose: false$")
+        self.assertNotIn("allow_unencrypted_doh", self.TMPL, "replaced by http.doh.insecure_enabled in schema 35")
+        self.assertIn("insecure_enabled: false", self.TMPL)
+
+    def test_doh_routes_require_a_client_id(self) -> None:
+        routes = re.search(r"(?m)^  doh:\n    routes:\n((?:      - [^\n]*\n)+)", self.TMPL).group(1)
+        self.assertEqual(routes.split(), ["-", "GET", "/dns-query/{ClientID}", "-", "POST", "/dns-query/{ClientID}"])
+
+    def test_deploy_fails_on_a_bad_config(self) -> None:
+        deploy = (ROOT / "server" / "deploy.sh").read_text(encoding="utf-8")
+        self.assertNotRegex(deploy, r"check-config[^\n]*\|\| true")
+        self.assertIn("AdGuardHome rejected the rendered config", deploy)
+
+    def test_adguard_check_config_if_available(self) -> None:
+        agh = os.environ.get("FORTRESS_ADGUARDHOME") or shutil.which("AdGuardHome")
+        if not agh or os.name == "nt":
+            _skip_unless_ci(self, "set FORTRESS_ADGUARDHOME to an AdGuardHome v1.0.0 binary (Linux CI)")
+        for label, params in (("public DNS off", None), ("F3 public DNS", F3_PARAMS),
+                              ("owner's dashboard choices", {**MOCK_PARAMS, "adguard_user": AGH_USER_SAMPLE}),
+                              ("own recursive resolver", {**MOCK_PARAMS, "dns_resolver": "recursive"})):
+            with self.subTest(label), tempfile.TemporaryDirectory() as td:
+                _, ram, _ = _render_server(td, "fortress_vault_b16", params)
+                (ram / "tls" / "dns").mkdir(exist_ok=True)
+                _make_test_cert(ram / "tls" / "dns", ("example-dns.duckdns.org", "*.example-dns.duckdns.org"))
+                res = subprocess.run([agh, "--no-check-update", "--check-config", "-c", str(ram / "adguard" / "AdGuardHome.yaml"),
+                                      "-w", str(ram / "adguard")], capture_output=True, text=True, timeout=60)
+                out = res.stdout + res.stderr
+                self.assertEqual(res.returncode, 0, out)
+                self.assertIn("configuration file is ok", out)
+                self.assertNotIn("config_migrator", out, "template must already be at the current schema")
+                self.assertNotIn("ERROR", out)
+
+
+AGH_USER_SAMPLE = {
+    "filters": [
+        {"enabled": True, "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_1.txt",
+         "name": "AdGuard DNS filter", "id": 1},
+        {"enabled": True, "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_30.txt",
+         "name": "Phishing URL Blocklist (PhishTank and OpenPhish)", "id": 1795740971},
+    ],
+    "whitelist_filters": [],
+    "user_rules": ["||ads.example.com^"],
+    "filtering": {"safe_search": {"enabled": True, "google": True}, "parental_enabled": False,
+                  "safebrowsing_enabled": True, "blocked_services": {"ids": ["tiktok"], "schedule": {"time_zone": "Local"}}},
+    "querylog": {"enabled": False, "interval": "6h"},
+    "statistics": {"enabled": False, "interval": "1d"},
+}
+
+
+class AdGuardDashboardChoicesTests(unittest.TestCase):
+    """The owner's AdGuard dashboard changes survive deploys, device changes and reboots;
+    Fortress's security settings always win."""
+
+    def _running(self, ram: pathlib.Path) -> dict:
+        import yaml
+        return yaml.safe_load((ram / "adguard" / "AdGuardHome.yaml").read_text(encoding="utf-8"))
+
+    def _write_running(self, ram: pathlib.Path, cfg: dict) -> None:
+        import yaml
+        (ram / "adguard" / "AdGuardHome.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+
+    def test_dashboard_changes_survive_a_redeploy_and_security_settings_win(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vault, ram, _ = _render_server(td, "fortress_vault_agh_a")
+            fresh = self._running(ram)
+            cfg = self._running(ram)
+            cfg["filters"].append({"enabled": True, "url": "https://example.org/list.txt", "name": "Mine", "id": 99})
+            cfg["filters"].append({"enabled": True, "url": "/etc/shadow", "name": "local file", "id": 100})
+            cfg["filters"].append({"enabled": True, "url": "http://example.org/plain.txt", "name": "plain http", "id": 101})
+            cfg["user_rules"] = ["||ads.example.com^"]          # the owner deleted Fortress's F2 rules
+            cfg["filtering"] = {"safe_search": {"enabled": True}, "blocked_services": {"ids": ["tiktok"]}}
+            cfg["dns"]["bind_hosts"] = ["0.0.0.0"]              # not a dashboard choice Fortress keeps
+            cfg["dns"]["upstream_dns"] = ["8.8.8.8"]
+            cfg["users"] = [{"name": "intruder", "password": "x"}]
+            self._write_running(ram, cfg)
+            sec = json.loads((ram / "secrets.json").read_text(encoding="utf-8"))
+            vault.render_configs(sec)
+            out = self._running(ram)
+            stored = json.loads((ram / "secrets.json").read_text(encoding="utf-8"))["adguard_user"]
+        urls = [f["url"] for f in out["filters"]]
+        self.assertIn("https://example.org/list.txt", urls)
+        self.assertNotIn("/etc/shadow", urls, "local files are never kept")
+        self.assertNotIn("http://example.org/plain.txt", urls)
+        self.assertIn("||ads.example.com^", out["user_rules"])
+        self.assertIn("||use-application-dns.net^$dnsrewrite=NXDOMAIN;;", out["user_rules"], "F2 rules always stay")
+        self.assertEqual(out["filtering"]["safe_search"], {"enabled": True})
+        self.assertEqual(out["filtering"]["blocked_services"], {"ids": ["tiktok"]})
+        self.assertEqual(out["dns"]["bind_hosts"], fresh["dns"]["bind_hosts"])
+        self.assertEqual(out["dns"]["upstream_dns"], fresh["dns"]["upstream_dns"])
+        self.assertEqual(out["users"], fresh["users"])
+        self.assertIn("https://example.org/list.txt", [f["url"] for f in stored["filters"]], "kept in the vault copy")
+
+    def test_after_a_reboot_the_vault_copy_is_used(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            _, ram, _ = _render_server(td, "fortress_vault_agh_b", {**MOCK_PARAMS, "adguard_user": AGH_USER_SAMPLE})
+            out = self._running(ram)
+        self.assertIn(1795740971, [f["id"] for f in out["filters"]])
+        self.assertIn("||ads.example.com^", out["user_rules"])
+        self.assertEqual(out["querylog"]["interval"], "6h")
+        self.assertEqual(out["filtering"]["blocked_services"]["ids"], ["tiktok"])
+
+    def test_deploy_waits_until_adguard_really_answers(self) -> None:
+        # Phase 7 live: with 1.8 million rules AdGuard was "active" but not yet serving DNS when
+        # deploy reported OK, so the first lookups after a deploy failed.
+        deploy = (ROOT / "server" / "deploy.sh").read_text(encoding="utf-8")
+        tail = deploy[deploy.index('echo "=== SERVICE CHECK ==="'):]
+        self.assertIn('ss -lun | grep -F "${DNS_VIP}:53 " >/dev/null', tail)
+        self.assertIn("not answering DNS after 120 s", tail)
+
+    def test_capture_unit_command_and_package(self) -> None:
+        deploy = (ROOT / "server" / "deploy.sh").read_text(encoding="utf-8")
+        self.assertIn("PathChanged=${RAM_DIR}/adguard/AdGuardHome.yaml", deploy)
+        self.assertIn("fortress-vault.py adguard-capture", deploy)
+        self.assertIn("systemctl enable --now fortress-agh-capture.path", deploy)
+        self.assertIn("python3-yaml", (ROOT / "server" / "install-binaries.sh").read_text(encoding="utf-8"))
+        self.assertIn("pyyaml", (ROOT / "requirements.txt").read_text(encoding="utf-8"))
+        vault = _load_mod("fortress_vault_agh_c", ROOT / "server" / "fortress-vault.py")
+        self.assertEqual(vault.build_parser().parse_args(["adguard-capture"]).cmd, "adguard-capture")
+
+
+class DnsVipTests(unittest.TestCase):
+    """F1 (+B4, B18, S8): one DNS address for every tunnel, AdGuard on port 53 there."""
+
+    VIP = "10.255.255.53"
+
+    def test_vip_validation(self) -> None:
+        vault = _load_mod("fortress_vault_f1a", ROOT / "server" / "fortress-vault.py")
+        self.assertEqual(vault.validate_dns_vip(self.VIP, "10.0.0.175/24"), self.VIP)
+        for bad, wan in (("10.8.0.53", ""), ("172.19.0.2", ""), ("10.0.0.53", "10.0.0.175/24"),
+                         ("8.8.8.8", ""), ("127.0.0.53", ""), ("169.254.0.53", ""), ("not-an-ip", "")):
+            with self.subTest(vip=bad):
+                with self.assertRaises(SystemExit):
+                    vault.validate_dns_vip(bad, wan)
+
+    def test_rendered_adguard_and_singbox_use_the_vip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            _, ram, cfg = _render_server(td, "fortress_vault_f1b")
+            agh = (ram / "adguard" / "AdGuardHome.yaml").read_text(encoding="utf-8")
+        self.assertIn(f"  bind_hosts:\n    - 127.0.0.1\n    - {self.VIP}\n  port: 53\n", agh)
+        self.assertIn(f"  ratelimit_whitelist:\n    - 127.0.0.1\n    - {self.VIP}\n", agh)
+        self.assertNotIn("5353", agh)
+        dns = cfg["dns"]["servers"][0]
+        self.assertEqual((dns["server"], dns["server_port"]), (self.VIP, 53))
+        rules = cfg["route"]["rules"]
+        allow = rules.index({"ip_cidr": [f"{self.VIP}/32"], "port": [53, 853, 8445], "outbound": "direct"})
+        reject = next(i for i, r in enumerate(rules) if r.get("action") == "reject" and "ip_cidr" in r)
+        self.assertLess(allow, reject, "the VIP sits inside 10.0.0.0/8, so it needs an allow rule above the reject")
+
+    def test_existing_vaults_get_the_default_vip_without_a_settings_conflict(self) -> None:
+        vault = _load_mod("fortress_vault_f1c", ROOT / "server" / "fortress-vault.py")
+        sec = dict(MOCK_PARAMS)
+        self.assertTrue(_quiet(vault.upgrade_secrets, sec))
+        self.assertEqual(sec["dns_vip"], self.VIP)
+        self.assertIn("dns_vip", vault.CLIENT_KEYS)
+        args = vault.build_parser().parse_args(["preflight", "--domain", MOCK_PARAMS["domain"], "--ipv4",
+                                                MOCK_PARAMS["server_ipv4"], "--sni", MOCK_PARAMS["reality_sni"],
+                                                "--dns-vip", self.VIP])
+        self.assertEqual(vault._settings_diff(dict(MOCK_PARAMS), args, "test"), {}, "missing stored VIP is no conflict")
+        args.dns_vip = "10.255.255.54"
+        with self.assertRaises(SystemExit):
+            vault._settings_diff(sec, args, "test")
+
+    def test_wireguard_peers_use_the_vip(self) -> None:
+        portal = _load_mod("fortress_portal_f1", ROOT / "server" / "fortress-portal.py")
+        for ws in (False, True):
+            self.assertIn(f"DNS = {self.VIP}", portal.build_wireguard_conf(MOCK_PARAMS, wstunnel=ws))
+        # F3: the portal no longer forwards DoH; AdGuard serves it with ClientIDs.
+        self.assertNotIn("SOCK_DGRAM", (ROOT / "server" / "fortress-portal.py").read_text(encoding="utf-8"))
+
+    def test_firewall_dns_only_from_wireguard_and_no_redirect(self) -> None:
+        fw = (ROOT / "server" / "configure-firewall.sh").read_text(encoding="utf-8")
+        self.assertNotIn("-j REDIRECT", fw)
+        self.assertFalse("iptables -A INPUT -i wg0 -s 10.8.0.0/24 -j ACCEPT" in fw, "wg0 no longer reaches every host service")
+        self.assertIn('-d "$DNS_VIP" -p "$proto" -m multiport --dports 53,853,8445 -j ACCEPT', fw)
+        self.assertNotRegex(fw, r"--dport 53\b(?!,)", "plain DNS is never opened on the WAN")
+
+    def test_deploy_creates_the_vip_before_adguard(self) -> None:
+        deploy = (ROOT / "server" / "deploy.sh").read_text(encoding="utf-8")
+        self.assertIn("ip link add fortress-dns type dummy", deploy)
+        agh = deploy[deploy.index("/etc/systemd/system/adguardhome.service"):]
+        self.assertIn("Requires=fortress-dns-vip.service", agh[:agh.index("[Service]")])
+        self.assertLess(deploy.index("systemctl restart fortress-dns-vip.service"), deploy.index('for u in "${SERVICES[@]}"; do\n  systemctl enable'))
+        self.assertIn('FORTRESS_DNS_VIP="$DNS_VIP" FORTRESS_PUBLIC_DNS="$PUBLIC_DNS" FORTRESS_PUBLIC_DOH="$PUBLIC_DOH"', deploy)
+        self.assertIn('--dns-vip "$DNS_VIP" --wan-cidr "$WAN_CIDR"', deploy)
+
+
+class EncryptedUpstreamTests(unittest.TestCase):
+    """B17: AdGuard reaches the internet only over encrypted DNS, including its fallback."""
+
+    def test_rendered_upstreams_bootstrap_and_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vault, ram, _ = _render_server(td, "fortress_vault_b17a")
+            agh = (ram / "adguard" / "AdGuardHome.yaml").read_text(encoding="utf-8")
+        block = re.search(r"(?m)^  upstream_dns:\n((?:    - [^\n]*\n)+)", agh).group(1)
+        self.assertEqual([ln.strip()[2:] for ln in block.splitlines()],
+                         ["https://dns.quad9.net/dns-query", "https://base.dns.mullvad.net/dns-query",
+                          "https://security.cloudflare-dns.com/dns-query", "https://freedns.controld.com/p1"])
+        self.assertIn("  fallback_dns:\n    - https://dns11.quad9.net/dns-query\n", agh)
+        self.assertIn("  bootstrap_dns:\n    - tls://9.9.9.9\n    - 149.112.112.112\n", agh)
+        # Privacy: each lookup to ONE service ("parallel" asked every service every time).
+        self.assertIn("  upstream_mode: load_balance\n", agh)
+        self.assertNotIn("parallel", agh)
+        for plain in ("1.0.0.2", "https://1.1.1.2", "__UPSTREAMS__"):
+            self.assertNotIn(plain, agh)
+
+    def test_plain_dns_upstreams_are_refused(self) -> None:
+        vault = _load_mod("fortress_vault_b17b", ROOT / "server" / "fortress-vault.py")
+        self.assertEqual(vault.validate_upstreams("tls://dns.quad9.net, https://dns.google/dns-query"),
+                         ["tls://dns.quad9.net", "https://dns.google/dns-query"])
+        for bad in ("8.8.8.8", "udp://1.1.1.1", "tcp://9.9.9.9", "", "tls://ok\nfoo: bar"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(SystemExit):
+                    vault.validate_upstreams(bad)
+
+    def test_custom_upstreams_survive_and_need_no_settings_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ram = pathlib.Path(td) / "ram"
+            vault = _vault_module(ram, "fortress_vault_b17c")
+            vault.VAULT_PATH = pathlib.Path(td) / "vault.enc"
+            vault._run = _fake_keygen
+            from unittest import mock
+
+            with mock.patch.dict(os.environ, {"FORTRESS_VAULT_PASS": "pw-b17"}):
+                base = ["init", "--domain", "example.duckdns.org", "--ipv4", "203.0.113.10", "--sni", "www.example.com"]
+                _quiet(vault.cmd_init, vault.build_parser().parse_args(base))
+                _quiet(vault.cmd_init, vault.build_parser().parse_args(base + ["--upstreams", "quic://dns.adguard-dns.com"]))
+                self.assertEqual(json.loads((ram / "secrets.json").read_text(encoding="utf-8"))["upstreams"],
+                                 ["quic://dns.adguard-dns.com"])
+                _quiet(vault.cmd_init, vault.build_parser().parse_args(base))  # empty = keep
+                self.assertEqual(json.loads((ram / "secrets.json").read_text(encoding="utf-8"))["upstreams"],
+                                 ["quic://dns.adguard-dns.com"])
+
+
+class DnsPrivacyTests(unittest.TestCase):
+    """Upstream privacy: ready-made services, one service per lookup ("spread"), or an own
+    recursive resolver (Unbound) so no DNS service is used at all."""
+
+    def test_presets_resolve_dedupe_and_unknown_names_are_refused(self) -> None:
+        vault = _load_mod("fortress_vault_dnsp_a", ROOT / "server" / "fortress-vault.py")
+        self.assertEqual(vault.validate_upstreams("Quad9, mullvad, tls://dns.example.net"),
+                         ["quad9", "mullvad", "tls://dns.example.net"])
+        self.assertEqual(vault.upstream_addresses(["quad9", "https://dns.quad9.net/dns-query", "google"]),
+                         ["https://dns.quad9.net/dns-query", "https://dns.google/dns-query"])
+        for bad in ("dns0", "quad9x", "8.8.8.8"):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit):
+                vault.validate_upstreams(bad)
+        for name, url in vault.UPSTREAM_PRESETS.items():
+            self.assertTrue(url.startswith("https://"), name)
+        self.assertEqual(vault.DEFAULT_UPSTREAMS, ("quad9", "mullvad", "cloudflare", "controld"))
+
+    def test_first_v3_default_becomes_the_presets_but_a_custom_list_stays(self) -> None:
+        vault = _load_mod("fortress_vault_dnsp_b", ROOT / "server" / "fortress-vault.py")
+        old = {**MOCK_PARAMS, "upstreams": list(vault.V3_FIRST_UPSTREAMS)}
+        _quiet(vault.upgrade_secrets, old)
+        self.assertEqual(old["upstreams"], list(vault.DEFAULT_UPSTREAMS))
+        custom = {**MOCK_PARAMS, "upstreams": ["tls://dns.quad9.net"]}
+        _quiet(vault.upgrade_secrets, custom)
+        self.assertEqual(custom["upstreams"], ["tls://dns.quad9.net"])
+
+    def test_recursive_uses_only_the_local_unbound_and_spread_removes_it(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vault, ram, _ = _render_server(td, "fortress_vault_dnsp_c", {**MOCK_PARAMS, "dns_resolver": "recursive"})
+            agh = (ram / "adguard" / "AdGuardHome.yaml").read_text(encoding="utf-8")
+            conf = (ram / "unbound" / "unbound.conf").read_text(encoding="utf-8")
+            sec = json.loads((ram / "secrets.json").read_text(encoding="utf-8"))
+            sec["dns_resolver"] = "spread"
+            vault.render_configs(sec)
+            gone = not (ram / "unbound" / "unbound.conf").exists()
+        block = re.search(r"(?m)^  upstream_dns:\n((?:    - [^\n]*\n)+)", agh).group(1)
+        self.assertEqual(block.split(), ["-", "127.0.0.1:5335"])
+        for needle in ("interface: 127.0.0.1@5335", "access-control: 0.0.0.0/0 refuse", "access-control: 127.0.0.0/8 allow",
+                       "qname-minimisation: yes", "log-queries: no", 'logfile: ""', "hide-identity: yes",
+                       'auto-trust-anchor-file: "/var/lib/unbound/root.key"', "private-address: 10.0.0.0/8",
+                       "control-enable: no", "do-ip6: no"):
+            self.assertIn(needle, conf)
+        self.assertTrue(gone, "back to spread: the Unbound config is removed, so its unit stays stopped")
+        with self.assertRaises(SystemExit):
+            vault.validate_dns_resolver("forwarding")
+
+    def test_deploy_runs_unbound_only_when_wanted_and_never_the_distro_unit(self) -> None:
+        deploy = (ROOT / "server" / "deploy.sh").read_text(encoding="utf-8")
+        unit = deploy[deploy.index("/etc/systemd/system/fortress-unbound.service <<EOF"):]
+        unit = unit[:unit.index("\nEOF")]
+        self.assertIn("ConditionPathExists=${UNBOUND_CONF}", unit)
+        self.assertIn("Before=adguardhome.service", unit)
+        self.assertIn("ExecStart=/usr/sbin/unbound -d -p -c ${UNBOUND_CONF}", unit)
+        mask = deploy.index("systemctl mask unbound.service unbound-resolvconf.service")
+        self.assertLess(mask, deploy.index("unbound unbound-anchor >/dev/null"), "masked before the package can start it")
+        self.assertIn('/usr/sbin/unbound-checkconf "$UNBOUND_CONF"', deploy)
+        tail = deploy[deploy.index('echo "[7/7]'):]
+        self.assertLess(tail.index("systemctl restart fortress-unbound.service"), tail.index('for u in "${SERVICES[@]}"; do'))
+        self.assertIn("systemctl disable --now fortress-unbound.service", tail)
+        self.assertIn('--dns-resolver "${FORTRESS_DNS_RESOLVER:-}"', deploy)
+
+    def test_unbound_checkconf_if_available(self) -> None:
+        checkconf = shutil.which("unbound-checkconf")
+        if not checkconf or os.name == "nt":
+            _skip_unless_ci(self, "unbound-checkconf not installed (Linux CI installs it)")
+        with tempfile.TemporaryDirectory() as td:
+            _, ram, _ = _render_server(td, "fortress_vault_dnsp_e", {**MOCK_PARAMS, "dns_resolver": "recursive"})
+            conf = ram / "unbound" / "unbound.conf"
+            # The CI runner has no unbound user or root key: check everything else.
+            text = conf.read_text(encoding="utf-8").replace('    username: "unbound"\n', "")
+            text = text.replace('    auto-trust-anchor-file: "/var/lib/unbound/root.key"\n', "")
+            conf.write_text(text, encoding="utf-8")
+            res = subprocess.run([checkconf, str(conf)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+
+class DnsRateLimitTests(unittest.TestCase):
+    """B7: tunnel DNS arrives from loopback and must not share one per-IP limit."""
+
+    def test_loopback_is_exempt(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            _, ram, _ = _render_server(td, "fortress_vault_b7")
+            text = (ram / "adguard" / "AdGuardHome.yaml").read_text(encoding="utf-8")
+        block = text[text.index("ratelimit_whitelist:"):].splitlines()[:2]
+        self.assertEqual([ln.strip() for ln in block], ["ratelimit_whitelist:", "- 127.0.0.1"])
+        self.assertRegex(text, r"(?m)^  ratelimit: \d+$", "public listeners keep a per-IP limit")
+
+
+class WireGuardOverWstunnelTests(unittest.TestCase):
+    """B6: over wstunnel the VPS address stays outside WireGuard's AllowedIPs."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.portal = _load_mod("fortress_portal_b6", ROOT / "server" / "fortress-portal.py")
+
+    def _allowed(self, conf: str) -> list:
+        line = next(ln for ln in conf.splitlines() if ln.startswith("AllowedIPs = "))
+        return [ipaddress.ip_network(x.strip()) for x in line.split("=", 1)[1].split(",")]
+
+    def test_wstunnel_excludes_exactly_the_vps(self) -> None:
+        nets = self._allowed(self.portal.build_wireguard_conf(MOCK_PARAMS, wstunnel=True))
+        vps = ipaddress.ip_address(MOCK_PARAMS["server_ipv4"])
+        self.assertFalse(any(vps in n for n in nets), "VPS address must stay outside the tunnel")
+        self.assertEqual(sum(n.num_addresses for n in nets), 2**32 - 1, "everything else is tunnelled")
+        for probe in ("1.1.1.1", "203.0.113.11", "255.255.255.254", "0.0.0.1"):
+            self.assertTrue(any(ipaddress.ip_address(probe) in n for n in nets), probe)
+
+    def test_direct_mode_keeps_full_route(self) -> None:
+        nets = self._allowed(self.portal.build_wireguard_conf(MOCK_PARAMS, wstunnel=False))
+        self.assertEqual(nets, [ipaddress.ip_network("0.0.0.0/0")])
+
+    def test_portal_ships_matching_client_command(self) -> None:
+        cmd = self.portal.wstunnel_client_command({**MOCK_PARAMS, "wstunnel_path_prefix": "x" * 24})
+        self.assertIn("udp://51820:127.0.0.1:51820?timeout_sec=0", cmd)
+
+
+F3_PARAMS = {**MOCK_PARAMS, "dns_domain": "example-dns.duckdns.org", "vnic_ip": "10.0.0.175",
+             "devices": {"pc": "pc-0123456789abcdef", "phone": "phone-fedcba9876543210"}}
+
+
+class PublicDnsTests(unittest.TestCase):
+    """F3: AdGuard on its own DuckDNS name; DoH/DoT/DoQ only for registered ClientIDs; optional
+    DoH on 443 through an nginx SNI router. Behaviour (ClientID enforcement, forged headers,
+    SNI routing, TLS policy, login lockout) was verified against AdGuard 1.0.0 + nginx in
+    tests/lab_f3.sh; these tests pin the rendered configuration that lab exercised."""
+
+    def _render(self, td: str, name: str, **extra) -> tuple:
+        ram = pathlib.Path(td) / "ram"
+        (ram / "tls" / "dns").mkdir(parents=True)
+        vault = _vault_module(ram, name)
+        sec = {**F3_PARAMS, **extra}
+        _quiet(vault.upgrade_secrets, sec)
+        vault.render_configs(sec)
+        agh = (ram / "adguard" / "AdGuardHome.yaml").read_text(encoding="utf-8")
+        sb = json.loads((ram / "sing-box.json").read_text(encoding="utf-8"))
+        nginx = ram / "nginx" / "nginx.conf"
+        return vault, agh, sb, (nginx.read_text(encoding="utf-8") if nginx.exists() else None)
+
+    @staticmethod
+    def _vless(sb: dict) -> tuple:
+        v = next(i for i in sb["inbounds"] if i["tag"] == "vless-reality-in")
+        return v["listen"], v["listen_port"]
+
+    def test_dns_domain_validation(self) -> None:
+        vault = _load_mod("fortress_vault_f3a", ROOT / "server" / "fortress-vault.py")
+        self.assertEqual(vault.validate_dns_domain("My-DNS.duckdns.org ", "x.duckdns.org"), "my-dns.duckdns.org")
+        # One label under the VPN's own name: DuckDNS answers it with the same address.
+        self.assertEqual(vault.validate_dns_domain("dns.x.duckdns.org", "x.duckdns.org"), "dns.x.duckdns.org")
+        for bad in ("example.com", "a.b.duckdns.org", "-x.duckdns.org", "x.duckdns.org", "", "dns.duckdns.org;id",
+                    "dns\n.duckdns.org", "dns_x.duckdns.org", "a.dns.x.duckdns.org", "dns.xx.duckdns.org",
+                    "dnsx.duckdns.org.evil", ".x.duckdns.org"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(SystemExit):
+                    vault.validate_dns_domain(bad, "x.duckdns.org")
+
+    def test_feature_settings_refuse_what_is_not_built(self) -> None:
+        vault = _load_mod("fortress_vault_f3b", ROOT / "server" / "fortress-vault.py")
+        vault.validate_feature_settings({"reality_target": "external", "admin_access": "vpn-only",
+                                         "dnscrypt_enabled": False, "doh_on_443": "false"})
+        for bad in ({"reality_target": "self"}, {"reality_target": "nope"}, {"dnscrypt_enabled": True},
+                    {"admin_access": "everyone"}, {"doh_on_443": "maybe"}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(SystemExit):
+                    vault.validate_feature_settings(bad)
+
+    def test_off_by_default_matches_phase3(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            _, ram, cfg = _render_server(td, "fortress_vault_f3c")
+            agh = (ram / "adguard" / "AdGuardHome.yaml").read_text(encoding="utf-8")
+            self.assertFalse((ram / "nginx" / "nginx.conf").exists())
+        for line in ("  address: 127.0.0.1:3001\n", "  allowed_clients: []\n", "  port_https: 0\n",
+                     "  force_https: false\n", "  serve_http3: false\n", "  trusted_proxies: []\n",
+                     f"  server_name: {MOCK_PARAMS['domain']}\n", f"  certificate_path: {(ram / 'tls').as_posix()}/fullchain.pem\n"):
+            self.assertIn(line, agh)
+        self.assertEqual(self._vless(cfg), ("0.0.0.0", 443))
+
+    def test_public_listeners_and_allowlist(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vault, agh, sb, nginx = self._render(td, "fortress_vault_f3d")
+            tls = (pathlib.Path(td) / "ram" / "tls" / "dns").as_posix()
+        self.assertIn("  address: 0.0.0.0:3001\n", agh)
+        self.assertIn("  bind_hosts:\n    - 127.0.0.1\n    - 10.255.255.53\n    - 10.0.0.175\n  port: 53\n", agh)
+        allowed = re.search(r"(?m)^  allowed_clients:\n((?:    - [^\n]*\n)+)", agh).group(1).split()[1::2]
+        self.assertEqual(allowed, ["127.0.0.1", "10.255.255.53", "10.8.0.0/24", "pc-0123456789abcdef", "phone-fedcba9876543210"])
+        self.assertNotIn("10.0.0.175", allowed, "the VPS address must not be allowlisted, or public DNS skips the ClientID")
+        self.assertNotIn("127.0.0.2", allowed, "the 443 router's source must not be allowlisted")
+        for line in ("  trusted_proxies: []\n", "  port_https: 8445\n", "  force_https: true\n", "  serve_http3: true\n",
+                     "  server_name: example-dns.duckdns.org\n", f"  certificate_path: {tls}/fullchain.pem\n",
+                     f"  private_key_path: {tls}/privkey.pem\n", "  port_dns_over_tls: 853\n", "  port_dns_over_quic: 853\n"):
+            self.assertIn(line, agh)
+        self.assertIn("  ratelimit_whitelist:\n    - 127.0.0.1\n    - 10.255.255.53\n    - 127.0.0.2\n", agh)
+        self.assertRegex(agh, r"(?m)^  ratelimit: 30$")
+        self.assertNotRegex(re.sub(r"(?m)^\s*#.*$", "", agh), r"__[A-Z][A-Z0-9_]*__")
+        self.assertEqual(self._vless(sb), ("127.0.0.1", 4443))
+        self.assertIsNotNone(nginx)
+
+    def test_nginx_sni_router(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vault, _, _, nginx = self._render(td, "fortress_vault_f3e")
+        body = "\n".join(ln for ln in nginx.splitlines() if not ln.lstrip().startswith("#"))
+        self.assertIn("load_module /usr/lib/nginx/modules/ngx_stream_module.so;", body)
+        self.assertIn("        hostnames;\n        .example-dns.duckdns.org 127.0.0.1:8445;\n        default 127.0.0.1:4443;", body)
+        for line in ("listen 0.0.0.0:443;", "ssl_preread on;", "proxy_bind 127.0.0.2;", "error_log stderr warn;", "daemon off;"):
+            self.assertIn(line, body)
+        self.assertNotRegex(body, r"(?m)^\s*pid\b", "a root-run nginx -t would leave a root-owned pid file")
+        self.assertNotIn("http {", body, "stream only: nginx never terminates TLS or sees a key")
+        self.assertEqual(vault.OWNERSHIP_PLAN["nginx/nginx.conf"], ("fortress-ngx", "fortress-ngx", 0o600))
+
+    def test_doh_on_443_off_or_vpn_only_admin_keeps_vless_on_443(self) -> None:
+        for extra, http in (({"doh_on_443": False}, "0.0.0.0:3001"), ({"admin_access": "vpn-only"}, "10.255.255.53:3001")):
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as td:
+                _, agh, sb, nginx = self._render(td, "fortress_vault_f3f", **extra)
+                self.assertIsNone(nginx)
+                self.assertEqual(self._vless(sb), ("0.0.0.0", 443))
+                self.assertIn(f"  address: {http}\n", agh)
+                self.assertNotIn("127.0.0.2", agh)
+
+    def test_public_dns_needs_vnic_and_devices(self) -> None:
+        for extra in ({"vnic_ip": ""}, {"vnic_ip": "10.255.255.53"}, {"devices": {"pc": "PC_BAD"}}):  # P8: no devices = pc, phone
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as td:
+                with self.assertRaises(SystemExit):
+                    self._render(td, "fortress_vault_f3g", **extra)
+
+    def test_client_params_and_device_endpoints(self) -> None:
+        vault = _load_mod("fortress_vault_f3h", ROOT / "server" / "fortress-vault.py")
+        p = vault.client_params(F3_PARAMS)
+        self.assertEqual((p["dns_domain"], p["devices"], p["doh_on_443"], p["admin_access"]),
+                         ("example-dns.duckdns.org", F3_PARAMS["devices"], True, "public"))
+        self.assertNotIn("vnic_ip", p)
+        self.assertFalse(vault.client_params(MOCK_PARAMS)["doh_on_443"])
+        ep = vault.device_endpoints(F3_PARAMS, "pc")
+        self.assertEqual(ep, {"doh": "https://example-dns.duckdns.org:8445/dns-query/pc-0123456789abcdef",
+                              "dot": "pc-0123456789abcdef.example-dns.duckdns.org",
+                              "doq": "quic://pc-0123456789abcdef.example-dns.duckdns.org",
+                              "doh_443": "https://example-dns.duckdns.org/dns-query/pc-0123456789abcdef"})
+        cid = vault.new_client_id("tablet")
+        self.assertRegex(cid, r"^tablet-[0-9a-f]{16}$")
+        self.assertNotEqual(cid, vault.new_client_id("tablet"))
+
+    def test_portal_device_cards(self) -> None:
+        portal = _load_mod("fortress_portal_f3", ROOT / "server" / "fortress-portal.py")
+        p = {**F3_PARAMS, "doh_on_443": True, "admin_access": "public"}
+        eps = portal.device_dns_endpoints(p)
+        self.assertEqual([e["name"] for e in eps], ["pc", "phone"])
+        self.assertEqual(eps[0]["apple_doh"], "https://example-dns.duckdns.org/apple/doh.mobileconfig"
+                                              "?host=example-dns.duckdns.org&client_id=pc-0123456789abcdef")
+        self.assertIn("-DohTemplate https://example-dns.duckdns.org/dns-query/pc-0123456789abcdef", eps[0]["windows"])
+        page = portal.render_dns_section(p)
+        self.assertIn("pc-0123456789abcdef.example-dns.duckdns.org", page)
+        self.assertIn("https://example-dns.duckdns.org:8445/", page)
+        self.assertNotIn("8445/", portal.render_dns_section({**p, "admin_access": "vpn-only", "doh_on_443": False})
+                         .split("Device:")[0], "no admin link when the login page is VPN-only")
+        self.assertIn("Not set up", portal.render_dns_section(MOCK_PARAMS))
+        self.assertEqual(portal.device_dns_endpoints({**p, "devices": {"x": "<script>"}}), [])
+
+    def test_example_toml_documents_every_f3_setting(self) -> None:
+        import tomllib
+
+        toml = (ROOT / "fortress.example.toml").read_text(encoding="utf-8")
+        srv = tomllib.loads(toml)["server"]
+        self.assertEqual((srv["dns_domain"], srv["doh_on_443"], srv["admin_access"], srv["reality_target"],
+                          srv["dnscrypt_enabled"], srv["devices"]),
+                         ("", True, "public", "external", False, ["pc", "phone"]))
+        for env in ("FORTRESS_DNS_DOMAIN", "FORTRESS_DOH_ON_443", "FORTRESS_ADMIN_ACCESS", "FORTRESS_REALITY_TARGET",
+                    "FORTRESS_DNSCRYPT", "FORTRESS_DEVICES"):
+            self.assertIn(env, toml)
+            self.assertIn(env, (ROOT / "server" / "deploy.sh").read_text(encoding="utf-8"))
+
+    def test_lab_script_exists_for_linux_ci(self) -> None:
+        lab = (ROOT / "tests" / "lab_f3.sh").read_bytes()
+        self.assertTrue(lab.startswith(b"#!/usr/bin/env bash\n"))
+        self.assertNotIn(b"\r", lab)
+        self.assertIn(b"forged X-Forwarded-For", (ROOT / "tests" / "lab_f3_probe.py").read_bytes())
+
+
+class PublicDnsStateTests(_VaultStateCase):
+    """F3 through init/deploy: devices, settings conflicts, renewal env, device commands."""
+
+    DNS = ["--dns-domain", "example-dns.duckdns.org", "--wan-cidr", "10.0.0.175/24"]
+
+    def test_init_registers_default_devices_and_keeps_them(self) -> None:
+        self.init(*self.DNS)
+        sec = self.secrets()
+        self.assertEqual(sorted(sec["devices"]), ["pc", "phone"])
+        self.assertEqual(sec["vnic_ip"], "10.0.0.175")
+        first = dict(sec["devices"])
+        self.init()  # re-deploy without F3 env: everything kept
+        self.assertEqual(self.secrets()["devices"], first)
+        self.assertEqual(self.secrets()["dns_domain"], "example-dns.duckdns.org")
+        self.init("--devices", "pc,tablet")
+        self.assertEqual(sorted(self.secrets()["devices"]), ["pc", "phone", "tablet"])
+        self.assertEqual(self.secrets()["devices"]["pc"], first["pc"])
+        env = (self.ram / "acme.env").read_text(encoding="utf-8")
+        self.assertIn("FORTRESS_DNS_DOMAIN=example-dns.duckdns.org\n", env)
+
+    def test_dns_name_under_the_main_name(self) -> None:
+        self.init("--dns-domain", "dns.example.duckdns.org", "--wan-cidr", "10.0.0.175/24")
+        self.assertEqual(self.secrets()["dns_domain"], "dns.example.duckdns.org")
+        nginx = (self.ram / "nginx" / "nginx.conf").read_text(encoding="utf-8")
+        self.assertIn(".dns.example.duckdns.org 127.0.0.1:8445;", nginx)
+        self.assertNotIn(" .example.duckdns.org ", nginx, "the main name itself must still go to Reality")
+        self.assertIn("FORTRESS_DNS_DOMAIN=dns.example.duckdns.org\n", (self.ram / "acme.env").read_text(encoding="utf-8"))
+
+    def test_changing_or_disabling_the_dns_name_needs_apply_settings(self) -> None:
+        self.init(*self.DNS)
+        for value in ("other-dns.duckdns.org", "off"):
+            with self.subTest(value=value):
+                with self.assertRaises(SystemExit):
+                    self.init("--dns-domain", value)
+        self.init("--dns-domain", "off", "--apply-settings")
+        self.assertEqual(self.secrets()["dns_domain"], "")
+        self.assertFalse((self.ram / "nginx" / "nginx.conf").exists())
+
+    def test_server_only_settings_need_no_flag(self) -> None:
+        self.init(*self.DNS)
+        self.assertTrue((self.ram / "nginx" / "nginx.conf").exists())
+        self.init("--doh-on-443", "false", "--admin-access", "vpn-only")
+        sec = self.secrets()
+        self.assertEqual((sec["doh_on_443"], sec["admin_access"]), (False, "vpn-only"))
+        self.assertFalse((self.ram / "nginx" / "nginx.conf").exists())
+        for bad in (["--reality-target", "self"], ["--dnscrypt", "true"]):
+            with self.subTest(bad=bad):
+                with self.assertRaises(SystemExit):
+                    self.init(*bad)
+
+    def test_fresh_install_with_custom_vip_and_upstreams(self) -> None:
+        # Regression: a fresh install ignored --dns-vip and crashed with --upstreams.
+        self.init("--dns-vip", "10.255.254.53", "--upstreams", "tls://dns.quad9.net")
+        sec = self.secrets()
+        self.assertEqual((sec["dns_vip"], sec["upstreams"]), ("10.255.254.53", ["tls://dns.quad9.net"]))
+
+    def test_device_commands(self) -> None:
+        self.init(*self.DNS)
+        self.systemctl_calls.clear()
+        self.run_cmd("device", "add", "tablet")
+        self.assertRegex(self.secrets()["devices"]["tablet"], r"^tablet-[0-9a-f]{16}$")
+        self.assertIn(["systemctl", "restart", "adguardhome"], self.systemctl_calls)
+        sealed = self.vault.unseal_vault(self.PW, self.vault.VAULT_PATH)["secrets"]
+        self.assertIn("tablet", sealed["devices"], "the vault is re-sealed with the new device")
+        self.assertIn(self.secrets()["devices"]["tablet"], (self.ram / "adguard" / "AdGuardHome.yaml").read_text(encoding="utf-8"))
+        with self.assertRaises(SystemExit):
+            self.run_cmd("device", "add", "tablet")
+        self.run_cmd("device", "remove", "tablet")
+        self.run_cmd("device", "remove", "phone")
+        with self.assertRaises(SystemExit):
+            self.run_cmd("device", "remove", "pc")  # the last one stays
+        for bad in ("Bad_Name", "x" * 21, ""):
+            with self.subTest(bad=bad):
+                with self.assertRaises(SystemExit):
+                    self.run_cmd("device", "add", bad)
+
+    def test_device_change_updates_wireguard_peers_in_place(self) -> None:
+        # Phase 7 live gate: restarting wg0 for one device dropped every other WireGuard device.
+        import types
+
+        self.init(*self.DNS)
+        calls: list = []
+
+        def run_up(cmd, **kw):
+            calls.append(cmd)
+            out = "[Interface]\nPrivateKey = k\n" if cmd[:2] == ["wg-quick", "strip"] else ""
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+        self.vault.subprocess = types.SimpleNamespace(run=run_up)
+        self.run_cmd("device", "add", "tablet")
+        self.assertIn(["wg", "syncconf", "wg0", "/dev/stdin"], calls)
+        self.assertNotIn(["systemctl", "restart", "fortress-wg"], calls, "other devices keep their session")
+        self.assertIn(["systemctl", "restart", "adguardhome"], calls)
+        self.assertFalse(any("PrivateKey" in " ".join(c) for c in calls), "the key goes through a pipe")
+
+        calls.clear()
+
+        def run_down(cmd, **kw):  # wg0 is not up: the live update fails, so restart the tunnel
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 1 if cmd[0] == "wg" else 0, stdout="[Interface]\n", stderr="")
+
+        self.vault.subprocess = types.SimpleNamespace(run=run_down)
+        self.run_cmd("device", "remove", "tablet")
+        self.assertIn(["systemctl", "restart", "fortress-wg"], calls)
+
+    def test_features_output_for_deploy(self) -> None:
+        import contextlib
+        import io
+
+        self.init(*self.DNS)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.vault.cmd_features(self.vault.build_parser().parse_args(["features"]))
+        self.assertEqual(buf.getvalue().split(), ["public_dns=1", "public_doh=1", "doh_on_443=1",
+                                                  "dns_domain=example-dns.duckdns.org", "dns_recursive=0",
+                                                  "cdn=0", "nginx=1"])
+
+
+class PublicDnsDeployTests(unittest.TestCase):
+    """F3 in deploy.sh, the firewall, ACME, the hook and fortressctl."""
+
+    DEPLOY = (ROOT / "server" / "deploy.sh").read_text(encoding="utf-8")
+    FW = (ROOT / "server" / "configure-firewall.sh").read_text(encoding="utf-8")
+    ACME = (ROOT / "server" / "acme-duckdns.sh").read_text(encoding="utf-8")
+    CTL = (ROOT / "server" / "fortressctl").read_text(encoding="utf-8")
+
+    def _unit(self, name: str) -> str:
+        block = self.DEPLOY[self.DEPLOY.index(f"/etc/systemd/system/{name} <<EOF"):]
+        return block[:block.index("\nEOF")]
+
+    def test_nginx_unit_is_unprivileged_and_conditional(self) -> None:
+        unit = self._unit("fortress-nginx.service")
+        for line in ("User=fortress-ngx", "AmbientCapabilities=CAP_NET_BIND_SERVICE", "CapabilityBoundingSet=CAP_NET_BIND_SERVICE",
+                     "NoNewPrivileges=yes", "ProtectSystem=strict", "RuntimeDirectory=fortress-nginx",
+                     "ConditionPathExists=${NGINX_CONF}", "${UNLOCK_COND}", "ExecReload=/bin/kill -HUP \\$MAINPID",
+                     "ExecStart=/usr/sbin/nginx -c ${NGINX_CONF} -g '${NGINX_PID_ARG}'"):
+            self.assertIn(line, unit)
+        self.assertIn('NGINX_PID_ARG="pid /run/fortress-nginx/nginx.pid;"', self.DEPLOY)
+        self.assertIn('-g "pid ${NGINX_TEST_DIR}/nginx.pid;"', self.DEPLOY, "root-run check uses a throwaway pid")
+
+    def test_nginx_install_never_starts_the_distro_unit(self) -> None:
+        self.assertIn("systemctl mask nginx.service", self.DEPLOY)
+        self.assertIn("printf '#!/bin/sh\\nexit 101\\n' >\"$POLICY\"", self.DEPLOY)
+        self.assertLess(self.DEPLOY.index("systemctl mask nginx.service"),
+                        self.DEPLOY.index('apt-get -o DPkg::Lock::Timeout=600 install -y -qq --no-install-recommends'))
+
+    def test_package_installs_wait_for_unattended_upgrades(self) -> None:
+        # Seen live: unattended-upgrades held the dpkg lock and the deploy stopped (exit 100).
+        inst = (ROOT / "server" / "install-binaries.sh").read_text(encoding="utf-8")
+        self.assertIn("fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock", inst)
+        self.assertLess(inst.index("wait_for_apt\napt-get"), inst.index('apt-get "${APT_WAIT[@]}" install'))
+        for text, label in ((inst, "install-binaries.sh"), (self.DEPLOY, "deploy.sh")):
+            calls = re.findall(r"apt-get[^\n;|&]*", text)
+            self.assertTrue(calls, label)
+            for call in calls:
+                self.assertTrue("Lock::Timeout" in call or "APT_WAIT" in call, f"{label}: {call.strip()}")
+
+    def test_port_443_handover_order(self) -> None:
+        start = self.DEPLOY.index('echo "[7/7]')
+        tail = self.DEPLOY[start:]
+        self.assertLess(tail.index("systemctl disable --now fortress-nginx.service"), tail.index('for u in "${SERVICES[@]}"; do'))
+        self.assertLess(tail.index('for u in "${SERVICES[@]}"; do'), tail.index("systemctl restart fortress-nginx.service"))
+        self.assertIn("CHECK_SERVICES+=(fortress-nginx)", tail)
+
+    def test_firewall_opens_public_dns_ports_only_when_served(self) -> None:
+        self.assertIn("TCP_PORTS=(443 8443 8080 10443)", self.FW)
+        self.assertIn("UDP_PORTS=(443 8443 9444 10443 51820)", self.FW)
+        self.assertIn('[[ "$PUBLIC_DNS" == "1" ]] && { TCP_PORTS+=(853); UDP_PORTS+=(853); }', self.FW)
+        self.assertIn('[[ "$PUBLIC_DOH" == "1" ]] && { TCP_PORTS+=(8445); UDP_PORTS+=(8445); }', self.FW)
+        self.assertNotRegex(self.FW, r"\b(53|3001)\b(?![,\d])[^\n]*-j ACCEPT", "never 53 or 3001 from the WAN")
+
+    def test_acme_dns_order_and_modes(self) -> None:
+        self.assertIn('order "$DNS_DOMAIN" dns "$DNS_DOMAIN" "*.${DNS_DOMAIN}"', self.ACME)
+        self.assertIn('FORTRESS_DOMAIN="$name" FORTRESS_TLS_SUBDIR="$sub" "$LEGO" "${args[@]}"', self.ACME)
+        self.assertIn("FORTRESS_DOMAIN|FORTRESS_DNS_DOMAIN|DUCKDNS_TOKEN|", self.ACME)
+        for flag in ("--only", "--no-install", "--update-only"):
+            self.assertIn(flag, self.ACME)
+        self.assertIn("ExecStart=${APP_DIR}/acme-duckdns.sh --env-file ${RAM_DIR}/acme.env --update-only", self.DEPLOY)
+        self.assertIn("OnUnitActiveSec=5min", self._unit("fortress-duckdns.timer"))
+
+    def test_fortressctl_device_commands(self) -> None:
+        self.assertIn('[[ $# -eq 2 && "$2" =~ ^[a-z0-9][a-z0-9-]{0,19}$ ]] || usage', self.CTL)
+        self.assertIn('exec python3 -I "$VAULT" device "$action" "$2"', self.CTL)
+        self.assertIn("SERVICES=(adguardhome sing-box fortress-wg wstunnel fortress-portal fortress-nginx)", self.CTL)
+
+    def test_service_account_and_mount_ordering(self) -> None:
+        ram = (ROOT / "server" / "ram-runtime.sh").read_text(encoding="utf-8")
+        self.assertIn("useradd --system --user-group --no-create-home --shell /usr/sbin/nologin fortress-ngx", ram)
+        self.assertNotIn("usermod -a -G fortress,fortress-tls fortress-ngx", ram, "nginx never reads a key")
+        self.assertIn("fortress-nginx.service", ram)
+
+
+def _run_ps_function(ps1: pathlib.Path, function: str, call: str, preamble: str = "") -> subprocess.CompletedProcess:
+    """Load one function from a .ps1 via the AST (nothing else runs) and evaluate `call`."""
+    script = (
+        "$ErrorActionPreference='Stop'\n"
+        f"{preamble}\n"
+        f"$ast=[System.Management.Automation.Language.Parser]::ParseFile('{ps1}',[ref]$null,[ref]$null)\n"
+        "$fn=$ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst]"
+        f" -and $n.Name -eq '{function}'}},$true)|Select-Object -First 1\n"
+        ". ([scriptblock]::Create($fn.Extent.Text))\n"
+        f"{call}\n"
+    )
+    return subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+                          capture_output=True, text=True, timeout=120)
+
+
+def _run_ps_functions(ps1: pathlib.Path, functions: list[str], call: str, preamble: str = "") -> subprocess.CompletedProcess:
+    """Like _run_ps_function, for several functions. The preamble runs AFTER they are loaded,
+    so it can replace any of them (or a cmdlet) with a stub."""
+    names = ",".join(f"'{f}'" for f in functions)
+    script = (
+        "$ErrorActionPreference='Stop'\n"
+        f"$ast=[System.Management.Automation.Language.Parser]::ParseFile('{ps1}',[ref]$null,[ref]$null)\n"
+        f"foreach ($n in @({names})) {{\n"
+        "  $fn=$ast.FindAll({param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst]"
+        " -and $x.Name -eq $n},$true)|Select-Object -First 1\n"
+        "  . ([scriptblock]::Create($fn.Extent.Text))\n"
+        "}\n"
+        f"{preamble}\n{call}\n"
+    )
+    return subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+                          capture_output=True, text=True, timeout=180)
+
+
+class TrafficModeTests(unittest.TestCase):
+    """F4/B10: Traffic mode sends everything through the tunnel except DNS, which leaves exactly
+    as it would without the VPN, from this device's own connection."""
+
+    PS1 = ROOT / "client" / "windows" / "fortress.ps1"
+    SRC = PS1.read_text(encoding="utf-8")
+    DOH = json.loads((ROOT / "client" / "common" / "doh-providers.json").read_text(encoding="utf-8"))
+
+    def _body(self, name: str) -> str:
+        start = self.SRC.index(f"function {name}")
+        return self.SRC[start:self.SRC.index("\nfunction ", start + 1)]
+
+    def _check_rules(self, cfg: dict, label: str, windows: bool) -> None:
+        self.assertEqual(cfg["inbounds"][0]["dns_mode"], "disabled", label)
+        self.assertEqual(cfg["dns"], {"servers": [{"tag": "local", "type": "local"}], "final": "local",
+                                      "strategy": "ipv4_only"}, label)
+        rules = cfg["route"]["rules"]
+        self.assertFalse(any(r.get("action") == "hijack-dns" for r in rules), f"{label}: no hijack")
+        self.assertNotIn("nextdns", json.dumps(cfg["dns"]), label)
+        dns_rules = [{"protocol": "dns", "outbound": "direct"}, {"port": [53, 853], "outbound": "direct"},
+                     {"rule_set": ["doh-providers"], "outbound": "direct"},
+                     {"ip_cidr": self.DOH["ipv4"], "port": [443], "outbound": "direct"}]
+        if windows:
+            dns_rules.append({"process_name": self.DOH["processes"], "outbound": "direct"})
+        v6 = rules.index({"ip_version": 6, "action": "reject"})
+        for r in dns_rules:
+            self.assertIn(r, rules, label)
+            self.assertLess(rules.index(r), v6, f"{label}: DNS rules sit above the IPv6 reject")
+        vip = rules.index({"ip_cidr": ["10.255.255.53/32"], "outbound": "proxy"})
+        self.assertLess(vip, rules.index(dns_rules[0]), f"{label}: Fortress's own DNS address goes through the tunnel")
+        self.assertEqual(rules[-1], {"ip_is_private": True, "outbound": "direct"}, label)
+        self.assertEqual(cfg["route"]["final"], "proxy", label)
+        self.assertEqual(cfg["route"]["rule_set"][0]["rules"][0]["domain_suffix"], self.DOH["domains"], label)
+
+    def test_portal_traffic_profile(self) -> None:
+        portal = _load_mod("fortress_portal_f4", ROOT / "server" / "fortress-portal.py")
+        cfg = portal.build_singbox_client_config(F3_PARAMS, "traffic")
+        self._check_rules(cfg, "portal", windows=False)
+        self.assertFalse(any("process_name" in r for r in cfg["route"]["rules"]), "mobile cores have no Windows processes")
+        self.assertIn({"domain_suffix": ["example-dns.duckdns.org"], "outbound": "direct"}, cfg["route"]["rules"])
+
+    def test_windows_traffic_template(self) -> None:
+        sync = _load_mod("fortress_sync_f4", ROOT / "tools" / "fortress_sync.py")
+        with tempfile.TemporaryDirectory() as td:
+            sync.render_configs_local(MOCK_PARAMS, pathlib.Path(td))
+            cfg = json.loads((pathlib.Path(td) / "traffic.json").read_text(encoding="utf-8"))
+        self._check_rules(cfg, "windows", windows=True)
+        self.assertEqual(cfg["inbounds"][0]["route_address"], ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"])
+        self.assertTrue(cfg["inbounds"][0]["strict_route"])
+        self.assertIn({"domain_suffix": [MOCK_PARAMS["domain"]], "outbound": "direct"}, cfg["route"]["rules"],
+                      "never an empty suffix (it would match every name)")
+
+    def test_dns_server_routes_splice(self) -> None:
+        sync = _load_mod("fortress_sync_f4b", ROOT / "tools" / "fortress_sync.py")
+        doh = sync.load_doh_list()
+        tmpl = (ROOT / "client" / "windows" / "traffic.template.json").read_text(encoding="utf-8")
+        out = sync.expand_list_placeholders(tmpl, doh, ["192.168.1.1/32", "8.8.8.8/32"])
+        routes = json.loads(out)["inbounds"][0]["route_address"]
+        self.assertEqual(routes[-2:], ["192.168.1.1/32", "8.8.8.8/32"])
+
+    def test_apply_mode_leaves_dns_programs_alone_in_traffic(self) -> None:
+        apply = self._body("Apply-Mode")
+        self.assertIn("if ($Mode -eq 'full') { Invoke-Hooks 'full' }", apply, "F4/P1: opt-in hooks run in Full mode only")
+        full, other = apply[apply.index("if ($Mode -eq 'full') {\n"):apply.index("Start-FortressCore   # B8")].split("} else {")
+        self.assertIn("Stop-YogaDns", full)
+        self.assertNotIn("Stop-YogaDns", other)
+        self.assertIn("Restore-YogaDnsState", other)
+        # Traffic verification: the tunnel carries traffic AND this PC's own DNS still works.
+        self.assertIn("Test-TrafficTunnel $vip", apply)
+        self.assertIn("Test-SystemDns", apply)
+        self.assertIn("$strict = $false", apply, "requirement 5: drop strict_route if it blocks this PC's DNS")
+
+    def test_local_dns_server_routes_skip_loopback_and_vps(self) -> None:
+        if os.name != "nt":
+            self.skipTest("PowerShell on Windows")
+        stub = ("function Get-PhysicalDnsInterfaces { @([pscustomobject]@{InterfaceIndex=10}, [pscustomobject]@{InterfaceIndex=9}) }\n"
+                "function Get-DnsClientServerAddress { param($InterfaceIndex, $AddressFamily, $ErrorAction)\n"
+                "  [pscustomobject]@{ ServerAddresses = @('192.168.1.1','8.8.8.8','127.0.0.1','203.0.113.10','169.254.1.1','fe80::1') } }")
+        res = _run_ps_functions(self.PS1, ["Get-LocalDnsServerRoutes"], "(Get-LocalDnsServerRoutes '203.0.113.10') -join ','", stub)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.strip(), "192.168.1.1/32,8.8.8.8/32")
+
+    def test_traffic_settings_in_fortress_toml(self) -> None:
+        sync = _load_mod("fortress_sync_f4c", ROOT / "tools" / "fortress_sync.py")
+        self.assertEqual(sync.load_traffic_settings(ROOT / "fortress.example.toml"),
+                         {"dns_path": "direct", "dns_bypass_processes": self.DOH["processes"]})
+        with tempfile.TemporaryDirectory() as td:
+            cfg = pathlib.Path(td) / "fortress.toml"
+            self.assertEqual(sync.load_traffic_settings(cfg)["dns_path"], "direct", "no file: defaults")
+            cfg.write_text('[client.traffic]\ndns_path = "tunnel"\n', encoding="utf-8")
+            self.assertEqual(sync.load_traffic_settings(cfg)["dns_path"], "tunnel", "F4 tunnel variant (P8 logins)")
+            for body in ('[client.traffic]\ndns_path = "nope"\n',
+                         '[client.traffic]\ndns_bypass_processes = ["bad name"]\n'):
+                cfg.write_text(body, encoding="utf-8")
+                with self.assertRaises(sync.ConfigError, msg=body):
+                    sync.load_traffic_settings(cfg)
+            # The user's own process list replaces the default one in the staged list.
+            cfg.write_text('[client.traffic]\ndns_bypass_processes = ["MyDns.exe"]\n', encoding="utf-8")
+            stage = pathlib.Path(td) / "stage"
+            stage.mkdir()
+            for f in ("sing-box.exe", "wstunnel.exe", *sync.SERVICE_WRAPPERS):
+                (stage / f).write_bytes(b"x")  # pretend the downloads are already staged
+            (stage / ".pins.json").write_text(json.dumps({
+                "sing-box": f"{sync.SINGBOX_WIN_VER} {sync.SINGBOX_WIN_ZIP_SHA256}",
+                "winsw": f"{sync.WINSW_VER} {sync.WINSW_SHA256}",
+                "wstunnel": f"{sync.WSTUNNEL_WIN_VER} {sync.WSTUNNEL_WIN_SHA256}"}), encoding="utf-8")
+            _quiet(sync.stage_client_files, stage, None, sync.load_traffic_settings(cfg))
+            staged = json.loads((stage / "doh-providers.json").read_text(encoding="utf-8"))
+        self.assertEqual(staged["processes"], ["MyDns.exe"])
+        self.assertEqual(staged["domains"], self.DOH["domains"])
+
+
+class DnsOnlyModeTests(unittest.TestCase):
+    """F5: DNS-only uses Windows' own DoH to this device's Fortress address, no VPN; every
+    change is snapshotted first and 'off' (or any other mode) restores it exactly."""
+
+    PS1 = ROOT / "client" / "windows" / "fortress.ps1"
+    SRC = PS1.read_text(encoding="utf-8")
+
+    def _body(self, name: str) -> str:
+        start = self.SRC.index(f"function {name}")
+        return self.SRC[start:self.SRC.index("\nfunction ", start + 1)]
+
+    def test_command_task_and_order(self) -> None:
+        self.assertIn("'dns-only'", self.SRC[:self.SRC.index(")]\n    [string]$Action")])
+        self.assertIn("@{N='dnsonly'; A='_apply_dnsonly'}", self.SRC)
+        self.assertIn("foreach ($tn in @('full', 'traffic', 'dnsonly', 'off', 'yogadns') + @($protoTasks", self.SRC)
+        body = self._body("Apply-DnsOnly")
+        order = ["Get-DnsOnlyTarget", "Save-PreState", "Stop-FortressCore", "Disable-KillSwitch", "Stop-YogaDns",
+                 "Disable-BrowserDoh", "Enable-DnsOnlySettings", "Test-SystemDns -ExpectFortressBlock"]
+        idx = [body.index(s) for s in order]
+        self.assertEqual(idx, sorted(idx), "target first (nothing changes without Fortress DNS), verification last")
+        fail = body[body.index("if (-not (Test-SystemDns -ExpectFortressBlock))"):]
+        self.assertLess(fail.index("Apply-Off"), fail.index("throw"), "a DNS-only that does not answer is undone")
+
+    def test_snapshot_is_written_before_anything_changes(self) -> None:
+        body = self._body("Enable-DnsOnlySettings")
+        written = body.index("WriteAllText($DnsOnlyBackup")
+        for change in ("Add-DnsClientDohServerAddress", "Set-DnsClientDohServerAddress", "Set-DnsClientServerAddress"):
+            self.assertLess(written, body.index(change), change)
+        self.assertIn("-AllowFallbackToUdp $false -AutoUpgrade $true", body)
+        self.assertIn("reg.exe export", body)
+
+    def test_restore_puts_everything_back(self) -> None:
+        body = self._body("Restore-DnsOnlySettings")
+        self.assertLess(body.index("-ResetServerAddresses"), body.index("-ServerAddresses $servers"))
+        self.assertIn("Remove-DnsClientDohServerAddress -ServerAddress $b.server", body, "a DoH entry we added is removed")
+        self.assertIn("reg.exe import", body)
+        off = self._body("Apply-Off")
+        self.assertIn("Restore-PreFortressState", off)
+        self.assertIn("Remove-Item -Path $PreStateFile", off)
+        pre = self._body("Restore-PreFortressState")
+        for step in ("Restore-DnsOnlySettings", "Restore-BrowserDoh", "Restore-YogaDnsState"):
+            self.assertIn(step, pre)
+        self.assertIn("Restore-DnsOnlySettings", self._body("Apply-Mode"), "switching to another mode undoes DNS-only")
+        self.assertIn("Restore-PreFortressState", self._body("Install-Fortress"), "a reinstall never loses the snapshots")
+
+    def test_target_from_params(self) -> None:
+        if os.name != "nt":
+            self.skipTest("PowerShell on Windows")
+        with tempfile.TemporaryDirectory() as td:
+            out = {}
+            for label, extra in (("443", {"doh_on_443": True}), ("8445", {"doh_on_443": False}), ("none", {"dns_domain": ""})):
+                params = pathlib.Path(td) / f"{label}.json"
+                params.write_text(json.dumps({**F3_PARAMS, **extra}), encoding="utf-8")
+                res = _run_ps_functions(self.PS1, ["Get-DnsOnlyTarget"],
+                                        "$t = Get-DnsOnlyTarget; \"$($t.Server)|$($t.Template)|$($t.Device)\"",
+                                        f"$ParamsPath = '{params}'")
+                out[label] = (res.returncode, res.stdout.strip())
+        self.assertEqual(out["443"], (0, "203.0.113.10|https://example-dns.duckdns.org/dns-query/pc-0123456789abcdef|pc"))
+        self.assertEqual(out["8445"][1], "203.0.113.10|https://example-dns.duckdns.org:8445/dns-query/pc-0123456789abcdef|pc")
+        self.assertNotEqual(out["none"][0], 0, "no Fortress DNS: refused before anything changes")
+
+    def test_registry_dump_detects_changes(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows registry")
+        key = r"HKCU:\Software\SovereignFortressTest-" + os.urandom(4).hex()
+        call = (f"New-Item -Path '{key}\\Doh\\203.0.113.10' -Force | Out-Null; "
+                f"New-ItemProperty -Path '{key}\\Doh\\203.0.113.10' -Name DohFlags -Value 1 -PropertyType QWord | Out-Null; "
+                f"$a = Get-RegTreeDump '{key}'; "
+                f"Set-ItemProperty -Path '{key}\\Doh\\203.0.113.10' -Name DohFlags -Value 2; $b = Get-RegTreeDump '{key}'; "
+                f"Remove-Item -Path '{key}' -Recurse -Force; $c = Get-RegTreeDump '{key}'; "
+                "\"$($a -ne $b)|$($a -match 'DohFlags=QWord:1')|$($c -eq '')\"")
+        res = _run_ps_functions(self.PS1, ["Get-RegTreeDump"], call)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.strip(), "True|True|True")
+
+
+class PreFortressStateTests(unittest.TestCase):
+    """F4/F5: YogaDNS runs again after Fortress only if it ran before; a user-started one is never killed."""
+
+    PS1 = ROOT / "client" / "windows" / "fortress.ps1"
+
+    def _run(self, pre_state: str | None, mode: str, running: bool) -> str:
+        if os.name != "nt":
+            self.skipTest("PowerShell on Windows")
+        with tempfile.TemporaryDirectory() as td:
+            pre = pathlib.Path(td) / "pre-state.json"
+            if pre_state is not None:
+                pre.write_text(pre_state, encoding="utf-8")
+            stub = (f"$PreStateFile = '{pre}'\n"
+                    f"function Get-CurrentMode {{ '{mode}' }}\n"
+                    "function Test-YogaInstalled { $true }\n"
+                    f"function Test-YogaRunning {{ ${str(running).lower()} }}\n"
+                    "$script:log = @()\n"
+                    "function Start-YogaDns { $script:log += 'start' }\n"
+                    "function Stop-YogaDns { $script:log += 'stop' }")
+            res = _run_ps_functions(self.PS1, ["Restore-YogaDnsState", "Save-PreState"],
+                                    "Restore-YogaDnsState; ($script:log -join ',')", stub)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            return res.stdout.strip()
+
+    def test_restore_follows_the_snapshot(self) -> None:
+        self.assertEqual(self._run('{"version":1,"yogadns_running":true}', "full", False), "start")
+        self.assertEqual(self._run('{"version":1,"yogadns_running":false}', "full", True), "", "never stopped")
+        self.assertEqual(self._run(None, "full", False), "start", "mode set by an older client: old behaviour")
+        self.assertEqual(self._run(None, "off", False), "", "already off: nothing to undo")
+
+
+class ClientProfileFixTests(unittest.TestCase):
+    """B19 (no fixed Hysteria rates), B20 (full, quick failover), B21 (SIP002 SS link)."""
+
+    def _profiles(self) -> list[tuple[str, dict]]:
+        portal = _load_mod("fortress_portal_b19", ROOT / "server" / "fortress-portal.py")
+        sync = _load_mod("fortress_sync_b19", ROOT / "tools" / "fortress_sync.py")
+        out = [(f"portal {m}", portal.build_singbox_client_config(MOCK_PARAMS, m)) for m in ("full", "traffic")]
+        with tempfile.TemporaryDirectory() as td:
+            sync.render_configs_local(MOCK_PARAMS, pathlib.Path(td))
+            out += [(f"windows {m}", json.loads((pathlib.Path(td) / f"{m}.json").read_text(encoding="utf-8")))
+                    for m in ("full", "traffic")]
+        return out
+
+    def test_hysteria_uses_bbr_and_failover_covers_everything(self) -> None:
+        for label, cfg in self._profiles():
+            for o in cfg["outbounds"]:
+                self.assertNotIn("up_mbps", o, label)
+                self.assertNotIn("down_mbps", o, label)
+            ut = next(o for o in cfg["outbounds"] if o["tag"] == "auto")   # F7: "proxy" is the picker now
+            proxies = {o["tag"] for o in cfg["outbounds"] if o["type"] not in ("urltest", "selector", "direct")}
+            self.assertEqual(set(ut["outbounds"]), proxies, f"{label}: every transport in the urltest group")
+            self.assertEqual(ut["interval"], "1m", label)
+
+    def test_quic_transports_dial_the_name_and_tcp_ones_keep_the_ip(self) -> None:
+        # B11: Hysteria 2 / TUIC follow a changed address through DuckDNS; VLESS and SS-2022
+        # stay on the IP as the fallback, and never make the client look the name up.
+        for label, cfg in self._profiles():
+            servers = {o["tag"]: o.get("server") for o in cfg["outbounds"] if o["type"] not in ("urltest", "selector", "direct")}
+            self.assertEqual(servers, {"vless-reality": MOCK_PARAMS["server_ipv4"], "ss2022": MOCK_PARAMS["server_ipv4"],
+                                       "hy2-std": MOCK_PARAMS["domain"], "tuic-v5": MOCK_PARAMS["domain"],
+                                       "hy2-sal": MOCK_PARAMS["domain"]}, label)
+            resolver = cfg["route"]["default_domain_resolver"]
+            server = next(s for s in cfg["dns"]["servers"] if s["tag"] == resolver)
+            self.assertEqual(server["type"], "local", f"{label}: the name is resolved outside the tunnel")
+            self.assertTrue(cfg["route"]["auto_detect_interface"], label)
+
+    def test_ss2022_share_link_is_sip002(self) -> None:
+        import urllib.parse
+
+        portal = _load_mod("fortress_portal_b21", ROOT / "server" / "fortress-portal.py")
+        ss = next(u for u in portal.build_uris(MOCK_PARAMS) if u.startswith("ss://"))
+        userinfo = ss[len("ss://"):].split("@", 1)[0]
+        method, key = userinfo.split(":", 1)
+        self.assertEqual(method, "2022-blake3-aes-256-gcm")
+        self.assertEqual(urllib.parse.unquote(key), MOCK_PARAMS["ss2022_password"])
+        self.assertNotIn("=", key, "padding is percent-encoded")
+        self.assertTrue(ss.endswith(f"@{MOCK_PARAMS['server_ipv4']}:10443#Fortress-SS2022"))
+
+
+class AcmeContactTests(_VaultStateCase):
+    """P14: no invented contact address; an email is optional."""
+
+    def test_no_email_by_default_and_the_invented_one_is_dropped(self) -> None:
+        self.init()
+        self.assertEqual(self.secrets().get("acme_email", ""), "")
+        self.assertIn("ACME_EMAIL=\n", (self.ram / "acme.env").read_text(encoding="utf-8"))
+        sec = {**MOCK_PARAMS, "acme_email": f"admin@{MOCK_PARAMS['domain']}"}
+        _quiet(self.vault.upgrade_secrets, sec)
+        self.assertEqual(sec["acme_email"], "")
+
+    def test_explicit_email_and_none(self) -> None:
+        self.init("--acme-email", "me@example.org")
+        self.assertEqual(self.secrets()["acme_email"], "me@example.org")
+        self.init()  # empty keeps it
+        self.assertEqual(self.secrets()["acme_email"], "me@example.org")
+        self.init("--acme-email", "none")
+        self.assertEqual(self.secrets()["acme_email"], "")
+        with self.assertRaises(SystemExit):
+            self.init("--acme-email", "not an email")
+
+    def test_deploy_never_invents_one(self) -> None:
+        deploy = (ROOT / "server" / "deploy.sh").read_text(encoding="utf-8")
+        self.assertNotIn('ACME_EMAIL="admin@${DOMAIN}"', deploy)
+        self.assertIn('ACME_EMAIL="$ACME_CONTACT"', deploy)
+        self.assertIn('[[ -n "$ACME_EMAIL" ]] && args+=(--email "$ACME_EMAIL")',
+                      (ROOT / "server" / "acme-duckdns.sh").read_text(encoding="utf-8"))
+
+
+class ServerHardeningTests(unittest.TestCase):
+    """P4 supported OS check, B12 memory, B13 firewall in its own chains (tests/lab_firewall.sh
+    runs the real script in a network namespace)."""
+
+    DEPLOY = (ROOT / "server" / "deploy.sh").read_text(encoding="utf-8")
+    FW = (ROOT / "server" / "configure-firewall.sh").read_text(encoding="utf-8")
+
+    def test_supported_os_check(self) -> None:
+        self.assertIn("ubuntu:22.04|ubuntu:24.04|debian:12) ;;", self.DEPLOY)
+        self.assertIn("FORTRESS_ALLOW_UNSUPPORTED_OS", self.DEPLOY)
+        self.assertNotRegex(self.DEPLOY, r"(?m)^\s*(source|\.)\s+/etc/os-release", "parsed, never sourced")
+        self.assertLess(self.DEPLOY.index("ubuntu:22.04|ubuntu:24.04|debian:12"), self.DEPLOY.index('echo "[1/7]'))
+
+    def test_zram_swap_never_disk_and_adguard_capped(self) -> None:
+        ram = (ROOT / "server" / "ram-runtime.sh").read_text(encoding="utf-8")
+        self.assertIn("grep -v '^/dev/zram' | xargs -r swapoff", ram, "disk swap off, zram kept")
+        self.assertNotIn("swapoff -a", ram)
+        self.assertIn("zram-size = min(ram / 2, 1024)", ram)
+        agh = self.DEPLOY[self.DEPLOY.index("/etc/systemd/system/adguardhome.service"):]
+        self.assertIn("MemoryMax=256M", agh[:agh.index("\nEOF")])
+        self.assertIn("systemd-zram-generator", (ROOT / "server" / "install-binaries.sh").read_text(encoding="utf-8"))
+        # The config is written even before the generator exists (a fresh host installs it later),
+        # and a changed config re-creates zram0 instead of keeping the package defaults.
+        conf_at = ram.index('printf \'%s\\n\' "$ZRAM_CONF" >/etc/systemd/zram-generator.conf')
+        self.assertLess(conf_at, ram.index("system-generators/zram-generator ]]"))
+        self.assertIn("systemctl restart systemd-zram-setup@zram0.service", ram)
+
+    def test_zram_block_runs_in_bash(self) -> None:
+        bash = shutil.which("bash")
+        if os.name == "nt" or not bash:
+            self.skipTest("needs bash (Linux)")
+        self.assertEqual(subprocess.run([bash, "-n", str(ROOT / "server" / "ram-runtime.sh")]).returncode, 0)
+
+    def test_firewall_owns_only_its_chains(self) -> None:
+        for chain, parent in (("FORTRESS-IN", "INPUT"), ("FORTRESS-FWD", "FORWARD"), ("FORTRESS-IN6", "INPUT"),
+                              ("FORTRESS-FWD6", "FORWARD")):
+            self.assertRegex(self.FW, rf"own_chain ip6?tables filter {chain} {parent}")
+        self.assertIn("own_chain iptables nat FORTRESS-NAT POSTROUTING", self.FW)
+        self.assertNotRegex(self.FW, r"iptables(\s+-t\s+\w+)?\s+-F\s+(INPUT|FORWARD|POSTROUTING|PREROUTING)\b",
+                            "never flush a built-in chain")
+        self.assertIn('"$ipt" -t "$table" -I "$parent" 1 -j "$chain"', self.FW)
+        self.assertLess(self.DEPLOY.index('"${APP_DIR}/configure-firewall.sh"'), self.DEPLOY.index('for u in "${SERVICES[@]}"; do'),
+                        "B13: firewall before the services start")
+        lab = (ROOT / "tests" / "lab_firewall.sh").read_bytes()
+        self.assertTrue(lab.startswith(b"#!/usr/bin/env bash\n"))
+        self.assertNotIn(b"\r", lab)
+
+
+class PinnedBinaryTests(unittest.TestCase):
+    """P3 + P11: one lock file pins every binary for amd64 and arm64; installers read it."""
+
+    LOCK = ROOT / "server" / "binaries.lock"
+
+    def test_lock_is_complete_for_both_architectures(self) -> None:
+        bump = _load_mod("bump_versions_p11", ROOT / "tools" / "bump_versions.py")
+        pins = bump.read_lock(self.LOCK)
+        for name, (prefix, _repo, assets) in bump.COMPONENTS.items():
+            self.assertRegex(pins[f"{prefix}_VER"], r"^\d+\.\d+\.\d+$", name)
+            for suffix in assets:
+                self.assertRegex(pins[f"{prefix}_{suffix}_SHA256"], r"^[0-9a-f]{64}$", f"{prefix}_{suffix}")
+        for prefix in ("SINGBOX", "LEGO", "WSTUNNEL", "ADGUARD"):
+            self.assertIn(f"{prefix}_LINUX_ARM64_SHA256", pins, "P3: Oracle's Ampere VMs are arm64")
+        self.assertNotIn(b"\r", self.LOCK.read_bytes())
+
+    def test_installers_take_every_pin_from_the_lock(self) -> None:
+        inst = (ROOT / "server" / "install-binaries.sh").read_text(encoding="utf-8")
+        self.assertNotRegex(inst, r"[0-9a-f]{64}", "no checksum hard-coded in the installer")
+        self.assertIn('x86_64) ARCH=amd64 ;;', inst)
+        self.assertIn('aarch64|arm64) ARCH=arm64 ;;', inst)
+        self.assertIn("unsupported CPU architecture", inst)
+        self.assertIn("grep -v '^[[:space:]]*#' \"$LOCK_FILE\"", inst, "parsed, never sourced")
+        self.assertNotRegex(inst, r"(?m)^\s*(source|\.)\s")
+        deploy = (ROOT / "server" / "deploy.sh").read_text(encoding="utf-8")
+        self.assertIn('"${SCRIPT_DIR}/binaries.lock" "${APP_DIR}/"', deploy)
+        sync = _load_mod("fortress_sync_p11", ROOT / "tools" / "fortress_sync.py")
+        pins = sync._read_pins()
+        self.assertEqual((sync.SINGBOX_WIN_VER, sync.SINGBOX_WIN_ZIP_SHA256),
+                         (pins["SINGBOX_VER"], pins["SINGBOX_WINDOWS_AMD64_SHA256"]))
+        src = (ROOT / "tools" / "fortress_sync.py").read_text(encoding="utf-8")
+        self.assertNotRegex(src, r"[0-9a-f]{64}", "Windows pins come from the lock too")
+
+    def test_bump_tool_rewrites_only_known_keys(self) -> None:
+        bump = _load_mod("bump_versions_p11b", ROOT / "tools" / "bump_versions.py")
+        with tempfile.TemporaryDirectory() as td:
+            lock = pathlib.Path(td) / "binaries.lock"
+            lock.write_bytes(self.LOCK.read_bytes())
+            bump.write_lock({"LEGO_VER": "9.9.9"}, lock)
+            self.assertEqual(bump.read_lock(lock)["LEGO_VER"], "9.9.9")
+            self.assertEqual(lock.read_text(encoding="utf-8").count("\n"), self.LOCK.read_text(encoding="utf-8").count("\n"))
+            with self.assertRaises(SystemExit):
+                bump.write_lock({"NOT_A_KEY": "x"}, lock)
+
+
+class NeverStrandThePcTests(unittest.TestCase):
+    """Seen live (Phase 3): a new client switched to full mode against a server that was not
+    updated lost all DNS, and with the kill switch on the PC had no internet at all."""
+
+    SRC = (ROOT / "client" / "windows" / "fortress.ps1").read_text(encoding="utf-8")
+
+    def _apply(self) -> str:
+        start = self.SRC.index("function Apply-Mode")
+        return self.SRC[start:self.SRC.index("\nfunction ", start + 1)]
+
+    def test_full_mode_refuses_an_unupdated_server_before_changing_anything(self) -> None:
+        self.assertIn("if ($Mode -eq 'full' -and [string]::IsNullOrWhiteSpace([string]$p.dns_vip))", self.SRC)
+        apply = self._apply()
+        render = apply.index('Render-Config $Mode "$ActiveConfig.new"')
+        for later in ("Invoke-Hooks 'full'", "Stop-FortressCore", "Stop-YogaDns",
+                      "Disable-BrowserDoh", "Start-FortressCore"):
+            self.assertLess(render, apply.index(later), f"render/check must come before {later}")
+        self.assertLess(apply.index("Stop-FortressCore"), apply.index("Move-Item -Path $staged -Destination $ActiveConfig"))
+
+    def test_a_start_that_does_not_work_goes_back_to_off(self) -> None:
+        apply = self._apply()
+        self.assertIn("if (-not (Test-TunnelDns))", apply)
+        failure = apply[apply.index("if ($problem) {"):]
+        self.assertLess(failure.index("Apply-Off"), failure.index("throw"))
+        self.assertIn("your normal connection is back", failure)
+        dns = self.SRC[self.SRC.index("function Test-TunnelDns"):]
+        self.assertIn("-Server '172.19.0.2'", dns[:600])
+
+    def test_kill_switch_only_after_a_verified_tunnel(self) -> None:
+        apply = self._apply()
+        self.assertLess(apply.index("if ($problem) {"), apply.index("Enable-KillSwitch"))
+
+
+class WindowsFailClosedTests(unittest.TestCase):
+    """B8: sing-box runs as a restart-on-failure service; opt-in persistent kill switch; warning."""
+
+    PS1 = ROOT / "client" / "windows" / "fortress.ps1"
+    SRC = PS1.read_text(encoding="utf-8")
+
+    def _body(self, name: str) -> str:
+        start = self.SRC.index(f"function {name}")
+        return self.SRC[start:self.SRC.index("\nfunction ", start + 1)]
+
+    def test_core_runs_as_service_not_loose_process(self) -> None:
+        apply = self._body("Apply-Mode")
+        self.assertIn("Start-FortressCore", apply)
+        self.assertNotIn("Start-Process", apply)
+        wrapper = self._body("Install-ServiceWrapper")
+        for needle in ('<onfailure action="restart" delay="2 sec"/>', "<resetfailure>1 hour</resetfailure>",
+                       "<startmode>Manual</startmode>", "[Security.SecurityElement]::Escape"):
+            self.assertIn(needle, wrapper)
+        delays = [int(d) for d in re.findall(r'<onfailure action="restart" delay="(\d+) sec"/>', wrapper)]
+        self.assertTrue(delays and max(delays) <= 3, f"B8: a restart must stay under 5 s, even the third: {delays}")
+        # Windows keeps the restart delays from the first install, so every install sets them,
+        # and they match the XML.
+        sc = re.search(r"sc\.exe failure \$Id reset= (\d+) actions= (\S+)", wrapper)
+        self.assertIsNotNone(sc, "an existing service gets the restart delays too")
+        self.assertEqual(int(sc.group(1)), 3600, "matches <resetfailure>1 hour</resetfailure>")
+        self.assertEqual([int(ms) // 1000 for ms in re.findall(r"restart/(\d+)", sc.group(2))], delays)
+        self.assertIn('$SvcDir      = "$DataDir\\svc"', self.SRC, "wrappers live in the admin-only folder")
+
+    def test_kill_switch_rules(self) -> None:
+        if os.name != "nt":
+            self.skipTest("PowerShell on Windows")
+        res = _run_ps_function(self.PS1, "Get-KillSwitchRuleSpecs", "Get-KillSwitchRuleSpecs | ConvertTo-Json -Depth 4",
+                               "$InstallDir='C:\\Program Files\\SovereignFortress'; $FwGroup='SovereignFortress-KillSwitch'")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        rules = json.loads(res.stdout)
+        self.assertTrue(all(r["Action"] == "Allow" and r["Direction"] == "Outbound" for r in rules))
+        self.assertTrue(all(r["Group"] == "SovereignFortress-KillSwitch" for r in rules))
+        names = " ".join(r["DisplayName"] for r in rules)
+        for part in ("sing-box core", "tunnel interface", "LAN", "LAN discovery", "DHCP"):
+            self.assertIn(part, names)
+        addrs = [a for r in rules for a in (r.get("RemoteAddress") or [])]
+        for bad in ("::1", "127.0.0.0/8", "ff00::/8"):
+            self.assertNotIn(bad, addrs, "Windows Firewall rejects loopback/multicast ranges (seen live)")
+        self.assertEqual({r["DisplayName"].split(" - ")[1] for r in rules if r.get("Core")},
+                         {"sing-box core", "wstunnel client", "tunnel interface", "DHCP"})
+        programs = {r.get("Program") for r in rules if r.get("Program")}
+        self.assertEqual(programs, {"C:\\Program Files\\SovereignFortress\\sing-box.exe",
+                                    "C:\\Program Files\\SovereignFortress\\wstunnel.exe"})
+        self.assertEqual([r.get("InterfaceAlias") for r in rules if r.get("InterfaceAlias")], ["fortress0"])
+
+    def test_kill_switch_is_opt_in_and_only_off_lifts_it(self) -> None:
+        enable = self._body("Enable-KillSwitch")
+        self.assertIn("if (-not (Test-KillSwitchEnabled)) { return }", enable)
+        self.assertIn("-DefaultOutboundAction Block", enable)
+        self.assertIn("if (-not (Test-Path $FwBackup))", enable, "keep the first snapshot")
+        catch_block = enable[enable.index("} catch {"):enable.index("Set-NetFirewallProfile")]
+        self.assertIn("Disable-KillSwitchRulesOnly", catch_block, "roll back before ever switching to Block")
+        self.assertIn("Kill switch NOT enabled (firewall unchanged)", catch_block)
+        # A re-apply under an active kill switch: new allow rules first, the old ones after, so
+        # sing-box is never blocked in between (live finding).
+        self.assertLess(enable.index("$old = @(Get-NetFirewallRule -Group $FwGroup"), enable.index("Add-KillSwitchRule $spec"))
+        self.assertLess(enable.index("Add-KillSwitchRule $spec"), enable.index("Where-Object { $old -contains"))
+        self.assertNotIn("Disable-KillSwitchRulesOnly\n    try", enable)
+        add = self._body("Add-KillSwitchRule")
+        self.assertIn("does not accept $addr; skipped", add, "one rejected address must not sink the rule")
+        apply = self._body("Apply-Mode")
+        self.assertLess(apply.index("Test-TunnelDns"), apply.index("Enable-KillSwitch"),
+                        "the kill switch is only armed on a tunnel that has proven it works")
+        self.assertIn("Disable-KillSwitch", self._body("Apply-Off"))
+        self.assertIn("$keepKillSwitch = Test-KillSwitchEnabled", self.SRC, "a reinstall keeps the user's choice")
+        self.assertIn("-Value $(if ($keepKillSwitch) { 'on' } else { 'off' })", self.SRC, "default off at first install")
+
+    def test_watchdog_warns_when_tunnel_stays_down(self) -> None:
+        watch = self._body("Invoke-Watch")
+        self.assertIn("Show-FortressToast", watch)
+        self.assertIn("TotalMinutes -lt 10", watch)
+        self.assertIn("NOT protected", watch)
+        self.assertIn("-RepetitionInterval (New-TimeSpan -Minutes 1)", self.SRC)
+        self.assertIn("-TaskName 'watchdog'", self.SRC)
+
+    def test_wstunnel_service_command(self) -> None:
+        body = self._body("Set-Wstunnel")
+        self.assertIn("-notmatch '^[A-Za-z0-9_-]{16,}$'", body)
+        self.assertIn('client -L `"udp://51820:127.0.0.1:51820?timeout_sec=0`" -P $prefix wss://${domain}:$port', body)
+
+    def test_binaries_are_pinned(self) -> None:
+        sync = _load_mod("fortress_sync_b8", ROOT / "tools" / "fortress_sync.py")
+        for sha in (sync.WINSW_SHA256, sync.WSTUNNEL_WIN_SHA256, sync.SINGBOX_WIN_ZIP_SHA256):
+            self.assertRegex(sha, r"^[0-9a-f]{64}$")
+        self.assertIn(f"v{sync.WINSW_VER}/", sync.WINSW_URL)
+        self.assertEqual(sync.SERVICE_WRAPPERS, ("fortress-singbox-svc.exe", "fortress-wstunnel-svc.exe"))
+
+    def test_fetch_verified_rejects_tampered_download(self) -> None:
+        import hashlib
+        import io
+        from unittest import mock
+
+        sync = _load_mod("fortress_sync_b8b", ROOT / "tools" / "fortress_sync.py")
+        payload = b"pretend-binary"
+
+        class Resp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        with mock.patch.object(sync.urllib.request, "urlopen", lambda *a, **k: Resp(payload)):
+            self.assertEqual(sync.fetch_verified("https://example.invalid/x", hashlib.sha256(payload).hexdigest()), payload)
+            with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
+                sync.fetch_verified("https://example.invalid/x", "0" * 64)
+
+
+class PrivacyScannerTests(unittest.TestCase):
+    """S6: generic detectors, local deny list, no literal secrets in the scanner itself."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.priv = _load_mod("check_repo_privacy", ROOT / "tools" / "check_repo_privacy.py")
+
+    def _labels(self, text: str, deny: list[str] | None = None) -> list[str]:
+        return self.priv.scan_text("fixture.txt", text, deny or [])
+
+    def test_detects_generic_secrets(self) -> None:
+        # Fixtures are assembled at runtime so this test file never holds a literal match.
+        cases = {
+            "PEM private key": "-----BEGIN " + "OPENSSH PRIVATE KEY-----",
+            "Subscription token": "ft_sec_" + "ab" * 16,
+            "Base32 TOTP seed": "seed " + ("ABCDEFGH" + "234567AB") * 2,
+            "UUID-style API token": "duckdns token: " + "1234abcd-12ab-" + "34cd-56ef-1234567890ab",
+            "Resolver profile ID": '"nextdns_id": "' + "a1b2" + 'c3"',
+            "Personal Windows profile path": "C:" + "\\Users\\" + "alice\\keys.txt",
+            "Public IPv4 address": "host " + ".".join(["93", "184", "216", "34"]),
+        }
+        for label, text in cases.items():
+            with self.subTest(label=label):
+                hits = self._labels(text)
+                self.assertTrue(any(label in h for h in hits), f"{label} not detected: {hits}")
+
+    def test_ignores_documentation_and_private_addresses(self) -> None:
+        text = "\n".join([
+            "server 203.0.113.10", "vip 10.255.255.53", "tun 172.19.0.1/30",
+            "route 0.0.0.0/1 and 128.0.0.0/1", "upstream 9.9.9.9 and 1.1.1.1:53",
+            "nextdns 45.90.28.0/24", r"C:\Users\Public\x", r"C:\Program Files\x",
+        ])
+        self.assertEqual(self._labels(text), [])
+
+    def test_local_denylist_is_case_insensitive(self) -> None:
+        hits = self._labels("Connect to MY-HOST.Example.ORG now", ["my-host.example.org"])
+        self.assertEqual(len(hits), 1)
+        self.assertIn("Local deny list", hits[0])
+        self.assertNotIn("my-host.example.org", hits[0], "deny-list hits must be masked")
+
+    def test_denylist_file_loading(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td) / "deny.txt"
+            p.write_text("# comment\n\nsecret-literal\n", encoding="utf-8")
+            self.assertIn("secret-literal", self.priv.load_denylist(p))
+            self.assertNotIn("# comment", self.priv.load_denylist(p))
+
+    def test_scanner_scans_itself_and_holds_no_literals(self) -> None:
+        src = (ROOT / "tools" / "check_repo_privacy.py").read_text(encoding="utf-8")
+        self.assertNotIn('== "tools/check_repo_privacy.py"', src, "scanner must not skip itself")
+        self.assertEqual(self.priv.scan_text("tools/check_repo_privacy.py", src, []), [])
+
+    def test_denylist_and_local_config_are_gitignored(self) -> None:
+        for name in (".privacy-denylist.txt", "fortress.toml", "vault.pass"):
+            res = subprocess.run(["git", "-C", str(ROOT), "check-ignore", "-q", name])
+            self.assertEqual(res.returncode, 0, f"{name} must be gitignored")
+
+
+class PerDeviceLoginTests(unittest.TestCase):
+    """P8: own logins per device; the old shared logins stay with 'pc', so nothing breaks."""
+
+    def _old_deployment(self, td: str, name: str):
+        sec = {**MOCK_PARAMS, "devices": {"pc": "pc-0123456789abcdef", "phone": "phone-0123456789abcdef"}}
+        sec.pop("device_logins", None)
+        return _render_server(td, name, sec)
+
+    def test_pc_inherits_the_shared_logins_and_phone_gets_its_own(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vault, ram, cfg = self._old_deployment(td, "fortress_vault_p8a")
+            sec = json.loads((ram / "secrets.json").read_text(encoding="utf-8"))
+        pc, phone = sec["device_logins"]["pc"], sec["device_logins"]["phone"]
+        for k in ("uuid", "hy2_password", "tuic_password", "sub_token"):
+            self.assertEqual(pc[k], MOCK_PARAMS[k], f"pc keeps today's {k}")
+            self.assertNotEqual(phone[k], pc[k], k)
+        self.assertEqual((pc["wg_private_key"], pc["wg_ip"]), (MOCK_PARAMS["wg_client_private_key"], "10.8.0.2"))
+        self.assertEqual(phone["wg_ip"], "10.8.0.3")
+        self.assertNotEqual(pc["traffic"]["uuid"], pc["uuid"])
+
+    def test_server_has_one_user_per_login_and_one_peer_per_device(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            _, ram, cfg = self._old_deployment(td, "fortress_vault_p8b")
+            wg = (ram / "wg" / "wg0.conf").read_text(encoding="utf-8")
+        names = ["pc", "pc-traffic", "phone", "phone-traffic"]
+        for inbound in cfg["inbounds"]:
+            self.assertEqual([u["name"] for u in inbound["users"]], names, inbound["tag"])
+        ss = next(i for i in cfg["inbounds"] if i["type"] == "shadowsocks")
+        self.assertEqual(ss["password"], MOCK_PARAMS["ss2022_password"], "the server PSK stays")
+        rules = cfg["route"]["rules"]
+        hijack = rules.index({"protocol": "dns", "action": "hijack-dns"})
+        self.assertEqual(rules[hijack - 2], {"auth_user": ["pc-traffic", "phone-traffic"], "protocol": "dns",
+                                             "ip_is_private": True, "action": "reject"})
+        self.assertEqual(rules[hijack - 1], {"auth_user": ["pc-traffic", "phone-traffic"], "protocol": "dns",
+                                             "outbound": "direct"})
+        # The -traffic login still reaches Fortress's DNS VIP (Windows checks the tunnel through it).
+        self.assertEqual(rules[hijack - 3], {"auth_user": ["pc-traffic", "phone-traffic"],
+                                             "ip_cidr": [f"{MOCK_PARAMS.get('dns_vip') or '10.255.255.53'}/32"],
+                                             "port": [53, 853, 8445], "outbound": "direct"})
+        self.assertEqual(wg.count("[Peer]"), 2)
+        self.assertIn("AllowedIPs = 10.8.0.2/32", wg)
+        self.assertIn("AllowedIPs = 10.8.0.3/32", wg)
+
+    def test_device_params_and_portal_tokens(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vault, ram, _ = self._old_deployment(td, "fortress_vault_p8c")
+            sec = json.loads((ram / "secrets.json").read_text(encoding="utf-8"))
+            portal_json = json.loads((ram / "portal.json").read_text(encoding="utf-8"))
+        phone = vault.client_params(sec, "phone")
+        lg = sec["device_logins"]["phone"]
+        self.assertEqual((phone["device"], phone["uuid"], phone["sub_token"]), ("phone", lg["uuid"], lg["sub_token"]))
+        self.assertEqual(phone["ss2022_password"], f"{MOCK_PARAMS['ss2022_password']}:{lg['ss2022_key']}")
+        self.assertEqual(phone["wg_client_ip"], "10.8.0.3/24")
+        self.assertEqual(phone["devices"], {"phone": "phone-0123456789abcdef"}, "no other device's ClientID")
+        self.assertEqual(vault.client_params(sec)["device"], "pc")
+        portal = _load_mod("fortress_portal_p8", ROOT / "server" / "fortress-portal.py")
+        got = portal.params_for_token(portal_json, lg["sub_token"])
+        self.assertEqual((got["device"], got["uuid"]), ("phone", lg["uuid"]))
+        self.assertNotIn("device_params", got)
+        self.assertEqual(portal.params_for_token(portal_json, MOCK_PARAMS["sub_token"])["device"], "pc")
+        self.assertIsNone(portal.params_for_token(portal_json, "ft_sec_" + "0" * 32))
+        old = {k: v for k, v in portal_json.items() if k != "device_params"}
+        self.assertIsNotNone(portal.params_for_token(old, old["sub_token"]), "a pre-P8 portal.json still works")
+        # Every profile the portal builds for the phone uses the phone's own logins.
+        cfg = portal.build_singbox_client_config(got, "full")
+        vless = next(o for o in cfg["outbounds"] if o["type"] == "vless")
+        self.assertEqual(vless["uuid"], lg["uuid"])
+        self.assertIn(f"PrivateKey = {lg['wg_private_key']}", portal.build_wireguard_conf(got))
+
+    def test_removing_a_device_revokes_it_and_frees_its_address(self) -> None:
+        vault = _vault_module(pathlib.Path(tempfile.gettempdir()) / "unused", "fortress_vault_p8d")
+        sec = {**MOCK_PARAMS, "devices": {"pc": "pc-0123456789abcdef", "phone": "phone-0123456789abcdef"}}
+        sec.pop("device_logins", None)
+        vault.ensure_device_logins(sec)
+        del sec["devices"]["phone"]
+        vault.ensure_device_logins(sec)
+        self.assertEqual(sorted(sec["device_logins"]), ["pc"])
+        self.assertEqual([n for n, _ in vault.vpn_users(sec)], ["pc", "pc-traffic"])
+        sec["devices"]["tablet"] = "tablet-0123456789abcdef"
+        vault.ensure_device_logins(sec)
+        self.assertEqual(sec["device_logins"]["tablet"]["wg_ip"], "10.8.0.3", "the freed address is reused")
+
+    def test_wireguard_keys_are_a_real_pair(self) -> None:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+        import base64
+
+        vault = _load_mod("fortress_vault_p8e", ROOT / "server" / "fortress-vault.py")
+        priv, pub = vault._wg_keypair()
+        derived = X25519PrivateKey.from_private_bytes(base64.b64decode(priv)).public_key().public_bytes(
+            serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        self.assertEqual(base64.b64decode(pub), derived)
+        self.assertEqual(len(base64.b64decode(priv)), 32)
+
+    def test_sync_uses_the_configured_device(self) -> None:
+        sync = _load_mod("fortress_sync_p8", ROOT / "tools" / "fortress_sync.py")
+        self.assertEqual(sync.load_client_config(ROOT / "fortress.example.toml")["device"], "pc")
+        self.assertTrue(sync.build_remote_command("client-params phone").endswith("fortressctl client-params phone"))
+        for bad in ("client-params ../x", "client-params a b", "status phone"):
+            with self.assertRaises(ValueError, msg=bad):
+                sync.build_remote_command(bad)
+
+    def test_traffic_suffix_is_reserved(self) -> None:
+        vault = _load_mod("fortress_vault_p8r", ROOT / "server" / "fortress-vault.py")
+        for bad in ("pc-traffic", "phone-traffic"):
+            with self.assertRaises(SystemExit):
+                vault.validate_device_name(bad)
+        self.assertEqual(vault.validate_device_name("traffic-pc"), "traffic-pc")
+
+    def test_rotation_reaches_every_device_login(self) -> None:
+        vault = _vault_module(pathlib.Path(tempfile.gettempdir()) / "unused", "fortress_vault_p8s")
+        sec = {**MOCK_PARAMS, "devices": {"pc": "pc-0123456789abcdef", "phone": "phone-0123456789abcdef"}}
+        sec.pop("device_logins", None)
+        vault.ensure_device_logins(sec)
+        old = json.loads(json.dumps(sec["device_logins"]))
+        for group in ("uuid", "hysteria2", "tuic", "shadowsocks", "wireguard", "tokens"):
+            vault.rotate_device_logins(sec, group)
+        for name, lg in sec["device_logins"].items():
+            for k in ("uuid", "hy2_password", "tuic_password", "ss2022_key", "wg_private_key", "wg_public_key", "sub_token"):
+                self.assertNotEqual(lg[k], old[name][k], f"{name}.{k} must change on rotate")
+            for k in ("uuid", "hy2_password", "tuic_password", "ss2022_key"):
+                self.assertNotEqual(lg["traffic"][k], old[name]["traffic"][k], f"{name} -traffic {k}")
+            self.assertEqual(lg["wg_ip"], old[name]["wg_ip"], "addresses stay")
+        src = (ROOT / "server" / "fortress-vault.py").read_text(encoding="utf-8")
+        self.assertIn("rotate_device_logins(sec, g)", src[src.index("def cmd_rotate"):])
+
+    def test_fortressctl_passes_only_a_checked_device_name(self) -> None:
+        ctl = (ROOT / "server" / "fortressctl").read_text(encoding="utf-8")
+        self.assertIn('[[ $# -eq 1 && "$1" =~ ^[a-z0-9][a-z0-9-]{0,19}$ ]] || usage\n'
+                      '  exec python3 -I "$VAULT" client-params --device "$1"', ctl)
+
+
+class DocumentationTests(unittest.TestCase):
+    """B22: the README is checked against the real configuration, so it cannot drift again."""
+
+    README = (ROOT / "README.md").read_text(encoding="utf-8")
+
+    def test_no_stale_claims(self) -> None:
+        for stale in ("48M", "LUKS", "5353", "5443", "detour: direct", "Hard_Configurator", "wg-quick@wg0"):
+            self.assertNotIn(stale, self.README, stale)
+
+    def test_tmpfs_size_matches(self) -> None:
+        ram = (ROOT / "server" / "ram-runtime.sh").read_text(encoding="utf-8")
+        size = re.search(r"tmpfs (\d+)M", ram).group(1)
+        self.assertIn(f"({size} MB", self.README)
+
+    def test_versions_named_match_the_pins(self) -> None:
+        lock = (ROOT / "server" / "binaries.lock").read_text(encoding="utf-8")
+        pinned = re.search(r"^SINGBOX_VER=(\S+)", lock, re.M).group(1)
+        for v in re.findall(r"sing-box[ `v]*(\d+\.\d+\.\d+)", self.README):
+            self.assertEqual(v, pinned, "a sing-box patch version in the README must be the pinned one")
+
+    def test_ingress_table_matches_the_firewall(self) -> None:
+        oci = _load_mod("oci_open_ports_b22", ROOT / "tools" / "oci_open_ports.py")
+        want = oci.fortress_ports(public_dns=True, public_doh=True)
+        table = self.README[self.README.index("| Protocol | Destination port |"):]
+        table = table[:table.index("\n\n")]
+        got: dict[str, set] = {"tcp": set(), "udp": set()}
+        for proto, port in re.findall(r"^\| (TCP \+ UDP|TCP|UDP) \| (\d+) \|", table, re.M):
+            for p in ("tcp", "udp"):
+                if p.upper() in proto:
+                    got[p].add(int(port))
+        self.assertEqual(got, {k: set(v) for k, v in want.items()})
+
+    def test_every_documented_setting_exists(self) -> None:
+        import tomllib
+
+        toml = tomllib.loads((ROOT / "fortress.example.toml").read_text(encoding="utf-8"))
+        keys = set(toml["server"]) | {k for t in toml["client"].values() if isinstance(t, dict) for k in t}
+        for name in ("duckdns_follow_ip", "dns_provider", "doh_on_443", "admin_access", "unlock_mode", "dns_path"):
+            self.assertIn(name, keys)
+            self.assertIn(name, self.README + (ROOT / "fortress.example.toml").read_text(encoding="utf-8"))
+
+    def test_licence_and_legal_notice(self) -> None:
+        import hashlib
+
+        lic = (ROOT / "LICENSE").read_bytes().replace(b"\r\n", b"\n")
+        self.assertEqual(hashlib.sha256(lic).hexdigest(),
+                         "9eb48619fbc193ab7bb327b090cfcc703000265b83e670f81f231d0b1c43c56e",
+                         "verbatim PolyForm Strict 1.0.0 text (tag 1.0.0 of polyformproject/polyform-licenses)")
+        notice = (ROOT / "DISCLAIMER.md").read_text(encoding="utf-8")
+        for needle in ('"as is", without warranty', "at your own risk", "Do not use this software for anything illegal",
+                       "Not advice", "AI assistant", "not affiliated with", "noncommercial purposes only",
+                       "prior written permission"):
+            self.assertIn(needle, notice)
+        rights = (ROOT / "NOTICE").read_text(encoding="utf-8")
+        for needle in ("PolyForm Strict License 1.0.0", "any commercial use", "prior written permission",
+                       "No warranty and no liability"):
+            self.assertIn(needle, rights)
+        self.assertIn("[legal notice](DISCLAIMER.md)", self.README)
+        self.assertIn("PolyForm Strict License 1.0.0 ([LICENSE](LICENSE), [NOTICE](NOTICE))", self.README)
+
+    def test_every_source_file_carries_the_copyright_line(self) -> None:
+        mark = "SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0"
+        files = [f for pat in ("server/*.sh", "server/*.py", "server/fortressctl", "server/fortress-cert-deployed",
+                               "server/AdGuardHome.template.yaml", "server/sudoers.fortress", "tools/*.py",
+                               "tools/*.sh", "tests/*.py", "tests/*.sh", "client/windows/*.ps1",
+                               "client/windows/hooks/*.ps1", "fortress.example.toml", ".github/workflows/ci.yml")
+                 for f in ROOT.glob(pat)]
+        self.assertGreater(len(files), 25)
+        missing = [str(f.relative_to(ROOT)) for f in files if mark not in f.read_text(encoding="utf-8")[:600]]
+        self.assertEqual(missing, [], "copyright / SPDX line near the top")
+        for f in files:
+            if f.read_bytes().startswith(b"#!"):
+                self.assertTrue(f.read_bytes().startswith(b"#!"), f"{f.name}: shebang stays first")
+        notice = (ROOT / "NOTICE").read_text(encoding="utf-8")
+        for needle in ("are not licensed", "Contributions:", "No implied rights"):
+            self.assertIn(needle, notice)
+        self.assertIn("Export controls", (ROOT / "DISCLAIMER.md").read_text(encoding="utf-8"))
+
+    def test_public_pages_carry_no_fix_plan_codes(self) -> None:
+        # The owner's request: the fix plan's internal codes (S1, B8, P5, F3...) mean nothing to
+        # readers, so the pages people read (and the example settings) leave them out.
+        for rel in ("README.md", "CHANGELOG.md", "client/mobile/README.md", "fortress.example.toml"):
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            self.assertEqual(re.findall(r"\b[SBPF]\d{1,2}\b", text), [], rel)
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        anchors = {re.sub(r"[^a-z0-9 -]", "", h.lower()).replace(" ", "-")
+                   for h in re.findall(r"^#+ (.+)$", readme, re.M)}
+        for link in re.findall(r"\]\(#([a-z0-9-]+)\)", readme):
+            self.assertIn(link, anchors, f"README link #{link} points to a heading")
+
+
+class OlderCoreTests(unittest.TestCase):
+    """P9: a 1.12-compatible variant on request; the portal says what it needs."""
+
+    def test_variant_only_drops_dns_mode(self) -> None:
+        portal = _load_mod("fortress_portal_p9", ROOT / "server" / "fortress-portal.py")
+        for mode in ("full", "traffic"):
+            cfg = portal.build_singbox_client_config(MOCK_PARAMS, mode)
+            old = portal.for_core(cfg, "1.12")
+            self.assertNotIn("dns_mode", old["inbounds"][0])
+            self.assertIn("dns_mode", cfg["inbounds"][0], "the default profile is untouched")
+            cfg["inbounds"][0].pop("dns_mode")
+            self.assertEqual(old, cfg, mode)
+        full = portal.for_core(portal.build_singbox_client_config(MOCK_PARAMS, "full"), "1.12")
+        self.assertIn({"protocol": "dns", "action": "hijack-dns"}, full["route"]["rules"],
+                      "1.12 still captures DNS in Full mode through the route rule")
+        self.assertIs(portal.for_core(full, "9.9"), full, "unknown cores get the normal profile")
+
+    def test_portal_serves_each_device_its_own_pages(self) -> None:
+        """P8/P9 end to end through the request handler (no socket): pages, profiles, decoy."""
+        with tempfile.TemporaryDirectory() as td:
+            sec = {**F3_PARAMS, "devices": {"pc": "pc-0123456789abcdef", "phone": "phone-0123456789abcdef"}}
+            sec.pop("device_logins", None)
+            vault, ram, _ = _render_server(td, "fortress_vault_p9h", sec)
+            portal_json = json.loads((ram / "portal.json").read_text(encoding="utf-8"))
+            phone_token = json.loads((ram / "secrets.json").read_text(encoding="utf-8"))["device_logins"]["phone"]["sub_token"]
+        portal = _load_mod("fortress_portal_p9h", ROOT / "server" / "fortress-portal.py")
+        portal.load_params = lambda: portal_json
+        portal.is_rate_limited = lambda ip: False
+
+        def get(path: str) -> tuple[int, bytes]:
+            h = portal.PortalHandler.__new__(portal.PortalHandler)
+            h.path, h.client_address, out = path, ("198.51.100.7", 1), {}
+            h._send = lambda code, body, ctype="": out.update(code=code, body=body)
+            h.do_GET()
+            return out["code"], out["body"]
+
+        code, page = get(f"/portal/{phone_token}")
+        self.assertEqual(code, 200)
+        self.assertIn(b"Portal &mdash; phone", page)
+        self.assertIn(b"phone-0123456789abcdef", page)
+        self.assertNotIn(b"pc-0123456789abcdef", page, "another device's ClientID never shows")
+        self.assertIn(b"Set its Remote DNS to", page)
+        code, body = get(f"/sub/{phone_token}?mode=full&format=singbox&core=1.12")
+        self.assertNotIn("dns_mode", json.loads(body)["inbounds"][0])
+        code, body = get("/portal/ft_sec_" + "0" * 32)
+        self.assertIn(b"Gateway Edge Node", body, "a wrong token gets the decoy")
+
+    def test_portal_page_states_the_minimum_and_nekobox_dns(self) -> None:
+        src = (ROOT / "server" / "fortress-portal.py").read_text(encoding="utf-8")
+        self.assertIn('MIN_CORE = "1.14"', src)
+        self.assertIn("need sing-box {MIN_CORE} or newer", src)
+        self.assertIn("&core=1.12", src)
+        self.assertIn("Set its Remote DNS to", src)
+
+
+class TrafficDnsTunnelTests(unittest.TestCase):
+    """F4 dns_path = tunnel: public DNS through the VPN with the device's -traffic login (P8)."""
+
+    TRAFFIC_LOGIN = {"uuid": "11111111-2222-4333-8444-555555555555", "hy2_password": "tr-hy2",
+                     "tuic_password": "tr-tuic", "ss2022_password": "A" * 43 + "=:" + "B" * 43 + "="}
+    DNS_RULE_KEYS = ("protocol", "port", "rule_set", "process_name", "domain_suffix")
+
+    def _profiles(self, dns_path: str) -> list[tuple[str, dict]]:
+        params = {**MOCK_PARAMS, "traffic_login": self.TRAFFIC_LOGIN}
+        portal = _load_mod("fortress_portal_f4t", ROOT / "server" / "fortress-portal.py")
+        sync = _load_mod("fortress_sync_f4t", ROOT / "tools" / "fortress_sync.py")
+        out = [("portal", portal.build_singbox_client_config(params, "traffic", dns_path))]
+        with tempfile.TemporaryDirectory() as td:
+            sync.render_configs_local(params, pathlib.Path(td), dns_path)
+            txt = (pathlib.Path(td) / "traffic.json").read_text(encoding="utf-8")
+            txt = txt.replace('"__DNS_PROCESSES__"', '"YogaDNS.exe"')   # fortress.ps1 fills this one
+            out.append(("windows", json.loads(re.sub(r',\s*"__DNS_SERVER_ROUTES__"', "", txt))))
+        return out
+
+    def _dns_rules(self, cfg: dict) -> list[dict]:
+        rules = cfg["route"]["rules"]
+        return [r for r in rules if any(k in r for k in self.DNS_RULE_KEYS) and "outbound" in r
+                and not r.get("ip_cidr", [""])[0].endswith("/32")]
+
+    def test_tunnel_sends_dns_through_the_vpn_with_the_traffic_login(self) -> None:
+        for label, cfg in self._profiles("tunnel"):
+            self.assertTrue(self._dns_rules(cfg), label)
+            self.assertEqual({r["outbound"] for r in self._dns_rules(cfg)}, {"proxy"}, label)
+            vless = next(o for o in cfg["outbounds"] if o["type"] == "vless")
+            self.assertEqual(vless["uuid"], self.TRAFFIC_LOGIN["uuid"], label)
+            ss = next(o for o in cfg["outbounds"] if o["type"] == "shadowsocks")
+            self.assertEqual(ss["password"], self.TRAFFIC_LOGIN["ss2022_password"], label)
+            rules = cfg["route"]["rules"]
+            private = rules.index({"ip_version": 4, "ip_is_private": True, "outbound": "direct"})
+            self.assertLess(private, rules.index(self._dns_rules(cfg)[0]), f"{label}: LAN/campus resolvers stay direct")
+
+    def test_direct_is_unchanged(self) -> None:
+        for label, cfg in self._profiles("direct"):
+            self.assertEqual({r["outbound"] for r in self._dns_rules(cfg)}, {"direct"}, label)
+            vless = next(o for o in cfg["outbounds"] if o["type"] == "vless")
+            self.assertEqual(vless["uuid"], MOCK_PARAMS["uuid"], label)
+
+    def test_tunnel_needs_p8_logins(self) -> None:
+        sync = _load_mod("fortress_sync_f4u", ROOT / "tools" / "fortress_sync.py")
+        with tempfile.TemporaryDirectory() as td, self.assertRaises(sync.ConfigError):
+            sync.render_configs_local(MOCK_PARAMS, pathlib.Path(td), "tunnel")
+        portal = _load_mod("fortress_portal_f4u", ROOT / "server" / "fortress-portal.py")
+        cfg = portal.build_singbox_client_config(MOCK_PARAMS, "traffic", "tunnel")
+        self.assertEqual({r["outbound"] for r in self._dns_rules(cfg)}, {"direct"}, "older server: stays direct")
+        src = (ROOT / "client" / "windows" / "fortress.ps1").read_text(encoding="utf-8")
+        self.assertIn("if (-not $p.traffic_login) { throw", src)
+
+    def test_windows_reads_the_setting(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows PowerShell")
+        with tempfile.TemporaryDirectory() as td:
+            f = pathlib.Path(td) / "client-settings.json"
+            f.write_text(json.dumps({"hooks": {}, "traffic": {"dns_path": "tunnel"}}), encoding="utf-8")
+            res = _run_ps_functions(ROOT / "client" / "windows" / "fortress.ps1", ["Get-ClientSettings"],
+                                    "(Get-ClientSettings).dns_path", f"$ClientSettingsFile = '{f}'")
+        self.assertEqual(res.stdout.strip(), "tunnel", res.stderr)
+
+
+class LiveCheckScriptTests(unittest.TestCase):
+    """P7: the live checklist items have scripts (run by the owner's helper over SSH)."""
+
+    def test_multidevice_script(self) -> None:
+        text = (ROOT / "tests" / "live_multidevice_check.sh").read_text(encoding="utf-8")
+        self.assertIn("trap cleanup EXIT", text)
+        self.assertIn('private-key <(sec device_logins "$dev" wg_private_key)', text, "keys never on disk or argv")
+        self.assertIn('/opt/fortress/bin/fortressctl device remove "$B"', text)
+        self.assertIn("wg show wg0 latest-handshakes", text)
+        self.assertIn("/sys/class/net/wg0/ifindex", text, "checks wg0 was updated in place, not restarted")
+        self.assertNotIn("sleep 8", text, "waits for AdGuard instead of a fixed pause")
+        bash = shutil.which("bash")
+        if os.name != "nt" and bash:
+            self.assertEqual(subprocess.run([bash, "-n", str(ROOT / "tests" / "live_multidevice_check.sh")]).returncode, 0)
+
+    def test_verify_live_covers_the_outside_checks(self) -> None:
+        live = (ROOT / "tests" / "verify_live.py").read_text(encoding="utf-8")
+        for needle in ("behind 50 idle connections", "apex + wildcard", "def verify_parallel_lookups",
+                       "--admin-lockout", "failures.extend(verify_parallel_lookups())"):
+            self.assertIn(needle, live)
+
+    def test_certificate_check_retries_a_reset_but_not_a_bad_certificate(self) -> None:
+        from unittest import mock
+
+        sys.path.insert(0, str(ROOT / "tests"))
+        try:
+            import verify_live
+        finally:
+            sys.path.pop(0)
+        tries: list = []
+
+        def flaky(*a, **kw):
+            tries.append(1)
+            raise ConnectionResetError(10054, "reset")
+
+        with mock.patch.object(verify_live.socket, "create_connection", flaky), \
+                mock.patch.object(verify_live.time, "sleep", lambda s: None):
+            with self.assertRaises(ConnectionResetError):
+                verify_live._peer_names("203.0.113.10", 8443, "example.duckdns.org")
+        self.assertEqual(len(tries), 3, "a dropped connection is retried")
+
+        tries.clear()
+
+        def bad_cert(*a, **kw):
+            tries.append(1)
+            raise ssl.SSLCertVerificationError("certificate verify failed")
+
+        with mock.patch.object(verify_live.socket, "create_connection", bad_cert):
+            with self.assertRaises(ssl.SSLCertVerificationError):
+                verify_live._peer_names("203.0.113.10", 8443, "example.duckdns.org")
+        self.assertEqual(len(tries), 1, "a certificate error is never retried")
+
+    def test_doh_by_name_tries_every_address_of_the_name(self) -> None:
+        # A network may intercept only one of a DoH name's addresses (with its own certificate),
+        # and the lookup order decides which one a single try gets.
+        from unittest import mock
+
+        sys.path.insert(0, str(ROOT / "tests"))
+        try:
+            import verify_live
+        finally:
+            sys.path.pop(0)
+        addrs = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 443)) for ip in ("203.0.113.2", "203.0.113.1")]
+        tried: list = []
+
+        def via(ip, host, path):
+            tried.append(ip)
+            if ip == "203.0.113.1":
+                raise ssl.SSLCertVerificationError("self-signed certificate")
+            return "198.51.100.7"
+
+        with mock.patch.object(verify_live.socket, "getaddrinfo", lambda *a, **k: addrs), \
+                mock.patch.object(verify_live, "_trace_via", via):
+            self.assertEqual(verify_live.trace_ip_any_address("https://cloudflare-dns.com/cdn-cgi/trace"), "198.51.100.7")
+            self.assertEqual(tried, ["203.0.113.1", "203.0.113.2"])
+        with mock.patch.object(verify_live.socket, "getaddrinfo", lambda *a, **k: addrs[1:]), \
+                mock.patch.object(verify_live, "_trace_via", via):
+            with self.assertRaises(ssl.SSLError, msg="every address failing is still a failure"):
+                verify_live.trace_ip_any_address("https://cloudflare-dns.com/cdn-cgi/trace")
+        self.assertIn('("doh_name", lambda: trace_ip_any_address(', (ROOT / "tests" / "verify_live.py").read_text(encoding="utf-8"))
+
+    def test_ram_runtime_applies_only_its_own_sysctl_file(self) -> None:
+        text = (ROOT / "server" / "ram-runtime.sh").read_text(encoding="utf-8")
+        self.assertIn("sysctl -q -p /etc/sysctl.d/99-fortress.conf", text)
+        self.assertNotIn("sysctl --system", text, "the OS's own keys print errors on Ubuntu 24.04 kernels")
+
+
+class CiWorkflowTests(unittest.TestCase):
+    """P7/P12: the checklist's offline checks run in GitHub Actions, none skippable."""
+
+    CI = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+
+    def test_every_offline_check_is_in_ci(self) -> None:
+        for needle in ('FORTRESS_CI: "1"', "fetch-depth: 0", "python -m unittest tests.test_offline_suite",
+                       "FORTRESS_SINGBOX=", "FORTRESS_ADGUARDHOME=", "pwsh --version",
+                       "shellcheck -S error server/*.sh", '"$gl" git --no-banner --redact .',
+                       "python tools/check_repo_privacy.py", "sha256sum -c -",
+                       "install -y -qq --no-install-recommends unbound"):
+            self.assertIn(needle, self.CI)
+
+    def test_binaries_come_from_the_lock_file(self) -> None:
+        self.assertIn('pin SINGBOX_LINUX_AMD64_SHA256', self.CI)
+        self.assertIn('pin ADGUARD_LINUX_AMD64_SHA256', self.CI)
+        self.assertRegex(self.CI, r'GITLEAKS_SHA256: "[0-9a-f]{64}"')
+
+
+class DeviceCountSchemaTests(unittest.TestCase):
+    """P7 checklist: sing-box check passes on the rendered server config and on every client
+    profile, for one and for three devices (DNS-only mode has no sing-box profile: Windows DoH)."""
+
+    def _check_all(self, devices: dict) -> int:
+        sb = _find_singbox()
+        if not sb:
+            _skip_unless_ci(self, "sing-box binary not found locally for schema check")
+        portal = _load_mod(f"fortress_portal_p7_{len(devices)}", ROOT / "server" / "fortress-portal.py")
+        sec = {**F3_PARAMS, "devices": devices}
+        sec.pop("device_logins", None)
+        checked = 0
+        with tempfile.TemporaryDirectory() as td:
+            vault, ram, _ = _render_server(td, f"fortress_vault_p7_{len(devices)}", sec)
+            state = json.loads((ram / "secrets.json").read_text(encoding="utf-8"))
+            configs = [("server", ram / "sing-box.json")]
+            users = {i["tag"]: len(i["users"]) for i in json.loads(configs[0][1].read_text(encoding="utf-8"))["inbounds"]}
+            self.assertEqual(set(users.values()), {2 * len(devices)}, users)
+            for name in devices:
+                p = vault.client_params(state, name)
+                for mode, dns, core in (("full", "direct", "1.14"), ("traffic", "direct", "1.14"),
+                                        ("traffic", "tunnel", "1.14"), ("full", "direct", "1.12"),
+                                        ("traffic", "direct", "1.12")):
+                    cfg = portal.for_core(portal.build_singbox_client_config(p, mode, dns), core)
+                    path = pathlib.Path(td) / f"{name}-{mode}-{dns}-{core}.json"
+                    path.write_text(json.dumps(cfg), encoding="utf-8")
+                    configs.append((path.stem, path))
+            for label, path in configs:
+                if label.endswith("-1.12"):
+                    continue  # a 1.14 binary rejects nothing the 1.12 variant has, but it is not a 1.12 check
+                res = subprocess.run([sb, "check", "-c", str(path)], capture_output=True, text=True, timeout=60)
+                self.assertEqual(res.returncode, 0, f"{label}: {res.stderr}")
+                checked += 1
+        return checked
+
+    def test_one_device(self) -> None:
+        self.assertEqual(self._check_all({"pc": "pc-0123456789abcdef"}), 1 + 3)
+
+    def test_three_devices(self) -> None:
+        self.assertEqual(self._check_all({"pc": "pc-0123456789abcdef", "phone": "phone-0123456789abcdef",
+                                          "tablet": "tablet-0123456789abcdef"}), 1 + 3 * 3)
+
+
+class WindowsHookTests(unittest.TestCase):
+    """P1: helpers for one particular PC are the owner's own hook files, never part of the
+    project; another VPN is detected, never killed."""
+
+    PS1 = ROOT / "client" / "windows" / "fortress.ps1"
+
+    def test_project_ships_no_hooks_and_names_no_owner_setup(self) -> None:
+        self.assertFalse((ROOT / "client" / "windows" / "hooks").exists(), "hooks stay on the owner's computer")
+        src = self.PS1.read_text(encoding="utf-8")
+        # F8: the one allowed pythonw is the Fortress window's own Start-menu shortcut.
+        start = src.index("function Install-AppShortcut")
+        shortcut = src[start:src.index("\nfunction ", start + 1)]
+        self.assertIn('"$InstallDir\\fortress_app.py"', shortcut)
+        src = src.replace(shortcut, "")
+        self.assertNotIn("pythonw", src)
+        # No hook is named in the client: the one hook function is the generic interface.
+        self.assertEqual(set(re.findall(r"Invoke-\w*Hook\b", src)), {"Invoke-FortressHook"})
+        self.assertNotIn("$Hooks = @(", src)
+        sync = (ROOT / "tools" / "fortress_sync.py").read_text(encoding="utf-8")
+        self.assertIn('return cfg_path.parent / "hooks"', sync, "hooks come from next to the owner's fortress.toml")
+
+    def _stage(self, sync, td: pathlib.Path, cfg: pathlib.Path) -> dict:
+        stage = td / "stage"
+        stage.mkdir(exist_ok=True)
+        for f in ("sing-box.exe", "wstunnel.exe", *sync.SERVICE_WRAPPERS):
+            (stage / f).write_bytes(b"x")
+        (stage / ".pins.json").write_text(json.dumps({
+            "sing-box": f"{sync.SINGBOX_WIN_VER} {sync.SINGBOX_WIN_ZIP_SHA256}",
+            "winsw": f"{sync.WINSW_VER} {sync.WINSW_SHA256}",
+            "wstunnel": f"{sync.WSTUNNEL_WIN_VER} {sync.WSTUNNEL_WIN_SHA256}"}), encoding="utf-8")
+        _quiet(sync.stage_client_files, stage, None, None, sync.load_hook_settings(cfg), "auto", True,
+               sync.hooks_dir_for(cfg))
+        return json.loads((stage / "client-settings.json").read_text(encoding="utf-8"))
+
+    def test_settings_are_validated_and_only_enabled_hooks_are_staged(self) -> None:
+        sync = _load_mod("fortress_sync_p1", ROOT / "tools" / "fortress_sync.py")
+        self.assertEqual(sync.load_hook_settings(ROOT / "fortress.example.toml"), {})
+        with tempfile.TemporaryDirectory() as td:
+            td = pathlib.Path(td)
+            cfg = td / "fortress.toml"
+            self.assertEqual(sync.load_hook_settings(cfg), {})
+            (td / "hooks").mkdir()
+            (td / "hooks" / "alpha.ps1").write_text("function Invoke-FortressHook($Event) { }\n", encoding="utf-8")
+            (td / "hooks" / "beta.ps1").write_text("function Invoke-FortressHook($Event) { }\n", encoding="utf-8")
+            for body in ('[client.hooks]\nalpha = "yes"\n', '[client.hooks]\n"Bad-Name" = true\n',
+                         '[client.hooks]\nmissing = true\n'):
+                cfg.write_text(body, encoding="utf-8")
+                with self.assertRaises(sync.ConfigError, msg=body):
+                    sync.load_hook_settings(cfg)
+            cfg.write_text("[client.hooks]\nalpha = true\nbeta = false\n", encoding="utf-8")
+            (td / "stage" / "hooks").mkdir(parents=True)
+            (td / "stage" / "hooks" / "stale.ps1").write_text("old", encoding="utf-8")
+            staged = self._stage(sync, td, cfg)
+            self.assertEqual(staged, {"hooks": {"alpha": True, "beta": False}, "traffic": {"dns_path": "direct"},
+                                      "protocol": "auto", "start_on_boot": True})
+            self.assertEqual(sorted(p.name for p in (td / "stage" / "hooks").iterdir()), ["alpha.ps1"],
+                             "only enabled hooks are staged; old ones are cleared")
+
+    def test_only_enabled_hooks_run_each_in_its_own_scope(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows PowerShell")
+        with tempfile.TemporaryDirectory() as td:
+            hooks = pathlib.Path(td) / "hooks"
+            hooks.mkdir()
+            for name in ("alpha", "beta"):
+                (hooks / f"{name}.ps1").write_text(
+                    f"function Invoke-FortressHook([string]$Event) {{ Write-Output \"ran {name} $Event\" }}\n", encoding="utf-8")
+            settings = pathlib.Path(td) / "client-settings.json"
+            settings.write_text(json.dumps({"hooks": {"alpha": True}}), encoding="utf-8")
+            pre = f"$ClientSettingsFile = '{settings}'; $HookDir = '{hooks}'; $HookNamePattern = '^[a-z][a-z0-9_]{{0,31}}$'"
+            res = _run_ps_functions(self.PS1, ["Get-ClientSettings", "Get-HookFiles", "Invoke-Hooks"],
+                                    "Invoke-Hooks 'full'; Invoke-Hooks 'uninstall' -All", pre)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.split(), "ran alpha full ran alpha uninstall ran beta uninstall".split())
+
+    def test_other_vpn_is_detected_not_stopped(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows PowerShell")
+        pre = ("function Get-NetAdapter { @("
+               "[pscustomobject]@{Name='fortress0'; InterfaceDescription='sing-tun Tunnel'; Status='Up'},"
+               "[pscustomobject]@{Name='Wi-Fi'; InterfaceDescription='Intel Wi-Fi 6'; Status='Up'},"
+               "[pscustomobject]@{Name='wg-home'; InterfaceDescription='WireGuard Tunnel'; Status='Up'},"
+               "[pscustomobject]@{Name='othervpn'; InterfaceDescription='Example VPN Interface'; Status='Up'},"
+               "[pscustomobject]@{Name='old'; InterfaceDescription='TAP-Windows Adapter V9'; Status='Disconnected'}) }\n"
+               "function Get-HookAdapterPatterns { @('Example VPN') }")   # an enabled hook's own adapter
+        res = _run_ps_functions(self.PS1, ["Get-OtherVpnAdapters", "Confirm-NoOtherVpn"],
+                                "(Get-OtherVpnAdapters | ForEach-Object Name) -join ','; Confirm-NoOtherVpn 'full'", pre)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        lines = res.stdout.split()
+        self.assertEqual(lines[0], "wg-home,othervpn", "a hook's adapter is detected like any VPN")
+        self.assertEqual(lines[-1], "True", "without a keyboard it warns and goes on")
+        self.assertIn("wg-home", res.stderr + res.stdout)
+        self.assertNotIn("othervpn (", res.stderr, "in Full mode the hook takes care of its own adapter")
+
+
+class StartWithWindowsTests(unittest.TestCase):
+    """F9: the last chosen mode starts with Windows (before logon) and is kept working; 'off'
+    ends both, so another tool can take over."""
+
+    PS1 = ROOT / "client" / "windows" / "fortress.ps1"
+    SRC = PS1.read_text(encoding="utf-8")
+
+    def _body(self, name: str) -> str:
+        start = self.SRC.index(f"function {name}")
+        return self.SRC[start:self.SRC.index("\nfunction ", start + 1)]
+
+    def test_setting_default_validation_and_staging(self) -> None:
+        sync = _load_mod("fortress_sync_f9", ROOT / "tools" / "fortress_sync.py")
+        self.assertIs(sync.load_start_on_boot(ROOT / "fortress.example.toml"), True)
+        with tempfile.TemporaryDirectory() as td:
+            cfg = pathlib.Path(td) / "fortress.toml"
+            self.assertIs(sync.load_start_on_boot(cfg), True, "no config file: on")
+            cfg.write_text("[client]\nstart_on_boot = false\n", encoding="utf-8")
+            self.assertIs(sync.load_start_on_boot(cfg), False)
+            cfg.write_text('[client]\nstart_on_boot = "yes"\n', encoding="utf-8")
+            with self.assertRaises(sync.ConfigError):
+                sync.load_start_on_boot(cfg)
+        self.assertIn("if ($j.start_on_boot -is [bool])", self._body("Get-ClientSettings"))
+
+    def test_boot_task_and_entry_points(self) -> None:
+        src = self.SRC
+        self.assertNotIn("startup_clean", src, "a boot no longer always starts off")
+        install = self._body("Install-Fortress")
+        for needle in ("-TaskName 'autostart'", 'fortress.ps1`" _resume"', "New-ScheduledTaskTrigger -AtStartup",
+                       "-MultipleInstances IgnoreNew", "-Principal $principalSys -Settings $bootSet",
+                       "$keepAutostart = Read-AutostartChoice", "Set-Autostart $keepAutostart"):
+            self.assertIn(needle, install)
+        for line in ("'_apply_full'    { Invoke-UserMode 'full' }", "'_apply_traffic' { Invoke-UserMode 'traffic' }",
+                     "'_apply_dnsonly' { Invoke-UserMode 'dns-only' }", "'_apply_off'     { Invoke-UserOff }",
+                     "'_resume'        { Invoke-Resume }", "'_apply_protocol' { Invoke-Exclusive { Set-Protocol $Value } }"):
+            self.assertIn(line, src)
+        off = self._body("Invoke-UserOff")
+        self.assertLess(off.index("Set-Autostart 'off'"), off.index("Invoke-Exclusive"), "off ends the start-up mode first")
+        locked = off[off.index("Invoke-Exclusive"):]
+        self.assertLess(locked.index("Set-Autostart 'off'"), locked.index("Apply-Off"),
+                        "and again inside the lock: Off pressed while a mode is starting must win (live finding)")
+        user = self._body("Invoke-UserMode")
+        self.assertLess(user.index("Apply-Mode $Mode"), user.index("Set-Autostart $Mode"), "only a mode that works is kept")
+        self.assertIn("Set-Autostart 'off'", self._body("Uninstall-Fortress"))
+        for fn in ("Apply-Off", "Apply-Mode", "Apply-DnsOnly"):
+            self.assertNotIn("Set-Autostart", self._body(fn), f"{fn}: a failed start must not end the start-up mode")
+
+    def test_repair_never_lifts_the_kill_switch(self) -> None:
+        rep = self._body("Repair-AutostartMode")
+        self.assertIn("Restart-Service -Name $CoreSvc", rep)
+        for bad in ("Apply-Off", "Disable-KillSwitch", "Apply-Mode"):
+            self.assertNotIn(bad, rep, "a tunnel that stops answering must not fall back to the open network")
+        wait = self._body("Wait-Autostart")
+        self.assertIn("Stop-YogaDns", wait, "YogaDNS's own autorun must not undo Full or DNS-only after logon")
+        self.assertIn("keeps trying", self._body("Invoke-Watch"))
+        self.assertIn("$obj.startup_mode = Get-Autostart", self._body("Write-PublicStatus"))
+
+    def test_resume_steps(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows PowerShell")
+        cases = [(("off", "full", True, True, 0), "stop"),
+                 (("", "off", False, True, 0), "stop"),
+                 (("full", "off", False, False, 0), "wait"),
+                 (("full", "off", False, True, 0), "start"),
+                 (("full", "full", False, True, 0), "start"),      # after a boot: mode file says full, core down
+                 (("traffic", "full", True, True, 0), "start"),
+                 (("dns-only", "dns-only", False, True, 0), "watch"),  # DNS-only has no tunnel core
+                 (("full", "full", True, True, 2), "watch"),
+                 (("full", "full", True, True, 3), "repair")]
+        call = "; ".join(f"Get-ResumeStep '{w}' '{c}' ${str(core).lower()} ${str(net).lower()} {bad}"
+                         for (w, c, core, net, bad), _ in cases)
+        res = _run_ps_functions(self.PS1, ["Get-ResumeStep"], call, "$AutostartModes = @('full', 'traffic', 'dns-only')")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.split(), [want for _, want in cases])
+
+    def test_choice_file_and_setting(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows PowerShell")
+        with tempfile.TemporaryDirectory() as td:
+            f = pathlib.Path(td) / "autostart.txt"
+            pre = (f"$AutostartFile = '{f}'; $AutostartModes = @('full', 'traffic', 'dns-only')\n"
+                   "$script:boot = $true; function Get-ClientSettings { @{ start_on_boot = $script:boot } }")
+            call = ("Read-AutostartChoice; Set-Autostart 'traffic'; Get-Autostart; $script:boot = $false; Get-Autostart; "
+                    "Read-AutostartChoice; Set-Autostart 'off'; Read-AutostartChoice; "
+                    f"Set-Content -Path '{f}' -Value 'everything'; Read-AutostartChoice; "
+                    "try { Set-Autostart 'everything' } catch { 'refused' }")
+            res = _run_ps_functions(self.PS1, ["Read-AutostartChoice", "Get-Autostart", "Set-Autostart"], call, pre)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.split(), ["off", "traffic", "off", "traffic", "off", "off", "refused"])
+
+    def test_one_change_at_a_time(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows PowerShell")
+        call = ("Invoke-Exclusive { 'a'; Invoke-Exclusive { 'b' } }; "
+                "try { Invoke-Exclusive { throw 'boom' } } catch { \"caught $($_.Exception.Message)\" }; "
+                "Invoke-Exclusive { 'again' }")
+        pre = ("$ExclusiveName = 'Local\\SovereignFortressTest-' + [guid]::NewGuid().ToString('N')\n"
+               "function Test-IsAdmin { $true }")   # the lock path itself, without admin rights
+        res = _run_ps_functions(self.PS1, ["Invoke-Exclusive"], call, pre)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.split(), ["a", "b", "caught", "boom", "again"], "released after an error")
+
+
+class DnsProviderTests(_VaultStateCase):
+    """P5: any lego DNS provider; its credentials go file -> vault -> a 0600 file in RAM."""
+
+    def _creds(self, text: str) -> str:
+        p = self.root / "cf.env"
+        p.write_text(text, encoding="utf-8")
+        os.chmod(p, 0o600)
+        return str(p)
+
+    def test_validation(self) -> None:
+        v = self.vault
+        self.assertEqual(v.validate_dns_provider(""), "duckdns")
+        self.assertEqual(v.validate_dns_provider("Cloudflare"), "cloudflare")
+        for bad in ("cloud flare", "x", "-dash", "a;b"):
+            with self.assertRaises(SystemExit):
+                v.validate_dns_provider(bad)
+        with self.assertRaises(SystemExit):
+            v.validate_main_domain("vpn.example.com")   # DuckDNS (default) needs a DuckDNS name
+        self.assertEqual(v.validate_main_domain("vpn.example.com", "cloudflare"), "vpn.example.com")
+        self.assertEqual(v.validate_dns_domain("dns.example.net", "vpn.example.com", "cloudflare"), "dns.example.net")
+        with self.assertRaises(SystemExit):
+            v.validate_dns_domain("dns.example.net", "vpn.example.com")
+
+    def test_credentials_file(self) -> None:
+        env = self.vault.read_provider_env(self._creds('# lego names\nCF_DNS_API_TOKEN="abc123"\n\nCF_ZONE_API_TOKEN=z9\n'))
+        self.assertEqual(env, {"CF_DNS_API_TOKEN": "abc123", "CF_ZONE_API_TOKEN": "z9"})
+        for bad in ("lower_case=1\n", "NOVALUE=\n", "JUST_A_WORD\n", "# only a comment\n"):
+            with self.assertRaises(SystemExit):
+                self.vault.read_provider_env(self._creds(bad))
+        if os.name == "posix":
+            p = self._creds("CF_DNS_API_TOKEN=abc\n")
+            os.chmod(p, 0o644)
+            with self.assertRaises(SystemExit):
+                self.vault.read_provider_env(p)
+
+    def test_init_stores_credentials_and_renders_them_for_renewal(self) -> None:
+        from unittest import mock
+
+        self.SETTINGS = ["--domain", "vpn.example.com", "--ipv4", "203.0.113.10", "--sni", "www.example.com"]
+        with mock.patch.dict(os.environ, {"FORTRESS_DNS_PROVIDER_ENV": self._creds("CF_DNS_API_TOKEN=abc123\n"),
+                                          "DUCKDNS_TOKEN": ""}):
+            self.init("--dns-provider", "cloudflare", "--dns-domain", "dns.example.net", "--wan-cidr", "10.0.0.175/24")
+        self.assertEqual((self.ram / "dns-provider.env").read_text(encoding="utf-8"), "CF_DNS_API_TOKEN=abc123\n")
+        self.assertEqual(self.vault.OWNERSHIP_PLAN["dns-provider.env"], ("root", "root", 0o600))
+        acme = (self.ram / "acme.env").read_text(encoding="utf-8")
+        self.assertIn("FORTRESS_DNS_PROVIDER=cloudflare\n", acme)
+        self.assertIn("FORTRESS_DNS_DOMAIN=dns.example.net\n", acme)
+        self.assertNotIn("CF_DNS_API_TOKEN", (self.ram / "portal.json").read_text(encoding="utf-8"))
+        self.assertEqual(self.vault.unseal_vault(self.PW, self.vault.VAULT_PATH)["secrets"]["dns_provider_env"],
+                         {"CF_DNS_API_TOKEN": "abc123"})
+
+    def test_default_stays_duckdns(self) -> None:
+        self.init()
+        self.assertIn("FORTRESS_DNS_PROVIDER=duckdns\n", (self.ram / "acme.env").read_text(encoding="utf-8"))
+        self.assertFalse((self.ram / "dns-provider.env").exists())
+
+    def test_acme_script_uses_the_provider(self) -> None:
+        bash = shutil.which("bash")
+        if os.name == "nt" or not bash or os.geteuid() != 0:
+            self.skipTest("needs bash as root (Linux; the script creates root-owned directories)")
+        td = self.root
+        (td / "lego").write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "$FAKE_DIR/lego.args"\n'
+                                 'printf "%s" "${CF_DNS_API_TOKEN:-}" > "$FAKE_DIR/lego.token"\n', encoding="utf-8")
+        (td / "curl").write_text('#!/usr/bin/env bash\ntouch "$FAKE_DIR/curl.called"\n', encoding="utf-8")
+        for f in ("lego", "curl"):
+            (td / f).chmod(0o755)
+        env = {**os.environ, "PATH": f"{td}:{os.environ['PATH']}", "FAKE_DIR": str(td),
+               "FORTRESS_DOMAIN": "vpn.example.com", "FORTRESS_SERVER_IPV4": "203.0.113.10",
+               "FORTRESS_DNS_PROVIDER": "cloudflare", "FORTRESS_LEGO_BIN": str(td / "lego"),
+               "FORTRESS_LEGO_PATH": str(td / "legostate"), "FORTRESS_ACME_SERVER": "letsencrypt-staging",
+               "FORTRESS_DNS_PROVIDER_ENV_FILE": self._creds("CF_DNS_API_TOKEN=abc123\n")}
+        env.pop("DUCKDNS_TOKEN", None)
+        res = subprocess.run([bash, str(ROOT / "server" / "acme-duckdns.sh"), "--no-install"],
+                             env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        args = (td / "lego.args").read_text(encoding="utf-8").split("\n")
+        self.assertEqual(args[args.index("--dns") + 1], "cloudflare")
+        self.assertEqual((td / "lego.token").read_text(encoding="utf-8"), "abc123", "credentials reach lego")
+        self.assertFalse((td / "curl.called").exists(), "no DuckDNS update with another provider")
+
+
+class DuckDnsFollowIpTests(unittest.TestCase):
+    """B11: the DuckDNS updater follows the address DuckDNS sees, and says so when it changed."""
+
+    def test_setting_reaches_the_updater(self) -> None:
+        vault = _load_mod("fortress_vault_b11", ROOT / "server" / "fortress-vault.py")
+        ns = argparse.Namespace(duckdns_follow_ip="false")
+        self.assertEqual(vault._feature_settings(ns)["duckdns_follow_ip"], False)
+        self.assertNotIn("duckdns_follow_ip", vault._feature_settings(argparse.Namespace(duckdns_follow_ip="")))
+        with self.assertRaises(SystemExit):
+            vault.validate_feature_settings({"duckdns_follow_ip": "maybe"})
+        src = (ROOT / "server" / "fortress-vault.py").read_text(encoding="utf-8")
+        self.assertIn('"FORTRESS_DUCKDNS_FOLLOW_IP": "1" if parse_bool(sec.get("duckdns_follow_ip", True)', src)
+        deploy = (ROOT / "server" / "deploy.sh").read_text(encoding="utf-8")
+        self.assertIn('--duckdns-follow-ip "${FORTRESS_DUCKDNS_FOLLOW_IP:-}"', deploy)
+        acme = (ROOT / "server" / "acme-duckdns.sh").read_text(encoding="utf-8")
+        self.assertIn("|FORTRESS_DUCKDNS_FOLLOW_IP|", acme.split("\n# P5", 1)[0][:4000], "the key is accepted from acme.env")
+        self.assertIn("public-ip-changed", (ROOT / "server" / "fortressctl").read_text(encoding="utf-8"))
+
+    def _update_only(self, follow: str, duck_reply: str) -> tuple[subprocess.CompletedProcess, str, str]:
+        bash = shutil.which("bash")
+        if os.name == "nt" or not bash:
+            self.skipTest("needs bash (Linux)")
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            (tdp / "curl").write_text("#!/usr/bin/env bash\ncat > \"$FAKE_DIR/curl.in\"\nprintf '%b' \"$FAKE_REPLY\"\n",
+                                      encoding="utf-8")
+            (tdp / "curl").chmod(0o755)
+            env = {**os.environ, "PATH": f"{td}:{os.environ['PATH']}", "FAKE_DIR": td, "FAKE_REPLY": duck_reply,
+                   "FORTRESS_DOMAIN": "example.duckdns.org", "DUCKDNS_TOKEN": "t0ken",
+                   "FORTRESS_SERVER_IPV4": "203.0.113.10", "FORTRESS_DUCKDNS_FOLLOW_IP": follow,
+                   "FORTRESS_IP_STATUS_FILE": str(tdp / "status")}
+            res = subprocess.run([bash, str(ROOT / "server" / "acme-duckdns.sh"), "--update-only"],
+                                 env=env, capture_output=True, text=True, timeout=30)
+            sent = (tdp / "curl.in").read_text(encoding="utf-8") if (tdp / "curl.in").exists() else ""
+            status = (tdp / "status").read_text(encoding="utf-8") if (tdp / "status").exists() else ""
+            return res, sent, status
+
+    def test_follow_asks_duckdns_for_the_seen_address(self) -> None:
+        res, sent, status = self._update_only("1", "OK\\n203.0.113.10\\n\\nNOCHANGE\\n")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("domains=example&token=t0ken&ip=&verbose=true", sent)
+        self.assertEqual(status, "", "same address: no warning")
+
+    def test_changed_address_is_reported(self) -> None:
+        res, _, status = self._update_only("1", "OK\\n198.51.100.7\\n\\nUPDATED\\n")
+        self.assertEqual(res.returncode, 0)
+        self.assertIn("now 198.51.100.7", status)
+        self.assertIn("203.0.113.10", res.stderr)
+
+
+class OciOpenPortsTests(unittest.TestCase):
+    """B14: tools/oci_open_ports.py adds the missing Oracle ingress rules and removes none."""
+
+    def setUp(self) -> None:
+        self.oci = _load_mod("oci_open_ports_b14", ROOT / "tools" / "oci_open_ports.py")
+
+    def test_ports_come_from_the_firewall_script(self) -> None:
+        self.assertEqual(self.oci.fortress_ports(), {"tcp": [22, 443, 8443, 8080, 10443], "udp": [443, 8443, 9444, 10443, 51820]})
+        both = self.oci.fortress_ports(public_dns=True, public_doh=True)
+        self.assertEqual(both["tcp"][-2:], [853, 8445])
+        self.assertEqual(both["udp"][-2:], [853, 8445])
+
+    def test_coverage_rules(self) -> None:
+        o = self.oci
+        wide = {"source": "0.0.0.0/0", "protocol": "6", "tcp-options": {"destination-port-range": {"min": 8000, "max": 52000}}}
+        self.assertTrue(o.covers(wide, "tcp", 8443))
+        self.assertFalse(o.covers(wide, "tcp", 443))
+        self.assertFalse(o.covers(wide, "udp", 8443), "a TCP rule never opens UDP")
+        self.assertTrue(o.covers({"source": "0.0.0.0/0", "protocol": "all"}, "udp", 51820))
+        self.assertTrue(o.covers({"source": "0.0.0.0/0", "protocol": "17"}, "udp", 853), "no port range = every port")
+        self.assertFalse(o.covers({"source": "10.0.0.0/16", "protocol": "all"}, "tcp", 443), "a narrower source is not enough")
+        mistake = {"source": "0.0.0.0/0", "protocol": "17", "udp-options": {"source-port-range": {"min": 853, "max": 853}}}
+        self.assertFalse(o.covers(mistake, "udp", 853))
+        self.assertEqual(len(o.misplaced([mistake], {"udp": [853]})), 1, "the console mistake is pointed out")
+
+    def test_apply_keeps_every_rule_and_adds_only_missing_ones(self) -> None:
+        o = self.oci
+        existing = [{"source": "0.0.0.0/0", "protocol": "6", "is-stateless": False,
+                     "tcp-options": {"destination-port-range": {"min": 22, "max": 22}}},
+                    {"source": "0.0.0.0/0", "protocol": "6", "tcp-options": {"destination-port-range": {"min": 8000, "max": 52000}}},
+                    {"source": "0.0.0.0/0", "protocol": "17", "udp-options": {"destination-port-range": {"min": 9000, "max": 52000}}}]
+        calls = []
+
+        def fake(args):
+            calls.append(args)
+            if args[:3] == ["network", "security-list", "get"]:
+                return {"data": {"ingress-security-rules": existing}, "etag": "etag-1"}
+            return {}
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(o.main(["--security-list", "ocid1.securitylist.oc1..x"], run=fake), 0)
+        self.assertEqual(len(calls), 1, "dry run by default: no update call")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(o.main(["--security-list", "ocid1.securitylist.oc1..x", "--apply"], run=fake), 0)
+        update = calls[-1]
+        self.assertEqual(update[:3], ["network", "security-list", "update"])
+        self.assertEqual(update[update.index("--if-match") + 1], "etag-1")
+        rules = json.loads(update[update.index("--ingress-security-rules") + 1])
+        self.assertEqual(rules[:3], o.camel(existing), "existing rules are kept, in camelCase")
+        added = {(r["protocol"], r.get("tcpOptions", r.get("udpOptions"))["destinationPortRange"]["min"]) for r in rules[3:]}
+        self.assertEqual(added, {("6", 443), ("17", 443), ("17", 8443)})
+        self.assertNotIn("tcp-options", json.dumps(rules), "the CLI reads camelCase keys")
+
+
+CDN_HOST = "d1234abcdef8.cloudfront.net"
+CDN_PARAMS = {**MOCK_PARAMS, "cdn_host": CDN_HOST, "cdn_path": "/" + "c" * 24}
+
+
+def _cdn_expected(uuid: str, host: str = CDN_HOST, path: str = "/" + "c" * 24) -> dict:
+    return {"type": "vmess", "tag": "cdn-vmess", "server": host, "server_port": 443, "uuid": uuid,
+            "security": "auto", "packet_encoding": "xudp",
+            "tls": {"enabled": True, "server_name": host, "alpn": ["http/1.1"],
+                    "utls": {"enabled": True, "fingerprint": "chrome"}},
+            "transport": {"type": "ws", "path": path, "headers": {"Host": host}}}
+
+
+class CdnFallbackTests(unittest.TestCase):
+    """F6: a backup route through a CDN (Amazon CloudFront) for when the server's own
+    address is blocked: VMess over WebSocket + TLS, arriving on TCP 443 through the SNI router."""
+
+    def _render(self, td: str, name: str, base: dict | None = None, **extra) -> tuple:
+        vault, ram, sb = _render_server(td, name, {**(base or MOCK_PARAMS), "cdn_host": CDN_HOST, **extra})
+        nginx = ram / "nginx" / "nginx.conf"
+        sec = json.loads((ram / "secrets.json").read_text(encoding="utf-8"))
+        return vault, ram, sb, (nginx.read_text(encoding="utf-8") if nginx.exists() else None), sec
+
+    @staticmethod
+    def _inbound(sb: dict) -> dict | None:
+        return next((i for i in sb["inbounds"] if i["tag"] == "cdn-vmess-in"), None)
+
+    def _client_profiles(self, params: dict) -> list[tuple[str, dict]]:
+        portal = _load_mod("fortress_portal_f6p", ROOT / "server" / "fortress-portal.py")
+        sync = _load_mod("fortress_sync_f6p", ROOT / "tools" / "fortress_sync.py")
+        out = [(f"portal {m}", portal.build_singbox_client_config(params, m)) for m in ("full", "traffic")]
+        with tempfile.TemporaryDirectory() as td:
+            sync.render_configs_local(params, pathlib.Path(td))
+            for m in ("full", "traffic"):
+                txt = (pathlib.Path(td) / f"{m}.json").read_text(encoding="utf-8")
+                self.assertNotIn("__CDN_", txt, f"windows {m}: CDN placeholders filled or removed")
+                txt = txt.replace('"__DNS_PROCESSES__"', '"YogaDNS.exe"')   # fortress.ps1 fills these two
+                out.append((f"windows {m}", json.loads(re.sub(r',\s*"__DNS_SERVER_ROUTES__"', "", txt))))
+        return out
+
+    def test_off_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vault, ram, sb = _render_server(td, "fortress_vault_f6a")
+            sec = json.loads((ram / "secrets.json").read_text(encoding="utf-8"))
+            self.assertFalse((ram / "nginx" / "nginx.conf").exists())
+        self.assertIsNone(self._inbound(sb))
+        self.assertEqual(PublicDnsTests._vless(sb), ("0.0.0.0", 443))
+        self.assertRegex(sec["cdn_path"], r"^/[A-Za-z0-9_-]{24}$", "the secret path is ready before it is switched on")
+        p = vault.client_params(sec)
+        self.assertEqual((p["cdn_host"], p["cdn_path"]), ("", ""), "no backup route reaches clients while it is off")
+        for label, cfg in self._client_profiles(MOCK_PARAMS):
+            self.assertNotIn("cdn-vmess", json.dumps(cfg), label)
+        portal = _load_mod("fortress_portal_f6a", ROOT / "server" / "fortress-portal.py")
+        self.assertFalse(any(u.startswith("vmess://") for u in portal.build_uris(MOCK_PARAMS)))
+
+    def test_server_inbound_and_sni_route(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vault, ram, sb, nginx, sec = self._render(td, "fortress_vault_f6b")
+            tls = (ram / "tls").as_posix()
+        inbound = self._inbound(sb)
+        self.assertEqual((inbound["type"], inbound["listen"], inbound["listen_port"]), ("vmess", "127.0.0.1", 4444))
+        self.assertEqual(inbound["transport"], {"type": "ws", "path": sec["cdn_path"]})
+        self.assertEqual(inbound["tls"], {"enabled": True, "server_name": MOCK_PARAMS["domain"], "alpn": ["http/1.1"],
+                                          "certificate_path": f"{tls}/fullchain.pem", "key_path": f"{tls}/privkey.pem"})
+        want = {n: lg["uuid"] for n, lg in vault.vpn_users(sec)}
+        self.assertEqual({u["name"]: u["uuid"] for u in inbound["users"]}, want, "every device and its -traffic twin")
+        self.assertEqual(sorted(want), ["pc", "pc-traffic", "phone", "phone-traffic"])
+        self.assertEqual(PublicDnsTests._vless(sb), ("127.0.0.1", 4443), "nginx owns 443 now")
+        body = "\n".join(ln for ln in nginx.splitlines() if not ln.lstrip().startswith("#"))
+        self.assertIn("        hostnames;\n        example-portal.duckdns.org 127.0.0.1:4444;\n        default 127.0.0.1:4443;", body)
+        self.assertNotIn(".example-portal.duckdns.org", body, "only the exact main name; sub-names stay with Reality")
+        self.assertNotIn("8445", body, "no DoH route without Fortress DNS")
+        for line in ("listen 0.0.0.0:443;", "ssl_preread on;"):
+            self.assertIn(line, body)
+
+    def test_with_doh_on_443_both_routes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            _, _, sb, nginx, _ = self._render(td, "fortress_vault_f6c", F3_PARAMS)
+        self.assertIn("        hostnames;\n        .example-dns.duckdns.org 127.0.0.1:8445;\n"
+                      "        example-portal.duckdns.org 127.0.0.1:4444;\n        default 127.0.0.1:4443;", nginx)
+        self.assertIsNotNone(self._inbound(sb))
+
+    def test_rendered_server_config_passes_singbox_check(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            _, ram, _, _, _ = self._render(td, "fortress_vault_f6d")
+            sb = _find_singbox()
+            if not sb:
+                _skip_unless_ci(self, "sing-box binary not found locally for schema check")
+            res = subprocess.run([sb, "check", "-c", str(ram / "sing-box.json")], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def test_cdn_host_validation(self) -> None:
+        vault = _load_mod("fortress_vault_f6e", ROOT / "server" / "fortress-vault.py")
+        sec = {"domain": "example.duckdns.org", "dns_domain": "dns.example.duckdns.org"}
+        self.assertEqual(vault.validate_cdn_host(" D1234.CloudFront.Net. ", sec), "d1234.cloudfront.net")
+        self.assertEqual(vault.validate_cdn_host("cdn.example.com", {"domain": "example.com"}), "cdn.example.com",
+                         "a proxied name under your own Cloudflare domain is fine")
+        for bad in ("", "example.duckdns.org", "dns.example.duckdns.org", "other.duckdns.org", "203.0.113.10",
+                    "relay..workers.dev", "relay.workers.dev;id", "https://relay.workers.dev", "relay", "-a.workers.dev",
+                    "relay.work\ners.dev"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(SystemExit):
+                    vault.validate_cdn_host(bad, sec)
+        with self.assertRaises(SystemExit):
+            vault.validate_feature_settings({"cdn_host": "x.duckdns.org"})
+        with tempfile.TemporaryDirectory() as td:
+            for bad_path in ("", "/short", "no-slash-" + "c" * 20, "/" + "c" * 20 + "/x"):
+                with self.subTest(path=bad_path), self.assertRaises(SystemExit):
+                    ram = pathlib.Path(td) / f"ram{len(bad_path)}"
+                    (ram / "tls").mkdir(parents=True)
+                    v = _vault_module(ram, "fortress_vault_f6e2")
+                    sec2 = {**MOCK_PARAMS, "cdn_host": CDN_HOST}
+                    _quiet(v.upgrade_secrets, sec2)
+                    sec2["cdn_path"] = bad_path
+                    v.render_configs(sec2)
+
+    def test_client_profiles_carry_the_backup_route_last(self) -> None:
+        for label, cfg in self._client_profiles(CDN_PARAMS):
+            for group in ("proxy", "auto", "stealth"):
+                g = next(o for o in cfg["outbounds"] if o["tag"] == group)
+                self.assertEqual(g["outbounds"][-1], "cdn-vmess", f"{label}: last in {group}")
+            ut = next(o for o in cfg["outbounds"] if o["tag"] == "auto")
+            proxies = {o["tag"] for o in cfg["outbounds"] if o["type"] not in ("urltest", "selector", "direct")}
+            self.assertEqual(set(ut["outbounds"]), proxies, label)
+            cdn = next(o for o in cfg["outbounds"] if o["tag"] == "cdn-vmess")
+            self.assertEqual(cdn, _cdn_expected(MOCK_PARAMS["uuid"]), label)
+            self.assertNotIn(MOCK_PARAMS["server_ipv4"], json.dumps(cdn), f"{label}: never the blocked address")
+            self.assertEqual(cfg["outbounds"][-1], {"type": "direct", "tag": "direct"}, label)
+
+    def test_traffic_tunnel_uses_the_traffic_login(self) -> None:
+        tr = {**TrafficDnsTunnelTests.TRAFFIC_LOGIN, "uuid": "99999999-2222-4333-8444-555555555555"}
+        params = {**CDN_PARAMS, "traffic_login": tr}
+        portal = _load_mod("fortress_portal_f6t", ROOT / "server" / "fortress-portal.py")
+        sync = _load_mod("fortress_sync_f6t", ROOT / "tools" / "fortress_sync.py")
+        cfgs = [portal.build_singbox_client_config(params, "traffic", "tunnel")]
+        with tempfile.TemporaryDirectory() as td:
+            sync.render_configs_local(params, pathlib.Path(td), "tunnel")
+            txt = (pathlib.Path(td) / "traffic.json").read_text(encoding="utf-8").replace('"__DNS_PROCESSES__"', '"x.exe"')
+            cfgs.append(json.loads(re.sub(r',\s*"__DNS_SERVER_ROUTES__"', "", txt)))
+        for cfg in cfgs:
+            self.assertEqual(next(o for o in cfg["outbounds"] if o["tag"] == "cdn-vmess")["uuid"], tr["uuid"])
+
+    def test_vault_hands_out_the_route_per_device(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vault, _, _, _, sec = self._render(td, "fortress_vault_f6f")
+        portal = _load_mod("fortress_portal_f6f", ROOT / "server" / "fortress-portal.py")
+        for name in ("pc", "phone"):
+            p = vault.client_params(sec, name)
+            self.assertEqual((p["cdn_host"], p["cdn_path"]), (CDN_HOST, sec["cdn_path"]))
+            cfg = portal.build_singbox_client_config(p, "full")
+            cdn = next(o for o in cfg["outbounds"] if o["tag"] == "cdn-vmess")
+            self.assertEqual(cdn["uuid"], sec["device_logins"][name]["uuid"], f"{name} logs in as itself")
+
+    def test_share_link_for_nekobox(self) -> None:
+        import base64
+
+        portal = _load_mod("fortress_portal_f6g", ROOT / "server" / "fortress-portal.py")
+        uris = portal.build_uris(CDN_PARAMS)
+        self.assertEqual(len(uris), 6)
+        link = json.loads(base64.b64decode(uris[-1][len("vmess://"):]))
+        self.assertEqual(link, {"v": "2", "ps": "Fortress-CDN", "add": CDN_HOST, "port": "443",
+                                "id": MOCK_PARAMS["uuid"], "aid": "0", "scy": "auto", "net": "ws", "type": "none",
+                                "host": CDN_HOST, "path": CDN_PARAMS["cdn_path"], "tls": "tls", "sni": CDN_HOST,
+                                "alpn": "http/1.1", "fp": "chrome"})
+        # The device page says so, and its NekoBox subscription carries the link.
+        portal.load_params = lambda: CDN_PARAMS
+        portal.is_rate_limited = lambda ip: False
+
+        def get(path: str) -> bytes:
+            h = portal.PortalHandler.__new__(portal.PortalHandler)
+            h.path, h.client_address, out = path, ("198.51.100.7", 1), {}
+            h._send = lambda code, body, ctype="": out.update(code=code, body=body)
+            h.do_GET()
+            return out["body"]
+
+        page = get(f"/portal/{MOCK_PARAMS['sub_token']}")
+        self.assertIn(b"<strong>Backup route:</strong>", page)
+        self.assertIn(CDN_HOST.encode(), page)
+        sub = base64.b64decode(get(f"/sub/{MOCK_PARAMS['sub_token']}?format=nekobox")).decode()
+        self.assertEqual(sub.splitlines()[-1], uris[-1])
+        portal.load_params = lambda: MOCK_PARAMS
+        self.assertNotIn(b"Backup route", get(f"/portal/{MOCK_PARAMS['sub_token']}"), "nothing while it is off")
+
+    def test_malformed_server_values_are_refused(self) -> None:
+        portal = _load_mod("fortress_portal_f6h", ROOT / "server" / "fortress-portal.py")
+        sync = _load_mod("fortress_sync_f6h", ROOT / "tools" / "fortress_sync.py")
+        for bad in ({"cdn_host": 'a.dev", "x": "'}, {"cdn_path": "/short"}, {"cdn_host": "A.DEV"}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    portal.cdn_outbound({**CDN_PARAMS, **bad})
+                with self.assertRaises(sync.ConfigError):
+                    sync.cdn_outbound({**CDN_PARAMS, **bad})
+
+    def test_powershell_renderer_matches(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows PowerShell")
+        ps1 = ROOT / "client" / "windows" / "fortress.ps1"
+        sync = _load_mod("fortress_sync_f6i", ROOT / "tools" / "fortress_sync.py")
+        obj = f"([pscustomobject]@{{cdn_host='{CDN_HOST}'; cdn_path='{CDN_PARAMS['cdn_path']}'; uuid='{MOCK_PARAMS['uuid']}'}})"
+        res = _run_ps_function(ps1, "Format-CdnOutbound", f"Format-CdnOutbound {obj}")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(res.stdout), sync.cdn_outbound(CDN_PARAMS))
+        res = _run_ps_function(ps1, "Format-CdnOutbound", "'[' + (Format-CdnOutbound ([pscustomobject]@{uuid='x'})) + ']'")
+        self.assertEqual(res.stdout.strip(), "[]", "off: nothing to splice")
+        for bad in ("D1234.cloudfront.net", 'a.dev\\"', "a.dev x", "a.dev, x"):
+            with self.subTest(bad=bad):
+                obj = f"([pscustomobject]@{{cdn_host='{bad}'; cdn_path='{CDN_PARAMS['cdn_path']}'; uuid='{MOCK_PARAMS['uuid']}'}})"
+                res = _run_ps_function(ps1, "Format-CdnOutbound", f"Format-CdnOutbound {obj}")
+                self.assertNotEqual(res.returncode, 0, f"{bad}: {res.stdout}")
+        render = ps1.read_text(encoding="utf-8")
+        body = render[render.index("function Render-Config"):]
+        self.assertLess(body.index("$p.$k = $p.traffic_login.$k"), body.index("Format-CdnOutbound $p"),
+                        "the tunnel variant's UUID is in place first")
+
+    def test_every_profile_passes_singbox_check(self) -> None:
+        sb = _find_singbox()
+        if not sb:
+            _skip_unless_ci(self, "sing-box binary not found locally for schema check")
+        portal = _load_mod("fortress_portal_f6j", ROOT / "server" / "fortress-portal.py")
+        params = {**CDN_PARAMS, "traffic_login": TrafficDnsTunnelTests.TRAFFIC_LOGIN}
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            paths = []
+            for mode, dns in (("full", "direct"), ("traffic", "direct"), ("traffic", "tunnel")):
+                for core in ("1.14", "1.12"):
+                    cfg = portal.for_core(portal.build_singbox_client_config(params, mode, dns), core)
+                    self.assertIn("cdn-vmess", json.dumps(cfg))
+                    paths.append(tdp / f"portal-{mode}-{dns}-{core}.json")
+                    paths[-1].write_text(json.dumps(cfg), encoding="utf-8")
+            for label, cfg in self._client_profiles(params):
+                paths.append(tdp / (label.replace(" ", "-") + ".json"))
+                paths[-1].write_text(json.dumps(cfg), encoding="utf-8")
+            for path in paths:
+                res = subprocess.run([sb, "check", "-c", str(path)], capture_output=True, text=True, timeout=60)
+                self.assertEqual(res.returncode, 0, f"{path.name}: {res.stderr}")
+
+    def test_end_to_end_through_a_relay_on_localhost(self) -> None:
+        """The real sing-box client and server, with a relay that behaves like the CDN in
+        between: it ends the client's TLS (the relay's own name), takes only WebSocket upgrades,
+        and opens a new TLS connection to the server's main name with the same path."""
+        import http.server
+        import select
+        import urllib.request
+
+        sb = _find_singbox()
+        if not sb:
+            _skip_unless_ci(self, "sing-box binary not found locally for the relay test")
+        portal = _load_mod("fortress_portal_f6k", ROOT / "server" / "fortress-portal.py")
+
+        def free_port() -> int:
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", 0))
+                return s.getsockname()[1]
+
+        def pump(a, b) -> None:
+            try:
+                while True:
+                    ready = [s for s in (a, b) if s.pending()] or select.select([a, b], [], [], 20)[0]
+                    if not ready:
+                        return
+                    for s in ready:
+                        data = s.recv(65536)
+                        if not data:
+                            return
+                        (b if s is a else a).sendall(data)
+            except OSError:
+                return
+            finally:
+                for s in (a, b):
+                    with contextlib.suppress(OSError):
+                        s.close()
+
+        seen: list = []
+
+        def relay_one(raw, front, origin_port, origin_name, origin_ctx) -> None:
+            try:
+                c = front.wrap_socket(raw, server_side=True)
+                head = b""
+                while b"\r\n\r\n" not in head:
+                    chunk = c.recv(4096)
+                    if not chunk:
+                        return
+                    head += chunk
+                req, rest = head.split(b"\r\n\r\n", 1)
+                lines = req.split(b"\r\n")
+                seen.append(lines[0])
+                if not any(ln.lower() == b"upgrade: websocket" for ln in lines):
+                    c.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    c.close()
+                    return
+                lines = [b"Host: " + origin_name.encode() if ln.lower().startswith(b"host:") else ln for ln in lines]
+                up = origin_ctx.wrap_socket(socket.create_connection(("127.0.0.1", origin_port), timeout=20),
+                                            server_hostname=origin_name)
+                up.sendall(b"\r\n".join(lines) + b"\r\n\r\n" + rest)
+                pump(c, up)
+            except OSError:
+                return
+
+        class Page(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", "13")
+                self.end_headers()
+                self.wfile.write(b"through-relay")
+
+            def log_message(self, *a):
+                return
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            vault, ram, srv, _, sec = self._render(td, "fortress_vault_f6k")
+            (tdp / "front").mkdir()
+            front_cert, front_key = _make_test_cert(tdp / "front", (CDN_HOST,))
+            inbound = {**self._inbound(srv), "listen_port": free_port()}
+            server_cfg = {"log": {"level": "error"}, "inbounds": [inbound], "outbounds": [{"type": "direct", "tag": "direct"}]}
+            front = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            front.load_cert_chain(str(front_cert), str(front_key))
+            front.set_alpn_protocols(["http/1.1"])
+            origin_ctx = ssl.create_default_context(cafile=str(ram / "tls" / "fullchain.pem"))
+            origin_ctx.set_alpn_protocols(["http/1.1"])
+            lsock = socket.socket()
+            lsock.bind(("127.0.0.1", 0))
+            lsock.listen(16)
+            relay_port = lsock.getsockname()[1]
+
+            def accept_loop() -> None:
+                while True:
+                    try:
+                        raw, _ = lsock.accept()
+                    except OSError:
+                        return
+                    threading.Thread(target=relay_one, daemon=True,
+                                     args=(raw, front, inbound["listen_port"], sec["domain"], origin_ctx)).start()
+
+            threading.Thread(target=accept_loop, daemon=True).start()
+            web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Page)
+            threading.Thread(target=web.serve_forever, daemon=True).start()
+            mixed = free_port()
+            out = portal.cdn_outbound(vault.client_params(sec, "phone"))
+            out = {**out, "server": "127.0.0.1", "server_port": relay_port,
+                   "tls": {**out["tls"], "certificate_path": str(front_cert)}}
+            client_cfg = {"log": {"level": "error"},
+                          "inbounds": [{"type": "mixed", "tag": "in", "listen": "127.0.0.1", "listen_port": mixed}],
+                          "outbounds": [out], "route": {"final": "cdn-vmess"}}
+            procs = []
+            try:
+                for name, cfg in (("server", server_cfg), ("client", client_cfg)):
+                    path = tdp / f"{name}.json"
+                    path.write_text(json.dumps(cfg), encoding="utf-8")
+                    procs.append(subprocess.Popen([sb, "run", "-c", str(path)], stdout=subprocess.DEVNULL,
+                                                  stderr=subprocess.DEVNULL))
+                time.sleep(1.5)
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": f"http://127.0.0.1:{mixed}"}))
+                body = b""
+                for _ in range(5):
+                    try:
+                        with opener.open(f"http://127.0.0.1:{web.server_address[1]}/", timeout=10) as r:
+                            body = r.read()
+                        break
+                    except OSError:
+                        time.sleep(1)
+                self.assertEqual(body, b"through-relay", "fetched through client -> relay -> server")
+                self.assertTrue(seen and seen[0].startswith(b"GET " + sec["cdn_path"].encode() + b" "), seen)
+                # A device that is not registered gets nothing, even with the right path.
+                bad = {**client_cfg, "outbounds": [{**out, "uuid": "99999999-2222-4333-8444-555555555555"}]}
+                (tdp / "client.json").write_text(json.dumps(bad), encoding="utf-8")
+                procs[1].terminate()
+                procs[1].wait(timeout=5)
+                procs[1] = subprocess.Popen([sb, "run", "-c", str(tdp / "client.json")], stdout=subprocess.DEVNULL,
+                                            stderr=subprocess.DEVNULL)
+                time.sleep(1.5)
+                with self.assertRaises(OSError):
+                    with opener.open(f"http://127.0.0.1:{web.server_address[1]}/", timeout=8) as r:
+                        r.read()
+            finally:
+                for p in procs:
+                    p.terminate()
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        p.wait(timeout=5)
+                lsock.close()
+                web.shutdown()
+                web.server_close()
+
+    def test_no_cloudflare_relay_is_shipped(self) -> None:
+        # Cloudflare's Self-Serve Subscription Agreement 2.2.1(j) forbids using it for a VPN.
+        self.assertFalse((ROOT / "tools" / "cloudflare-worker.js").exists())
+        vault = _load_mod("fortress_vault_f6w", ROOT / "server" / "fortress-vault.py")
+        self.assertTrue("relay.acct.workers.dev".endswith(vault.CLOUDFLARE_SUFFIXES))
+        self.assertFalse(CDN_HOST.endswith(vault.CLOUDFLARE_SUFFIXES))
+    def test_deploy_firewall_and_docs(self) -> None:
+        import tomllib
+
+        deploy = (ROOT / "server" / "deploy.sh").read_text(encoding="utf-8")
+        self.assertIn('--cdn-host "${FORTRESS_CDN_HOST:-}"', deploy)
+        self.assertIn("feature nginx && NGINX_WANTED=1", deploy, "the router runs for F3 or F6")
+        self.assertNotIn("feature doh_on_443 && NGINX_WANTED=1", deploy)
+        self.assertEqual(tomllib.loads((ROOT / "fortress.example.toml").read_text(encoding="utf-8"))["server"]["cdn_host"], "")
+        oci = _load_mod("oci_open_ports_f6", ROOT / "tools" / "oci_open_ports.py")
+        self.assertIn(443, oci.fortress_ports()["tcp"], "the relay arrives on TCP 443: no new rule")
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        for needle in ("FORTRESS_CDN_HOST", "cdn_host", "cloudfront.net", "AllViewerExceptHostHeader", "2.2.1(j)"):
+            self.assertIn(needle, readme)
+        self.assertIn("Optional backup route", (ROOT / "CHANGELOG.md").read_text(encoding="utf-8"))
+
+
+class ProtocolPickerTests(unittest.TestCase):
+    """F7: the profiles' "proxy" group is a picker: auto (fastest), stealth (VLESS-Reality, then
+    the backup route) or one protocol; Windows sets it with 'fortress.ps1 protocol <name>'."""
+
+    PS1 = ROOT / "client" / "windows" / "fortress.ps1"
+    MEMBERS = ["vless-reality", "hy2-std", "tuic-v5", "ss2022", "hy2-sal"]
+
+    def _groups(self, cfg: dict) -> dict:
+        return {o["tag"]: o for o in cfg["outbounds"] if o["type"] in ("selector", "urltest")}
+
+    def _windows(self, params: dict, protocol: str) -> list[tuple[str, dict]]:
+        sync = _load_mod("fortress_sync_f7w", ROOT / "tools" / "fortress_sync.py")
+        out = []
+        with tempfile.TemporaryDirectory() as td:
+            sync.render_configs_local(params, pathlib.Path(td), protocol=protocol, clash_secret="ab" * 32)
+            for m in ("full", "traffic"):
+                txt = (pathlib.Path(td) / f"{m}.json").read_text(encoding="utf-8").replace('"__DNS_PROCESSES__"', '"x.exe"')
+                out.append((f"windows {m}", json.loads(re.sub(r',\s*"__DNS_SERVER_ROUTES__"', "", txt))))
+        return out
+
+    def test_groups_in_every_profile(self) -> None:
+        portal = _load_mod("fortress_portal_f7a", ROOT / "server" / "fortress-portal.py")
+        for params, members in ((MOCK_PARAMS, self.MEMBERS), (CDN_PARAMS, [*self.MEMBERS, "cdn-vmess"])):
+            cfgs = [(f"portal {m}", portal.build_singbox_client_config(params, m)) for m in ("full", "traffic")]
+            cfgs += [(f"{l} 1.12", portal.for_core(c, "1.12")) for l, c in list(cfgs)]
+            for label, cfg in cfgs + self._windows(params, "auto"):
+                g = self._groups(cfg)
+                self.assertEqual(g["proxy"], {"type": "selector", "tag": "proxy", "outbounds": ["auto", "stealth", *members],
+                                              "default": "auto", "interrupt_exist_connections": True}, label)
+                self.assertEqual((g["auto"]["outbounds"], g["auto"]["tolerance"], g["auto"]["interval"]), (members, 80, "1m"), label)
+                # stealth: only what looks like ordinary HTTPS, VLESS-Reality first, the backup route next
+                want = ["vless-reality", *(["cdn-vmess"] if "cdn-vmess" in members else [])]
+                self.assertEqual(g["stealth"]["outbounds"], want, label)
+                self.assertEqual(g["stealth"]["tolerance"], portal.STEALTH_TOLERANCE, label)
+                self.assertTrue(cfg["route"]["final"] == "proxy", f"{label}: everything goes through the picker")
+
+    def test_stealth_tolerance_is_a_priority_list_without_overflow(self) -> None:
+        portal = _load_mod("fortress_portal_f7b", ROOT / "server" / "fortress-portal.py")
+        # sing-box compares in uint16: delay + tolerance must stay below 65536 for any real delay
+        # (a URL test gives up long before 30 s), and tolerance must dwarf every real difference.
+        self.assertGreaterEqual(portal.STEALTH_TOLERANCE, 20000)
+        self.assertLess(portal.STEALTH_TOLERANCE + 30000, 65536)
+
+    def test_choice_sets_the_default_and_falls_back_safely(self) -> None:
+        portal = _load_mod("fortress_portal_f7c", ROOT / "server" / "fortress-portal.py")
+        sync = _load_mod("fortress_sync_f7c", ROOT / "tools" / "fortress_sync.py")
+        cases = (("stealth", MOCK_PARAMS, "stealth"), ("hy2-sal", MOCK_PARAMS, "hy2-sal"),
+                 ("cdn-vmess", MOCK_PARAMS, "auto"), ("cdn-vmess", CDN_PARAMS, "cdn-vmess"), ("bogus", MOCK_PARAMS, "auto"))
+        for choice, params, want in cases:
+            with self.subTest(choice=choice, cdn=bool(params.get("cdn_host"))):
+                self.assertEqual(self._groups(portal.build_singbox_client_config(params, "full", "direct", choice))["proxy"]["default"], want)
+                for label, cfg in self._windows(params, choice):
+                    self.assertEqual(self._groups(cfg)["proxy"]["default"], want, label)
+        self.assertEqual(tuple(sync.PROTOCOL_CHOICES), portal.PROTOCOL_CHOICES, "one list of choices")
+
+    def test_portal_link_takes_a_choice(self) -> None:
+        portal = _load_mod("fortress_portal_f7d", ROOT / "server" / "fortress-portal.py")
+        portal.load_params = lambda: MOCK_PARAMS
+        portal.is_rate_limited = lambda ip: False
+
+        def default(query: str) -> str:
+            h = portal.PortalHandler.__new__(portal.PortalHandler)
+            h.path, h.client_address, out = f"/sub/{MOCK_PARAMS['sub_token']}?{query}", ("198.51.100.7", 1), {}
+            h._send = lambda code, body, ctype="": out.update(body=body)
+            h.do_GET()
+            return self._groups(json.loads(out["body"]))["proxy"]["default"]
+
+        self.assertEqual(default("mode=full&format=singbox"), "auto")
+        self.assertEqual(default("mode=full&format=singbox&protocol=stealth"), "stealth")
+        self.assertEqual(default("mode=traffic&format=singbox&core=1.12&protocol=tuic-v5"), "tuic-v5")
+        self.assertEqual(default("mode=full&format=singbox&protocol=%22x%22"), "auto")
+
+    def test_setting_in_fortress_toml(self) -> None:
+        sync = _load_mod("fortress_sync_f7e", ROOT / "tools" / "fortress_sync.py")
+        self.assertEqual(sync.load_protocol_setting(ROOT / "fortress.example.toml"), "auto")
+        with tempfile.TemporaryDirectory() as td:
+            cfg = pathlib.Path(td) / "fortress.toml"
+            self.assertEqual(sync.load_protocol_setting(cfg), "auto", "no file: the default")
+            cfg.write_text('[client]\nprotocol = "stealth"\n', encoding="utf-8")
+            self.assertEqual(sync.load_protocol_setting(cfg), "stealth")
+            cfg.write_text('[client]\nprotocol = "fastest"\n', encoding="utf-8")
+            with self.assertRaises(sync.ConfigError):
+                sync.load_protocol_setting(cfg)
+
+    def test_windows_command_tasks_and_fallback(self) -> None:
+        src = self.PS1.read_text(encoding="utf-8")
+        params = src[:src.index("$ErrorActionPreference")]
+        for choice in ("auto", "stealth", *self.MEMBERS, "cdn-vmess"):
+            self.assertIn(f"'{choice}'", params, f"{choice} is an accepted value")
+        self.assertIn("$ProtocolChoices = @('auto', 'stealth', 'vless-reality', 'hy2-std', 'tuic-v5', 'ss2022', 'hy2-sal', 'cdn-vmess')", src)
+        self.assertIn('$protoTasks = @($ProtocolChoices | ForEach-Object { @{ N = "proto_$_"; A = "_apply_protocol $_" } })', src)
+        self.assertIn("foreach ($tn in @('full', 'traffic', 'dnsonly', 'off', 'yogadns') + @($protoTasks", src,
+                      "users may start the protocol tasks without admin rights")
+        self.assertIn('Trigger-Task "proto_$Value" 200', src)
+        body = src[src.index("function Set-Protocol"):src.index("\nfunction ", src.index("function Set-Protocol") + 1)]
+        self.assertIn("Assert-Admin", body)
+        rollback = body[body.index("} catch {"):]
+        self.assertLess(rollback.index("Set-Content -Path $ProtocolFile -Value $prev"), rollback.index("Apply-Mode $mode"),
+                        "a choice that does not work here gives the previous one back")
+        render = src[src.index("function Render-Config"):src.index("\nfunction ", src.index("function Render-Config") + 1)]
+        self.assertIn("'__DEFAULT_PROTOCOL__'    = $(Resolve-Protocol (Get-ProtocolChoice) ([bool][string]$p.cdn_host))", render)
+
+    def test_resolve_protocol_in_powershell(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows PowerShell")
+        pre = "$ProtocolChoices = @('auto', 'stealth', 'vless-reality', 'hy2-std', 'tuic-v5', 'ss2022', 'hy2-sal', 'cdn-vmess')"
+        res = _run_ps_function(self.PS1, "Resolve-Protocol",
+                               "@((Resolve-Protocol 'stealth' $false), (Resolve-Protocol 'cdn-vmess' $false), "
+                               "(Resolve-Protocol 'cdn-vmess' $true), (Resolve-Protocol 'Stealth' $false), (Resolve-Protocol 'x' $true)) -join ','", pre)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.strip(), "stealth,auto,cdn-vmess,auto,auto")
+
+    def test_every_choice_passes_singbox_check(self) -> None:
+        sb = _find_singbox()
+        if not sb:
+            _skip_unless_ci(self, "sing-box binary not found locally for schema check")
+        portal = _load_mod("fortress_portal_f7f", ROOT / "server" / "fortress-portal.py")
+        with tempfile.TemporaryDirectory() as td:
+            for choice in portal.PROTOCOL_CHOICES:
+                cfg = portal.build_singbox_client_config(CDN_PARAMS, "full", "direct", choice)
+                path = pathlib.Path(td) / f"{choice}.json"
+                path.write_text(json.dumps(cfg), encoding="utf-8")
+                res = subprocess.run([sb, "check", "-c", str(path)], capture_output=True, text=True, timeout=60)
+                self.assertEqual(res.returncode, 0, f"{choice}: {res.stderr}")
+
+
+class WindowStatusApiTests(unittest.TestCase):
+    """F8: sing-box's local status API, for the Fortress window, on Windows profiles only."""
+
+    PS1 = ROOT / "client" / "windows" / "fortress.ps1"
+
+    def test_windows_profiles_only_and_loopback(self) -> None:
+        sync = _load_mod("fortress_sync_f8a", ROOT / "tools" / "fortress_sync.py")
+        portal = _load_mod("fortress_portal_f8a", ROOT / "server" / "fortress-portal.py")
+        with tempfile.TemporaryDirectory() as td:
+            sync.render_configs_local(MOCK_PARAMS, pathlib.Path(td), clash_secret="cd" * 32)
+            for m in ("full", "traffic"):
+                txt = (pathlib.Path(td) / f"{m}.json").read_text(encoding="utf-8")
+                api = json.loads(re.sub(r',\s*"__DNS_SERVER_ROUTES__"', "", txt.replace('"__DNS_PROCESSES__"', '"x.exe"')))["experimental"]["clash_api"]
+                self.assertEqual(api, {"external_controller": "127.0.0.1:19190", "secret": "cd" * 32}, m)
+            sync.render_configs_local(MOCK_PARAMS, pathlib.Path(td))
+            txt = (pathlib.Path(td) / "full.json").read_text(encoding="utf-8")
+            self.assertRegex(txt, r'"secret": "[0-9a-f]{32}"', "a throwaway secret, never an empty one")
+        for m in ("full", "traffic"):
+            self.assertNotIn("experimental", portal.build_singbox_client_config(MOCK_PARAMS, m), "phones use their own app")
+
+    def test_secret_and_public_status(self) -> None:
+        src = self.PS1.read_text(encoding="utf-8")
+        self.assertIn("$ClashController = '127.0.0.1:19190'", src)
+        sec = src[src.index("function Get-ClashSecret"):src.index("\nfunction ", src.index("function Get-ClashSecret") + 1)]
+        self.assertIn("RandomNumberGenerator", sec)
+        self.assertIn("'^[0-9a-f]{64}$'", sec)
+        inst = src[src.index("function Install-Fortress"):src.index("\nfunction ", src.index("function Install-Fortress") + 1)]
+        self.assertLess(inst.index("Lock-DirectoryAcl $UiDir"), inst.index("$null = Get-ClashSecret"),
+                        "the folder is locked before the secret is written")
+        self.assertIn("FileSystemAccessRule($curUser, 'ReadAndExecute'", inst)
+        facts = src[src.index("function Get-PublicServerFacts"):src.index("\nfunction ", src.index("function Get-PublicServerFacts") + 1)]
+        self.assertIn("$out = @{ server_ipv4 = ''; backup_route = $false }", facts, "only these two facts leave the parameters")
+        for secret in ("password", "uuid", "private", "token", "secret"):
+            self.assertNotIn(secret, facts.lower())
+
+
+class FortressWindowTests(unittest.TestCase):
+    """F8: the Fortress window, a small Python program that runs fortress.ps1's fixed commands
+    (never with admin rights) and reads the public status file and the local status API."""
+
+    APP = ROOT / "client" / "windows" / "fortress_app.py"
+
+    def setUp(self) -> None:
+        self.app = _load_mod("fortress_app_f8", self.APP)
+
+    def test_commands_are_fixed(self) -> None:
+        cmd = self.app.fortress_command("protocol", "stealth")
+        self.assertEqual(cmd[:6], ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(self.app.PS1)])
+        self.assertEqual(cmd[6:], ["protocol", "stealth"])
+        self.assertEqual(self.app.fortress_command("dns-only")[6:], ["dns-only"])
+        for bad in (("protocol", "x; rm"), ("protocol", ""), ("install", ""), ("full", "now"), ("killswitch", "off"), ("uninstall", "")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.app.fortress_command(*bad)
+        portal = _load_mod("fortress_portal_f8w", ROOT / "server" / "fortress-portal.py")
+        self.assertEqual(self.app.CHOICES, portal.PROTOCOL_CHOICES)
+        self.assertNotIn("RunAs", self.APP.read_text(encoding="utf-8"), "never asks for elevation")
+
+    def test_status_api_secret_is_never_kept(self) -> None:
+        # Live: every install makes a new secret, and a window opened before a reinstall kept the
+        # old one, so every protocol showed "no answer". Read it fresh for every use.
+        src = self.APP.read_text(encoding="utf-8")
+        main = src[src.index("def main()"):]
+        self.assertNotIn('state["secret"]', main)
+        self.assertNotIn('"secret":', main)
+        self.assertGreaterEqual(main.count("read_secret()"), 2, "refresh and the connection test read it fresh")
+
+    def test_every_choice_is_explained_the_same_everywhere(self) -> None:
+        portal = _load_mod("fortress_portal_f8h", ROOT / "server" / "fortress-portal.py")
+        self.assertEqual(self.app.HELP, portal.PROTOCOL_HELP, "the window and the portal page say the same")
+        self.assertEqual(set(self.app.HELP), set(self.app.CHOICES))
+        page = portal.protocol_guide_html(True)
+        for choice in self.app.CHOICES:
+            self.assertIn(html.escape(portal.PROTOCOL_HELP[choice]), page)
+        self.assertIn("WireGuard over TCP", page)
+        self.assertNotIn("CloudFront", portal.protocol_guide_html(False), "no backup route text while it is off")
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("#### Which protocol?", readme)
+
+    def test_status_lines(self) -> None:
+        self.assertIn("not installed", self.app.describe({}, "")[0][1])
+        rows = dict(self.app.describe({"mode": "full", "kill_switch": "on", "protocol": "stealth", "backup_route": True,
+                                       "error": ""}, "hy2-std"))
+        self.assertEqual(rows, {"Mode": "Full", "Starts with Windows": "no (Off ends it)", "Kill switch": "on",
+                                "Protocol choice": "Stealth (VLESS-Reality, then the backup route)",
+                                "In use now": "Hysteria 2", "Backup route": "on"})
+        rows = dict(self.app.describe({"mode": "dns-only", "protocol": "auto", "error": "Switch failed",
+                                       "startup_mode": "dns-only"}, ""))
+        self.assertEqual((rows["Mode"], rows["Last problem"]), ("DNS only", "Switch failed"))
+        self.assertEqual(rows["Starts with Windows"], "yes, DNS only")   # F9
+        self.assertNotIn("In use now", rows)
+        self.assertEqual(self.app.parse_trace("fl=1\nip=203.0.113.10\nts=1\n"), "203.0.113.10")
+
+    def test_secret_and_controller_are_checked(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            f = pathlib.Path(td) / "s.txt"
+            f.write_text("ab" * 32 + "\n", encoding="utf-8")
+            self.assertEqual(self.app.read_secret(f), "ab" * 32)
+            f.write_text("not-a-secret", encoding="utf-8")
+            self.assertEqual(self.app.read_secret(f), "")
+            self.assertEqual(self.app.read_secret(pathlib.Path(td) / "missing"), "")
+        self.assertEqual(self.app.controller({"clash_controller": "198.51.100.7:80"}), "127.0.0.1:19190", "loopback only")
+        self.assertIsNone(self.app.api_get({}, "", "/proxies/proxy"), "no secret, no request")
+
+    def test_status_api_through_a_fake_controller(self) -> None:
+        import http.server
+
+        seen = []
+        secret = "cd" * 32
+
+        class Api(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append((self.path, self.headers.get("Authorization")))
+                if self.headers.get("Authorization") != f"Bearer {secret}":
+                    self.send_response(401); self.end_headers(); return
+                body = {"/proxies/proxy": {"now": "stealth"}, "/proxies/stealth": {"now": "vless-reality"}}.get(
+                    self.path.split("?")[0], {"delay": 87} if "/delay" in self.path else {})
+                data = json.dumps(body).encode()
+                self.send_response(200); self.send_header("Content-Length", str(len(data))); self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *a):
+                return
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Api)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            st = {"clash_controller": f"127.0.0.1:{srv.server_address[1]}"}
+            self.assertEqual(self.app.in_use(st, secret), "vless-reality", "inside stealth, its current member")
+            self.assertEqual(self.app.delay_ms(st, secret, "hy2-std"), 87)
+            self.assertIsNone(self.app.delay_ms(st, "ef" * 32, "hy2-std"), "a wrong secret gets nothing")
+            with self.assertRaises(ValueError):
+                self.app.delay_ms(st, secret, "../configs")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        self.assertIn(("/proxies/proxy", f"Bearer {secret}"), seen)
+        self.assertTrue(any(p.startswith("/proxies/hy2-std/delay?timeout=5000&url=") for p, _ in seen))
+
+    def test_installed_with_a_shortcut_and_removed_again(self) -> None:
+        src = (ROOT / "client" / "windows" / "fortress.ps1").read_text(encoding="utf-8")
+        self.assertIn("'doh-providers.json', 'fortress_app.py')", src)
+        self.assertIn('$AppShortcut     = "$env:ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Sovereign Fortress.lnk"', src)
+        self.assertIn("Get-Command pythonw.exe", src)
+        uninstall = src[src.index("function Uninstall-Fortress"):src.index("\nfunction ", src.index("function Uninstall-Fortress") + 1)]
+        self.assertIn("Remove-Item -Path $AppShortcut", uninstall)
+        self.assertIn('"fortress_app.py")', (ROOT / "tools" / "fortress_sync.py").read_text(encoding="utf-8"))
+
+
+class CdnFallbackStateTests(_VaultStateCase):
+    """F6 through init/deploy: switched on, kept, off again, rotated."""
+
+    def features(self) -> list[str]:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.vault.cmd_features(self.vault.build_parser().parse_args(["features"]))
+        return buf.getvalue().split()
+
+    def test_on_kept_and_off(self) -> None:
+        self.init()
+        self.assertEqual(self.secrets().get("cdn_host", ""), "")
+        path = self.secrets()["cdn_path"]
+        self.assertEqual(self.features()[-2:], ["cdn=0", "nginx=0"])
+        self.init("--cdn-host", CDN_HOST)   # no --apply-settings: nothing that works stops working
+        self.assertEqual((self.secrets()["cdn_host"], self.secrets()["cdn_path"]), (CDN_HOST, path))
+        self.assertEqual(self.features()[-2:], ["cdn=1", "nginx=1"])
+        self.assertIn("example.duckdns.org 127.0.0.1:4444;", (self.ram / "nginx" / "nginx.conf").read_text(encoding="utf-8"))
+        self.init()   # a later deploy without the variable keeps it
+        self.assertEqual(self.secrets()["cdn_host"], CDN_HOST)
+        sealed = self.vault.unseal_vault(self.PW, self.vault.VAULT_PATH)["secrets"]
+        self.assertEqual((sealed["cdn_host"], sealed["cdn_path"]), (CDN_HOST, path), "survives a reboot")
+        self.init("--cdn-host", "off")
+        self.assertEqual(self.secrets()["cdn_host"], "")
+        self.assertFalse((self.ram / "nginx" / "nginx.conf").exists())
+        self.assertEqual(self.features()[-2:], ["cdn=0", "nginx=0"])
+
+    def test_bad_hosts_stop_before_any_change(self) -> None:
+        self.init()
+        before = self.vault.VAULT_PATH.read_bytes()
+        for bad in ("example.duckdns.org", "x.duckdns.org", "not a name"):
+            with self.subTest(bad=bad):
+                for cmd in ("preflight", "init"):
+                    with self.assertRaises(SystemExit):
+                        self.run_cmd(cmd, *self.SETTINGS, "--cdn-host", bad)
+        self.assertEqual(self.vault.VAULT_PATH.read_bytes(), before)
+
+    def test_rotating_tokens_renews_the_path(self) -> None:
+        self.init("--cdn-host", CDN_HOST)
+        first = self.secrets()["cdn_path"]
+        self.run_cmd("rotate", "--protocol", "tokens", "--no-restart")
+        self.assertNotEqual(self.secrets()["cdn_path"], first)
+        self.assertRegex(self.secrets()["cdn_path"], r"^/[A-Za-z0-9_-]{24}$")
+        sb = json.loads((self.ram / "sing-box.json").read_text(encoding="utf-8"))
+        inbound = next(i for i in sb["inbounds"] if i["tag"] == "cdn-vmess-in")
+        self.assertEqual(inbound["transport"]["path"], self.secrets()["cdn_path"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

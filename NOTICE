@@ -1,0 +1,38 @@
+Sovereign Fortress
+Copyright (c) 2026 the owner of this repository (the licensor). All rights reserved,
+except the limited rights the licence below grants.
+
+Licence: PolyForm Strict License 1.0.0 (see LICENSE). In short, you may only USE the
+software, and only for noncommercial purposes (personal, hobby, study, or by a charity,
+school, public research or government institution). You may NOT distribute it, share it,
+publish it, change it or build other works on it.
+
+Everything else needs the licensor's prior written permission, in particular:
+  - any commercial use, and any use by or for a company or other for-profit organisation;
+  - selling, renting, hosting or offering it as a service to others for money;
+  - distributing, publishing or sharing the software or any part of it;
+  - modified versions, forks or other works based on it.
+To ask for permission or a commercial licence, contact the owner of this repository.
+Permission is only valid in writing and only for what it names.
+
+No warranty and no liability: the software comes as is, and the licensor is not liable for
+any damages (LICENSE, "No Liability"). Read DISCLAIMER.md before you use the software.
+
+Copyright covers the whole work: the code, configuration templates, scripts, tests and
+documentation, and their selection and arrangement, whether or not a file carries the
+copyright line (JSON files cannot hold one).
+
+Name: "Sovereign Fortress" and any logo are not licensed. The licence grants no right to use
+them, for example to name, brand, market or endorse another product or service.
+
+Contributions: anyone who sends a change (a patch, pull request, issue text or suggestion)
+grants the licensor a perpetual, worldwide, royalty-free, irrevocable licence to use, change,
+relicense and distribute it in any way, including commercially, and confirms they have the
+right to grant it. Sending a change gives the sender no rights in the software.
+
+No implied rights: only the licence and a written grant signed by the licensor give
+permission. Silence, delay in enforcing, or tolerating a use is not permission. Anything done
+outside the licence ends it, as the licence's "Violations" section says.
+
+Third-party programs that Fortress downloads (sing-box, AdGuard Home, lego, wstunnel, WinSW,
+Python packages) are not covered by this licence; each keeps its own.

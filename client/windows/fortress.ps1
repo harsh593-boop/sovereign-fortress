@@ -1,0 +1,1562 @@
+# Copyright (c) 2026 the owner of this repository. All rights reserved.
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 -- see LICENSE and NOTICE.
+# No commercial or corporate use, redistribution or modification without written permission.
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Sovereign Fortress v2 Windows 11 Client Controller & Installer.
+.DESCRIPTION
+    Manages sing-box v1.14.3+ native Wintun (fortress0) in these modes:
+      - full:     All traffic + DNS inside VPN tunnel -> VPS AdGuard RAM resolver (F2).
+                  YogaDNS is paused and browser DoH policies are set while it runs.
+      - traffic:  All traffic (WebRTC STUN included) inside the tunnel EXCEPT DNS, which this
+                  PC keeps doing exactly as without the VPN, from its own connection: router or
+                  campus resolver, a manual address, Windows DoH, browser Secure DNS, YogaDNS,
+                  dnscrypt-proxy, the NextDNS app (F4). Touches no DNS setting at all.
+      - dns-only: No VPN. Windows' built-in DoH points at this device's Fortress DNS address
+                  (F5); YogaDNS is paused and browser DoH policies are set while it runs.
+      - off:      Stops everything and restores the state from before Fortress changed
+                  anything: firewall, interface DNS, DoH entries, browser policies, YogaDNS.
+    sing-box runs as the Windows service FortressSingBox (WinSW) and is restarted within
+    seconds if it exits (B8). Optional persistent kill switch: 'killswitch on' blocks all
+    outbound traffic except the tunnel, sing-box itself, loopback, LAN and DHCP while a mode
+    is active; only 'off' lifts it. A per-user watchdog shows a notification if the tunnel
+    stays down. 'wstunnel on|off' runs the WireGuard-over-WebSocket client as a service (B6).
+    Single UAC elevation at `install` registers SYSTEM scheduled tasks under \SovereignFortress\
+    so day-to-day mode switches run cleanly without extra UAC prompts.
+    F9: the last mode chosen (full, traffic or dns-only) starts with Windows, before anyone logs
+    in, and a SYSTEM start-up task keeps it working; 'off' ends both until a mode is chosen again
+    ([client] start_on_boot = false: every boot starts off).
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Position = 0)]
+    [ValidateSet('install', 'full', 'traffic', 'dns-only', 'off', 'status', 'uninstall', 'killswitch', 'wstunnel',
+                 'protocol', '_apply_full', '_apply_traffic', '_apply_dnsonly', '_apply_off', '_apply_protocol', '_watch',
+                 '_resume')]
+    [string]$Action = 'status',
+
+    # on|off for killswitch and wstunnel; a protocol choice (F7) for 'protocol'.
+    [Parameter(Position = 1)]
+    [ValidateSet('on', 'off', 'auto', 'stealth', 'vless-reality', 'hy2-std', 'tuic-v5', 'ss2022', 'hy2-sal', 'cdn-vmess')]
+    [string]$Value,
+
+    [string]$StageDir = "$env:LOCALAPPDATA\SovereignFortress\staging",
+    [string]$ParamsPath = "$env:ProgramData\SovereignFortress\params.json"
+)
+
+$ErrorActionPreference = 'Stop'
+$InstallDir = 'C:\Program Files\SovereignFortress'
+$DataDir    = "$env:ProgramData\SovereignFortress"
+$TaskFolder = '\SovereignFortress\'
+$FwGroup    = 'SovereignFortress-KillSwitch'
+$StateMode  = "$DataDir\mode.txt"
+# S7: $DataDir (params.json, active.json: keys and passwords) is SYSTEM + Administrators only.
+# Non-secret state for the unelevated 'status' command lives in a separate readable folder.
+$PublicDir  = "$DataDir\public"
+$StatusFile = "$PublicDir\status.json"
+$FwBackup   = "$DataDir\firewall-backup.json"
+$DohBackup  = "$DataDir\doh-policy-backup.json"
+$LogDir     = "$DataDir\logs"
+# B8: WinSW service wrappers live in the admin-only data folder (the wstunnel XML holds the
+# S12 path secret). WinSW reads <wrapper>.xml next to its own exe.
+$SvcDir      = "$DataDir\svc"
+$CoreSvc     = 'FortressSingBox'
+$CoreSvcExe  = "$SvcDir\fortress-singbox-svc.exe"
+$WsSvc       = 'FortressWstunnel'
+$WsSvcExe    = "$SvcDir\fortress-wstunnel-svc.exe"
+$KillSwitchFlag = "$DataDir\killswitch.txt"
+$ActiveConfig   = "$DataDir\active.json"
+# F4/F5: this PC before Fortress changed anything (YogaDNS state), and what DNS-only changed
+# (interface DNS servers, the Windows DoH entry, per-interface DoH registry), so 'off' and
+# every mode switch put it back exactly.
+$PreStateFile   = "$DataDir\pre-state.json"
+$DnsOnlyBackup  = "$DataDir\dnsonly-backup.json"
+$DnsOnlyRegDir  = "$DataDir\dnsonly-reg"
+# F7: which member of the profiles' "proxy" group is used: auto (fastest), stealth (VLESS-Reality,
+# then the backup route; nothing else) or one protocol. 'fortress.ps1 protocol <name>' sets it.
+$ProtocolChoices = @('auto', 'stealth', 'vless-reality', 'hy2-std', 'tuic-v5', 'ss2022', 'hy2-sal', 'cdn-vmess')
+$ProtocolFile    = "$DataDir\protocol.txt"
+# F8: sing-box's local status API (127.0.0.1 only) for the Fortress window. Its secret is
+# readable by SYSTEM, Administrators and the user who installed Fortress, nobody else.
+$UiDir           = "$DataDir\ui"
+$ClashSecretFile = "$UiDir\clash-secret.txt"
+$ClashController = '127.0.0.1:19190'
+$AppShortcut     = "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Sovereign Fortress.lnk"
+# F9: the mode Windows starts at boot. Written when a mode the user chose works, set to 'off' by
+# 'off', kept across reinstalls like the kill-switch choice. One change at a time: mode switches,
+# the start-up task and protocol switches take the same lock.
+$AutostartFile  = "$DataDir\autostart.txt"
+$AutostartModes = @('full', 'traffic', 'dns-only')
+$AutostartLog   = "$LogDir\autostart.log"
+$ExclusiveName  = 'Global\SovereignFortressChange'
+
+$YogaExePaths = @(
+    'C:\Program Files (x86)\YogaDNS\YogaDNS.exe',
+    'C:\Program Files\YogaDNS\YogaDNS.exe'
+)
+
+# B9: browser built-in DoH would bypass Full mode. These are the policy names each browser
+# actually reads (Firefox: DNSOverHTTPS\Enabled + Locked, not DnsOverHttpsMode).
+$PolicyRoot = 'HKLM:\SOFTWARE\Policies'
+$BrowserDohPolicies = @(
+    @{ Key = 'HKLM:\SOFTWARE\Policies\Google\Chrome';                Name = 'DnsOverHttpsMode'; Kind = 'String'; Data = 'off' },
+    @{ Key = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge';               Name = 'DnsOverHttpsMode'; Kind = 'String'; Data = 'off' },
+    @{ Key = 'HKLM:\SOFTWARE\Policies\BraveSoftware\Brave';          Name = 'DnsOverHttpsMode'; Kind = 'String'; Data = 'off' },
+    @{ Key = 'HKLM:\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS'; Name = 'Enabled';          Kind = 'DWord';  Data = 0 },
+    @{ Key = 'HKLM:\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS'; Name = 'Locked';           Kind = 'DWord';  Data = 1 }
+)
+# v2 backups (and v2's wrong Firefox value) are still restored correctly.
+$LegacyBrowserDohReg = @(
+    'HKLM:\SOFTWARE\Policies\Google\Chrome',
+    'HKLM:\SOFTWARE\Policies\Microsoft\Edge',
+    'HKLM:\SOFTWARE\Policies\Mozilla\Firefox'
+)
+
+function Test-IsAdmin {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $p  = New-Object Security.Principal.WindowsPrincipal($id)
+    return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Assert-Admin {
+    if (-not (Test-IsAdmin)) {
+        throw "Action '$Action' requires Administrator privileges. Run from an elevated PowerShell prompt (or trigger via scheduled task after install)."
+    }
+}
+
+# P1: helpers for one particular PC are the owner's own files, never part of Fortress:
+# %LOCALAPPDATA%\SovereignFortress\hooks\<name>.ps1, turned on with <name> = true under
+# [client.hooks] in fortress.toml, staged and installed into hooks\. Each defines
+# Invoke-FortressHook <event> (install, full, uninstall) and may define Get-FortressHookAdapter
+# (a pattern for the network adapters it takes care of). Settings with no secrets; the
+# unelevated front-end reads them too, so they sit in the public folder.
+$ClientSettingsFile = "$PublicDir\client-settings.json"
+$HookDir = "$InstallDir\hooks"
+$HookNamePattern = '^[a-z][a-z0-9_]{0,31}$'
+
+function Get-ClientSettings {
+    $s = @{ hooks = @{}; dns_path = 'direct'; protocol = 'auto'; start_on_boot = $true }
+    if (Test-Path $ClientSettingsFile) {
+        try {
+            $j = Get-Content -Path $ClientSettingsFile -Raw | ConvertFrom-Json
+            if ($j.hooks) {
+                foreach ($p in $j.hooks.PSObject.Properties) {
+                    if ($p.Name -cmatch $HookNamePattern -and $p.Value -is [bool]) { $s.hooks[$p.Name] = $p.Value }
+                }
+            }
+            if ($j.start_on_boot -is [bool]) { $s.start_on_boot = $j.start_on_boot }   # F9, from fortress.toml
+            if ($j.traffic -and $j.traffic.dns_path -in @('direct', 'tunnel')) { $s.dns_path = [string]$j.traffic.dns_path }
+            if ([string]$j.protocol -cin $ProtocolChoices) { $s.protocol = [string]$j.protocol }   # F7, from fortress.toml
+        } catch { Write-Warning "Ignoring unreadable $ClientSettingsFile ($($_.Exception.Message))" }
+    }
+    return $s
+}
+
+function Get-ProtocolChoice {
+    # F7: the choice made with 'fortress.ps1 protocol', else fortress.toml's [client] protocol.
+    if (Test-Path $ProtocolFile -ErrorAction SilentlyContinue) {
+        $c = (Get-Content -Path $ProtocolFile -Raw -ErrorAction SilentlyContinue)
+        if ($c -and $c.Trim() -cin $ProtocolChoices) { return $c.Trim() }
+    }
+    return (Get-ClientSettings).protocol
+}
+
+function Get-ClashSecret {
+    # F8: made once (64 hex characters), kept where only SYSTEM, Administrators and the installing
+    # user can read it. sing-box's local API answers nothing without it.
+    if (-not (Test-Path $ClashSecretFile)) {
+        New-Item -ItemType Directory -Path $UiDir -Force | Out-Null
+        $bytes = New-Object byte[] 32
+        [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+        [System.IO.File]::WriteAllText($ClashSecretFile, (($bytes | ForEach-Object { $_.ToString('x2') }) -join ''), [System.Text.UTF8Encoding]::new($false))
+    }
+    $s = (Get-Content -Path $ClashSecretFile -Raw).Trim()
+    if ($s -notmatch '^[0-9a-f]{64}$') { throw "$ClashSecretFile is malformed; delete it and run install again." }
+    return $s
+}
+
+function Get-HookFiles([switch]$All) {
+    # The installed hook files; without -All only those [client.hooks] turns on.
+    $enabled = (Get-ClientSettings).hooks
+    return @(Get-ChildItem -Path $HookDir -Filter '*.ps1' -File -ErrorAction SilentlyContinue | Where-Object {
+        $_.BaseName -cmatch $HookNamePattern -and ($All -or $enabled[$_.BaseName])
+    } | Sort-Object Name)
+}
+
+function Invoke-Hooks([string]$Event, [switch]$All) {
+    # -All: undo steps run whether or not a hook is still enabled (putting things back is safe).
+    # Each hook runs in its own scope, so their functions never mix.
+    foreach ($f in Get-HookFiles -All:$All) {
+        try {
+            & { param($File, $E) . $File; if (Get-Command Invoke-FortressHook -ErrorAction SilentlyContinue) { Invoke-FortressHook $E } } $f.FullName $Event
+        } catch { Write-Warning "Hook $($f.Name) ($Event) failed: $($_.Exception.Message)" }
+    }
+}
+
+function Get-HookAdapterPatterns {
+    # Network adapters the enabled hooks take care of in Full mode (they say so themselves).
+    $found = foreach ($f in Get-HookFiles) {
+        try {
+            & { param($File) . $File; if (Get-Command Get-FortressHookAdapter -ErrorAction SilentlyContinue) { [string](Get-FortressHookAdapter) } } $f.FullName
+        } catch { }
+    }
+    return @($found | Where-Object { $_ })
+}
+
+function Get-OtherVpnAdapters {
+    # P1: detection instead of killing: VPN-type adapters that are up, other than fortress0.
+    # Specific product names only: a bare "tun" would also match e.g. "Teredo Tunneling".
+    # Hooks may name more adapters (their own VPN app's).
+    $pattern = 'WireGuard|Wintun|TAP-Windows|OpenVPN|AnyConnect|Fortinet|PANGP|GlobalProtect|' +
+               'Juniper|Pulse Secure|Tailscale|ZeroTier|NordLynx|ProtonVPN|ExpressVPN|Mullvad|sing-tun'
+    foreach ($h in Get-HookAdapterPatterns) { $pattern += "|$h" }
+    return @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
+        $_.Status -eq 'Up' -and $_.Name -ne 'fortress0' -and
+        ($_.InterfaceDescription -match $pattern -or $_.Name -match $pattern)
+    })
+}
+
+function Confirm-NoOtherVpn([string]$Mode) {
+    # Returns $false only when someone at the keyboard says no; scripts and tasks just get the warning.
+    $others = Get-OtherVpnAdapters
+    if ($Mode -eq 'full') {   # the hooks deal with their own adapters when Full mode starts
+        foreach ($h in Get-HookAdapterPatterns) {
+            $others = @($others | Where-Object { $_.InterfaceDescription -notmatch $h -and $_.Name -notmatch $h })
+        }
+    }
+    if ($others.Count -eq 0) { return $true }
+    $list = ($others | ForEach-Object { "$($_.Name) ($($_.InterfaceDescription))" }) -join ', '
+    Write-Warning "Another VPN looks active: $list. Two VPNs fight over routes and DNS; disconnect it first."
+    if ([Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+        $answer = Read-Host "Start Fortress $Mode anyway? [y/N]"
+        return ($answer -match '^(y|yes)$')
+    }
+    return $true
+}
+
+function Install-ServiceWrapper([string]$Id, [string]$WrapperExe, [string]$Executable, [string]$Arguments, [string]$Description) {
+    # B8: WinSW restarts the process 2 s after any unexpected exit (then 2 s, 3 s; counter resets
+    # hourly). Every delay stays under the 5 s restart target, even after repeated crashes.
+    if (-not (Test-Path $WrapperExe)) { throw "Missing $WrapperExe. Run 'python tools\fortress_sync.py stage' and 'install' again." }
+    $e = { param([string]$s) [Security.SecurityElement]::Escape($s) }
+    $xml = @"
+<service>
+  <id>$Id</id>
+  <name>$(& $e $Description)</name>
+  <description>$(& $e $Description)</description>
+  <executable>$(& $e $Executable)</executable>
+  <arguments>$(& $e $Arguments)</arguments>
+  <workingdirectory>$(& $e $DataDir)</workingdirectory>
+  <startmode>Manual</startmode>
+  <onfailure action="restart" delay="2 sec"/>
+  <onfailure action="restart" delay="2 sec"/>
+  <onfailure action="restart" delay="3 sec"/>
+  <resetfailure>1 hour</resetfailure>
+  <stoptimeout>10 sec</stoptimeout>
+  <logpath>$(& $e $LogDir)</logpath>
+  <log mode="roll-by-size"><sizeThreshold>1024</sizeThreshold><keepFiles>2</keepFiles></log>
+</service>
+"@
+    New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
+    [System.IO.File]::WriteAllText([IO.Path]::ChangeExtension($WrapperExe, '.xml'), $xml, [System.Text.UTF8Encoding]::new($false))
+    if (-not (Get-Service -Name $Id -ErrorAction SilentlyContinue)) {
+        $out = & $WrapperExe install 2>&1
+        if ($LASTEXITCODE -ne 0) { throw "Installing service $Id failed: $out" }
+    }
+    # An existing service picks up the rewritten XML at its next start, except the restart
+    # delays: Windows keeps those from the first install, so set them here every time (B8).
+    $out = & sc.exe failure $Id reset= 3600 actions= restart/2000/restart/2000/restart/3000 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "Setting the restart delays of service $Id failed: $out" }
+}
+
+function Remove-ServiceWrapper([string]$Id, [string]$WrapperExe) {
+    if (Get-Service -Name $Id -ErrorAction SilentlyContinue) {
+        Stop-Service -Name $Id -Force -ErrorAction SilentlyContinue
+        if (Test-Path $WrapperExe) { & $WrapperExe uninstall 2>&1 | Out-Null } else { sc.exe delete $Id | Out-Null }
+    }
+}
+
+function Stop-FortressCore {
+    if (Get-Service -Name $CoreSvc -ErrorAction SilentlyContinue) {
+        Stop-Service -Name $CoreSvc -Force -ErrorAction SilentlyContinue
+    }
+    # Also stop any v2-style sing-box started outside the service.
+    Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+        $_.Name -eq 'sing-box.exe' -and $_.ExecutablePath -eq "$InstallDir\sing-box.exe"
+    } | ForEach-Object {
+        Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+    Start-Sleep -Milliseconds 500
+}
+
+function Start-FortressCore {
+    if (-not (Get-Service -Name $CoreSvc -ErrorAction SilentlyContinue)) {
+        throw "Service $CoreSvc is not installed. Run 'fortress.ps1 install' elevated."
+    }
+    Start-Service -Name $CoreSvc
+}
+
+function Test-KillSwitchEnabled {
+    return (Test-Path $KillSwitchFlag) -and ((Get-Content $KillSwitchFlag -Raw).Trim() -eq 'on')
+}
+
+function Get-KillSwitchRuleSpecs {
+    # B8: with DefaultOutboundAction=Block, only these may leave the machine. Windows Firewall
+    # lets block rules win over allow rules, so the kill switch is "default block + allow list".
+    # Loopback needs no rule: Windows Firewall never filters it (and rejects loopback addresses).
+    $common = @{ Group = $FwGroup; Direction = 'Outbound'; Action = 'Allow'; Profile = 'Any' }
+    $specs = @(
+        @{ DisplayName = 'SovereignFortress KS - sing-box core'; Program = "$InstallDir\sing-box.exe"; Core = $true },
+        @{ DisplayName = 'SovereignFortress KS - wstunnel client'; Program = "$InstallDir\wstunnel.exe"; Core = $true },
+        @{ DisplayName = 'SovereignFortress KS - tunnel interface'; InterfaceAlias = 'fortress0'; Core = $true },
+        @{ DisplayName = 'SovereignFortress KS - LAN'; RemoteAddress = @('LocalSubnet', '10.0.0.0/8', '172.16.0.0/12',
+            '192.168.0.0/16', '169.254.0.0/16', 'fe80::/10', 'fc00::/7') },
+        @{ DisplayName = 'SovereignFortress KS - LAN discovery'; RemoteAddress = @('224.0.0.0/4', '255.255.255.255',
+            'ff02::1', 'ff02::2', 'ff02::fb', 'ff02::1:2', 'ff02::1:3') },
+        @{ DisplayName = 'SovereignFortress KS - DHCP'; Protocol = 'UDP'; LocalPort = @('68', '546'); RemotePort = @('67', '547'); Core = $true }
+    )
+    return $specs | ForEach-Object { $_ + $common }
+}
+
+function Add-KillSwitchRule([hashtable]$Spec) {
+    $rule = $Spec.Clone()
+    $rule.Remove('Core')
+    try {
+        New-NetFirewallRule @rule -ErrorAction Stop | Out-Null
+        return
+    } catch {
+        if (-not $rule.ContainsKey('RemoteAddress')) { throw }
+    }
+    # Windows rejects some special addresses in some builds; keep every one it accepts.
+    foreach ($addr in $rule.RemoteAddress) {
+        $one = $rule.Clone()
+        $one.RemoteAddress = $addr
+        $one.DisplayName = "$($rule.DisplayName) ($addr)"
+        try { New-NetFirewallRule @one -ErrorAction Stop | Out-Null }
+        catch { Write-Warning "Kill switch: Windows Firewall does not accept $addr; skipped." }
+    }
+}
+
+function Get-MissingKeyChain([string]$Key) {
+    # Keys below $PolicyRoot that do not exist yet, deepest first (what New-Item -Force creates).
+    $missing = @()
+    $k = $Key
+    while ($k -and $k.Length -gt $PolicyRoot.Length -and -not (Test-Path $k)) {
+        $missing += $k
+        $k = Split-Path $k -Parent
+    }
+    return $missing
+}
+
+function Disable-BrowserDoh {
+    # Snapshot once (exact kind and data of every value we touch, and every key we create),
+    # then apply. A v2-format snapshot is restored first, then replaced by a v3 one.
+    if (Test-Path $DohBackup) {
+        $existing = Get-Content -Path $DohBackup -Raw | ConvertFrom-Json
+        if ($existing.version -eq 3) { $snapTaken = $true } else { Restore-BrowserDoh; $snapTaken = $false }
+    } else { $snapTaken = $false }
+    if (-not $snapTaken) {
+        $created = New-Object System.Collections.ArrayList
+        $values = New-Object System.Collections.ArrayList
+        foreach ($p in $BrowserDohPolicies) {
+            foreach ($k in Get-MissingKeyChain $p.Key) { if (-not $created.Contains($k)) { [void]$created.Add($k) } }
+            $entry = [ordered]@{ key = $p.Key; name = $p.Name; existed = $false; kind = $null; data = $null }
+            if (Test-Path $p.Key) {
+                $item = Get-Item -Path $p.Key
+                if ($item.GetValueNames() -contains $p.Name) {
+                    $entry.existed = $true
+                    $entry.kind = [string]$item.GetValueKind($p.Name)
+                    $entry.data = $item.GetValue($p.Name, $null, 'DoNotExpandEnvironmentNames')
+                }
+            }
+            [void]$values.Add($entry)
+        }
+        $snap = [ordered]@{ version = 3; created_keys = @($created); values = @($values) }
+        [System.IO.File]::WriteAllText($DohBackup, ($snap | ConvertTo-Json -Depth 5), [System.Text.UTF8Encoding]::new($false))
+    }
+    foreach ($p in $BrowserDohPolicies) {
+        if (-not (Test-Path $p.Key)) { New-Item -Path $p.Key -Force | Out-Null }
+        New-ItemProperty -Path $p.Key -Name $p.Name -Value $p.Data -PropertyType $p.Kind -Force | Out-Null
+    }
+}
+
+function Restore-BrowserDoh {
+    if (-not (Test-Path $DohBackup)) { return }
+    $snap = Get-Content -Path $DohBackup -Raw | ConvertFrom-Json
+    if ($snap.version -eq 3) {
+        foreach ($v in $snap.values) {
+            if ($v.existed) {
+                if (-not (Test-Path $v.key)) { New-Item -Path $v.key -Force | Out-Null }
+                $data = $v.data
+                if ($v.kind -eq 'Binary') { $data = [byte[]]@($v.data) }
+                elseif ($v.kind -eq 'MultiString') { $data = [string[]]@($v.data) }
+                New-ItemProperty -Path $v.key -Name $v.name -Value $data -PropertyType $v.kind -Force | Out-Null
+            } elseif (Test-Path $v.key) {
+                Remove-ItemProperty -Path $v.key -Name $v.name -ErrorAction SilentlyContinue
+            }
+        }
+        foreach ($k in $snap.created_keys) {   # deepest first; only if we left them empty
+            if (Test-Path $k) {
+                $item = Get-Item -Path $k
+                if ($item.ValueCount -eq 0 -and $item.SubKeyCount -eq 0) { Remove-Item -Path $k -Force }
+            }
+        }
+    } else {
+        foreach ($rp in $LegacyBrowserDohReg) {   # v2 format: { "<key>": "<old value>" | null }
+            $orig = $snap.$rp
+            if ($null -eq $orig) {
+                if (Test-Path $rp) { Remove-ItemProperty -Path $rp -Name 'DnsOverHttpsMode' -ErrorAction SilentlyContinue }
+            } else {
+                if (-not (Test-Path $rp)) { New-Item -Path $rp -Force | Out-Null }
+                Set-ItemProperty -Path $rp -Name 'DnsOverHttpsMode' -Value $orig -Type String
+            }
+        }
+    }
+    Remove-Item -Path $DohBackup -Force -ErrorAction SilentlyContinue
+}
+
+function Enable-KillSwitch {
+    # Opt-in (default off). When off, the tunnel relies on sing-box's routes and its in-memory
+    # WFP filters, which vanish if sing-box dies; the service restarts it within seconds.
+    if (-not (Test-KillSwitchEnabled)) { return }
+    if (-not (Test-Path $FwBackup)) {
+        $snap = @{}
+        foreach ($p in Get-NetFirewallProfile -Name Domain, Private, Public) { $snap[$p.Name] = [string]$p.DefaultOutboundAction }
+        $snap | ConvertTo-Json | Set-Content -Path $FwBackup -Encoding UTF8
+    }
+    # Rules already there (a mode switched, or the start-up task restarted it, while the kill
+    # switch is on) go only after the new ones are in: removing them first blocked sing-box itself
+    # for a moment under the still-active Block (live finding, F9).
+    $old = @(Get-NetFirewallRule -Group $FwGroup -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.Name })
+    try {
+        foreach ($spec in Get-KillSwitchRuleSpecs) { Add-KillSwitchRule $spec }
+    } catch {
+        # A core allow rule failed: take the new rules back; never switch to Block with an
+        # incomplete allow list.
+        Get-NetFirewallRule -Group $FwGroup -ErrorAction SilentlyContinue | Where-Object { $old -notcontains [string]$_.Name } |
+            Remove-NetFirewallRule -ErrorAction SilentlyContinue
+        if ($old.Count -eq 0) { Disable-KillSwitchRulesOnly }
+        throw "Kill switch NOT enabled (firewall unchanged): $($_.Exception.Message)"
+    }
+    if ($old.Count -gt 0) {
+        Get-NetFirewallRule -Group $FwGroup -ErrorAction SilentlyContinue | Where-Object { $old -contains [string]$_.Name } |
+            Remove-NetFirewallRule -ErrorAction SilentlyContinue
+    }
+    Set-NetFirewallProfile -Name Domain, Private, Public -DefaultOutboundAction Block
+}
+
+function Disable-KillSwitchRulesOnly {
+    Get-NetFirewallRule -Group $FwGroup -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+}
+
+function Disable-KillSwitch {
+    if (Test-Path $FwBackup) {
+        $saved = Get-Content -Path $FwBackup -Raw | ConvertFrom-Json
+        foreach ($name in @('Domain', 'Private', 'Public')) {
+            $act = $saved.$name
+            if ($act -in @('Allow', 'NotConfigured')) {
+                Set-NetFirewallProfile -Name $name -DefaultOutboundAction $act
+            }
+        }
+        Remove-Item -Path $FwBackup -Force -ErrorAction SilentlyContinue
+    }
+    Disable-KillSwitchRulesOnly
+}
+
+function Expand-DohLists([string]$Raw) {
+    # F2: splice the DoH-provider list (names + IPv4 ranges) into the Full-mode template.
+    if ($Raw -notmatch '__DOH_(DOMAINS|IPS)__') { return $Raw }
+    $listPath = Join-Path $InstallDir 'doh-providers.json'
+    if (-not (Test-Path $listPath)) { throw "Missing $listPath. Run 'python tools\fortress_sync.py stage' and 'install' again." }
+    $list = Get-Content -Path $listPath -Raw | ConvertFrom-Json
+    $domains = @($list.domains | Where-Object { $_ -match '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$' })
+    $nets = @($list.ipv4 | Where-Object { $_ -match '^\d{1,3}(\.\d{1,3}){3}/\d{1,2}$' })
+    if ($domains.Count -eq 0 -or $nets.Count -eq 0) { throw "$listPath has no valid domains or ipv4 entries" }
+    $Raw = $Raw.Replace('"__DOH_DOMAINS__"', (($domains | ForEach-Object { '"' + $_ + '"' }) -join ', '))
+    $Raw = $Raw.Replace('"__DOH_IPS__"', (($nets | ForEach-Object { '"' + $_ + '"' }) -join ', '))
+    if ($Raw -match '__DNS_PROCESSES__') {
+        # F4: DNS programs whose own traffic Traffic mode sends straight out (user-editable list).
+        $procs = @($list.processes | Where-Object { $_ -match '^[A-Za-z0-9._ -]{1,64}\.exe$' })
+        if ($procs.Count -eq 0) { throw "$listPath has no valid 'processes' entries" }
+        $Raw = $Raw.Replace('"__DNS_PROCESSES__"', (($procs | ForEach-Object { '"' + $_ + '"' }) -join ', '))
+    }
+    return $Raw
+}
+
+function Format-CdnOutbound($p) {
+    # F6: the backup route for a blocked server address (VMess over WebSocket + TLS through the
+    # CDN relay), as JSON for the template, or '' while the server has it off. Same settings as
+    # the portal's cdn_outbound and tools/fortress_sync.py; every value is checked before use.
+    $h = [string]$p.cdn_host; $path = [string]$p.cdn_path; $id = [string]$p.uuid
+    if ([string]::IsNullOrEmpty($h)) { return '' }
+    if ($h -cnotmatch '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$' -or
+        $path -cnotmatch '^/[A-Za-z0-9_-]{16,64}$' -or
+        $id -cnotmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') {
+        throw "params.json has a malformed cdn_host, cdn_path or uuid. Nothing was changed: sync again."
+    }
+    return ('{"type": "vmess", "tag": "cdn-vmess", "server": "' + $h + '", "server_port": 443, "uuid": "' + $id +
+        '", "security": "auto", "packet_encoding": "xudp", "tls": {"enabled": true, "server_name": "' + $h +
+        '", "alpn": ["http/1.1"], "utls": {"enabled": true, "fingerprint": "chrome"}}, "transport": {"type": "ws", "path": "' +
+        $path + '", "headers": {"Host": "' + $h + '"}}}')
+}
+
+function Get-PhysicalDnsInterfaces {
+    # The interfaces Windows really resolves through: up, with an IPv4 default route, not the tunnel.
+    return @(Get-NetIPConfiguration -ErrorAction SilentlyContinue | Where-Object {
+        $_.IPv4DefaultGateway -and $_.InterfaceAlias -ne 'fortress0' -and $_.NetAdapter.Status -eq 'Up'
+    })
+}
+
+function Get-LocalDnsServerRoutes([string]$ServerIp) {
+    # F4: this PC's own DNS servers as /32 tunnel routes, so DNS to an on-link LAN resolver also
+    # enters the tunnel and leaves through its 'direct' rule (strict_route blocks port 53 on
+    # other interfaces). Loopback (a local DNS proxy) and the VPS itself are never routed.
+    $out = New-Object System.Collections.ArrayList
+    foreach ($if in Get-PhysicalDnsInterfaces) {
+        $addrs = (Get-DnsClientServerAddress -InterfaceIndex $if.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses
+        foreach ($a in @($addrs)) {
+            if ($a -match '^\d{1,3}(\.\d{1,3}){3}$' -and $a -notmatch '^(127\.|169\.254\.|0\.)' -and $a -ne $ServerIp -and -not $out.Contains("$a/32")) {
+                [void]$out.Add("$a/32")
+            }
+        }
+    }
+    return @($out)
+}
+
+function Resolve-Protocol([string]$Choice, [bool]$HasCdn) {
+    # F7: a choice the profile really has, else auto (sing-box refuses an unknown default).
+    if ($Choice -cnotin $ProtocolChoices -or ($Choice -eq 'cdn-vmess' -and -not $HasCdn)) { return 'auto' }
+    return $Choice
+}
+
+function Render-Config([string]$Mode, [string]$OutPath = $ActiveConfig, [bool]$StrictRoute = $true) {
+    $tmplName = if ($Mode -eq 'full') { 'full.template.json' } else { 'traffic.template.json' }
+    $tmplPath = Join-Path $InstallDir $tmplName
+    if (-not (Test-Path $tmplPath)) { throw "Missing template: $tmplPath" }
+    if (-not (Test-Path $ParamsPath)) { throw "Missing synced params: $ParamsPath (run tools/fortress_sync.py first)" }
+
+    $p = Get-Content -Path $ParamsPath -Raw | ConvertFrom-Json
+    # F4: Traffic mode leaves DNS to whatever this PC already uses, so it needs no resolver profile.
+    if ($Mode -eq 'full' -and [string]::IsNullOrWhiteSpace([string]$p.dns_vip)) {
+        # F2 profiles resolve through the server's DNS VIP, which only an updated server has.
+        throw "Full mode needs a server updated for this client (params.json has no dns_vip). Nothing was changed: update the server, then reinstall this client."
+    }
+    $raw = Get-Content -Path $tmplPath -Raw -Encoding UTF8
+    $placeholders = @([regex]::Matches($raw, '__[A-Z0-9_]+__') | ForEach-Object { $_.Value } | Select-Object -Unique)
+    # F4 dns_path = tunnel: DNS to public resolvers goes through the VPN, with this device's
+    # "-traffic" login (P8), so the server sends it on to the same resolver instead of AdGuard.
+    $dnsOutbound = 'direct'
+    if ($Mode -eq 'traffic' -and (Get-ClientSettings).dns_path -eq 'tunnel') {
+        if (-not $p.traffic_login) { throw "dns_path = tunnel needs a server with per-device logins (P8): update the server, then sync again." }
+        $dnsOutbound = 'proxy'
+        foreach ($k in @('uuid', 'hy2_password', 'tuic_password', 'ss2022_password')) { $p.$k = $p.traffic_login.$k }
+    }
+    $map = @{
+        '__DNS_OUTBOUND__'        = $dnsOutbound
+        '__SERVER_IPV4__'         = $p.server_ipv4
+        '__DOMAIN__'              = $p.domain
+        '__REALITY_SNI__'         = $p.reality_sni
+        '__UUID__'                = $p.uuid
+        '__REALITY_PUBLIC_KEY__'  = $p.reality_public_key
+        '__REALITY_SHORT_ID__'    = $p.reality_short_id
+        '__HY2_PASSWORD__'        = $p.hy2_password
+        '__SALAMANDER_PASSWORD__' = $p.salamander_password
+        '__TUIC_PASSWORD__'       = $p.tuic_password
+        '__SS2022_PASSWORD__'     = $p.ss2022_password
+        '__DNS_VIP__'             = $(if ($p.dns_vip) { $p.dns_vip } else { '10.255.255.53' })
+        # F3: AdGuard's DoT certificate is for the DNS name once the server has one.
+        '__DNS_TLS_NAME__'        = $(if ($p.dns_domain) { $p.dns_domain } else { $p.domain })
+        # F7: what the "proxy" group starts with; the backup route only while the server has it on.
+        '__DEFAULT_PROTOCOL__'    = $(Resolve-Protocol (Get-ProtocolChoice) ([bool][string]$p.cdn_host))
+        '__CLASH_SECRET__'        = $(Get-ClashSecret)   # F8: the window's local status API
+    }
+    foreach ($k in $map.Keys) {
+        $raw = $raw.Replace($k, [string]$map[$k])
+    }
+    $raw = Expand-DohLists $raw
+    # F6: the backup route, last in the urltest group (with the -traffic UUID in tunnel mode).
+    $cdn = Format-CdnOutbound $p
+    if ($cdn) {
+        $raw = $raw.Replace('"__CDN_MEMBER__"', '"cdn-vmess"').Replace('"__CDN_OUTBOUND__"', $cdn)
+    } else {
+        $raw = [regex]::Replace($raw, ',\s*"__CDN_(MEMBER|OUTBOUND)__"', '')
+    }
+    if ($Mode -eq 'traffic') {
+        $extra = (Get-LocalDnsServerRoutes ([string]$p.server_ipv4) | ForEach-Object { ', "' + $_ + '"' }) -join ''
+        $raw = [regex]::Replace($raw, ',\s*"__DNS_SERVER_ROUTES__"', $extra)
+        # strict_route on Windows = firewall rules that block DNS outside the tunnel. Traffic
+        # mode wants this PC's DNS to work as without the VPN; Apply-Mode drops it if needed.
+        if (-not $StrictRoute) { $raw = $raw.Replace('"strict_route": true', '"strict_route": false') }
+    }
+    foreach ($ph in @($placeholders)) {
+        if ($raw.Contains($ph)) { throw "Template $tmplName left a placeholder unfilled: $ph" }
+    }
+    $outPath = $OutPath  # Apply-Mode renders beside active.json, then moves it into place
+    [System.IO.File]::WriteAllText($outPath, $raw, [System.Text.UTF8Encoding]::new($false))
+
+    $chk = & "$InstallDir\sing-box.exe" check -c $outPath 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "sing-box check failed on ${outPath}:`n$chk"
+    }
+    return $outPath
+}
+
+function Wait-TunInterface {
+    for ($i = 0; $i -lt 30; $i++) {
+        $iface = Get-NetAdapter -Name 'fortress0' -ErrorAction SilentlyContinue
+        if ($iface -and $iface.Status -eq 'Up') { return $true }
+        Start-Sleep -Milliseconds 300
+    }
+    return $false
+}
+
+function Test-TunnelDns {
+    # The tunnel is only usable if its DNS answers (sing-box answers on the TUN DNS address).
+    for ($i = 0; $i -lt 30; $i++) {
+        try {
+            if (Resolve-DnsName -Name 'example.com' -Type A -Server '172.19.0.2' -DnsOnly -QuickTimeout -ErrorAction Stop) { return $true }
+        } catch { }
+        Start-Sleep -Milliseconds 500
+    }
+    return $false
+}
+
+function Test-SystemDns([switch]$ExpectFortressBlock) {
+    # This PC's own resolver path answers. With -ExpectFortressBlock the answer must also come
+    # from Fortress AdGuard (a known ad domain resolves to 0.0.0.0).
+    for ($i = 0; $i -lt 20; $i++) {
+        Clear-DnsClientCache -ErrorAction SilentlyContinue
+        try {
+            $null = Resolve-DnsName -Name 'example.com' -Type A -DnsOnly -QuickTimeout -ErrorAction Stop
+            if (-not $ExpectFortressBlock) { return $true }
+            $ad = Resolve-DnsName -Name 'doubleclick.net' -Type A -DnsOnly -QuickTimeout -ErrorAction Stop
+            if (@($ad | Where-Object { $_.IPAddress -eq '0.0.0.0' }).Count -gt 0) { return $true }
+        } catch { }
+        Start-Sleep -Milliseconds 500
+    }
+    return $false
+}
+
+function Test-TrafficTunnel([string]$Vip) {
+    # Traffic mode answers no DNS itself; the tunnel works if Fortress's DNS address (routed
+    # through the proxy by its own rule) answers.
+    for ($i = 0; $i -lt 30; $i++) {
+        try {
+            if (Resolve-DnsName -Name 'example.com' -Type A -Server $Vip -DnsOnly -QuickTimeout -ErrorAction Stop) { return $true }
+        } catch { }
+        Start-Sleep -Milliseconds 500
+    }
+    return $false
+}
+
+function Get-CurrentMode {
+    if (Test-Path $StateMode) { return (Get-Content $StateMode -Raw).Trim() }
+    return 'off'
+}
+
+function Test-YogaInstalled { return [bool]($YogaExePaths | Where-Object { Test-Path $_ } | Select-Object -First 1) }
+function Test-YogaRunning { return [bool](Get-Process -Name 'YogaDNS' -ErrorAction SilentlyContinue) }
+
+function Stop-YogaDns {
+    $yogaProc = Get-Process -Name 'YogaDNS' -ErrorAction SilentlyContinue
+    if ($yogaProc) {
+        $yogaProc | ForEach-Object { $null = $_.CloseMainWindow() }
+        Start-Sleep -Milliseconds 600
+        Stop-Process -Name 'YogaDNS' -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Start-YogaDns {
+    # YogaDNS must run in the user's session (its driver attaches there): the 'yogadns' task.
+    if (Test-YogaRunning) { return }
+    Start-ScheduledTask -TaskPath $TaskFolder -TaskName 'yogadns' -ErrorAction SilentlyContinue
+    for ($i = 0; $i -lt 20 -and -not (Test-YogaRunning); $i++) { Start-Sleep -Milliseconds 250 }
+}
+
+function Save-PreState {
+    # F4/F5: taken once, when the first mode starts from 'off'; 'off' removes it.
+    if (Test-Path $PreStateFile) { return }
+    $mode = Get-CurrentMode
+    # A mode set by an older client: its 'off' always restarted an installed YogaDNS.
+    $yoga = if ($mode -eq 'off') { Test-YogaRunning } else { Test-YogaInstalled }
+    $snap = [ordered]@{ version = 1; yogadns_running = [bool]$yoga; taken_in_mode = $mode
+                        taken_utc = (Get-Date).ToUniversalTime().ToString('o') }
+    [System.IO.File]::WriteAllText($PreStateFile, ($snap | ConvertTo-Json), [System.Text.UTF8Encoding]::new($false))
+}
+
+function Restore-YogaDnsState {
+    # Start YogaDNS again if it ran before Fortress. Never stop one the user started meanwhile.
+    if (-not (Test-Path $PreStateFile) -and (Get-CurrentMode) -eq 'off') { return }  # nothing to undo
+    $want = Test-YogaInstalled  # no snapshot (mode set by an older client): previous behaviour
+    if (Test-Path $PreStateFile) {
+        try { $want = [bool](Get-Content $PreStateFile -Raw | ConvertFrom-Json).yogadns_running } catch { }
+    }
+    if ($want) { Start-YogaDns }
+}
+
+function Get-RegTreeDump([string]$Path) {
+    # Every key and value below $Path, as sorted text: to compare a state before and after.
+    if (-not (Test-Path $Path)) { return '' }
+    $lines = foreach ($item in @(Get-Item $Path) + @(Get-ChildItem $Path -Recurse -ErrorAction SilentlyContinue)) {
+        $vals = ($item.GetValueNames() | Sort-Object | ForEach-Object { "$_=$($item.GetValueKind($_)):$($item.GetValue($_, $null, 'DoNotExpandEnvironmentNames'))" }) -join ';'
+        "$($item.Name)|$vals"
+    }
+    return (@($lines) | Sort-Object) -join "`n"
+}
+
+function Get-DnsOnlyTarget {
+    if (-not (Test-Path $ParamsPath)) { throw "Missing synced params: $ParamsPath" }
+    $p = Get-Content -Path $ParamsPath -Raw | ConvertFrom-Json
+    $dns = [string]$p.dns_domain
+    if (-not $dns) { throw "DNS-only needs Fortress DNS on the server (F3: dns_domain). Nothing was changed." }
+    $names = @($p.devices.PSObject.Properties.Name)
+    $name = if ($names -contains 'pc') { 'pc' } else { $names | Select-Object -First 1 }
+    $cid = [string]$p.devices.$name
+    if ($dns -notmatch '^[a-z0-9.-]+\.duckdns\.org$' -or $cid -notmatch '^[a-z0-9][a-z0-9-]{0,62}$' -or
+        [string]$p.server_ipv4 -notmatch '^\d{1,3}(\.\d{1,3}){3}$') {
+        throw "params.json has no usable DNS name, device ClientID or server address. Nothing was changed."
+    }
+    # DoH on 443 works on networks that allow nothing else; 8445 when the server has no 443 route.
+    $tmpl = if ($p.doh_on_443) { "https://$dns/dns-query/$cid" } else { "https://${dns}:8445/dns-query/$cid" }
+    return @{ Server = [string]$p.server_ipv4; Template = $tmpl; Device = $name }
+}
+
+function Enable-DnsOnlySettings([hashtable]$Target) {
+    # F5: snapshot exactly what is changed, write the snapshot, then change it.
+    Restore-DnsOnlySettings
+    $ifs = Get-PhysicalDnsInterfaces
+    if ($ifs.Count -eq 0) { throw "No network interface with a default route; nothing was changed." }
+    New-Item -ItemType Directory -Path $DnsOnlyRegDir -Force | Out-Null
+    $entries = foreach ($if in $ifs) {
+        $g = '{' + ([string]$if.NetAdapter.InterfaceGuid).Trim('{}').ToUpper() + '}'
+        $v4 = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\$g" -Name NameServer -ErrorAction SilentlyContinue).NameServer
+        $v6 = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces\$g" -Name NameServer -ErrorAction SilentlyContinue).NameServer
+        $dck = "HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\InterfaceSpecificParameters\$g"
+        $reg = ''
+        if (Test-Path $dck) {
+            $reg = Join-Path $DnsOnlyRegDir ($g.Trim('{}') + '.reg')
+            & reg.exe export ($dck -replace '^HKLM:\\', 'HKLM\') $reg /y | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "Could not back up $dck; nothing was changed." }
+        }
+        [ordered]@{ guid = $g; alias = [string]$if.InterfaceAlias; v4 = [string]$v4; v6 = [string]$v6
+                    dnscache_dump = (Get-RegTreeDump $dck); dnscache_reg = $reg }
+    }
+    $doh = Get-DnsClientDohServerAddress -ServerAddress $Target.Server -ErrorAction SilentlyContinue
+    $snap = [ordered]@{
+        version = 1; server = $Target.Server; template = $Target.Template
+        doh_entry = [ordered]@{ existed = [bool]$doh; template = [string]$doh.DohTemplate
+                                fallback = [bool]$doh.AllowFallbackToUdp; autoupgrade = [bool]$doh.AutoUpgrade }
+        interfaces = @($entries)
+    }
+    [System.IO.File]::WriteAllText($DnsOnlyBackup, ($snap | ConvertTo-Json -Depth 6), [System.Text.UTF8Encoding]::new($false))
+
+    # Windows DoH for the VPS address with this device's template, no plain-DNS fallback, and
+    # every real interface pointed at it (port 53 there is closed, so only DoH can answer).
+    if ($doh) {
+        Set-DnsClientDohServerAddress -ServerAddress $Target.Server -DohTemplate $Target.Template -AllowFallbackToUdp $false -AutoUpgrade $true | Out-Null
+    } else {
+        Add-DnsClientDohServerAddress -ServerAddress $Target.Server -DohTemplate $Target.Template -AllowFallbackToUdp $false -AutoUpgrade $true | Out-Null
+    }
+    foreach ($if in $ifs) { Set-DnsClientServerAddress -InterfaceIndex $if.InterfaceIndex -ServerAddresses $Target.Server }
+    Clear-DnsClientCache -ErrorAction SilentlyContinue
+}
+
+function Restore-DnsOnlySettings {
+    if (-not (Test-Path $DnsOnlyBackup)) { return }
+    $b = Get-Content -Path $DnsOnlyBackup -Raw | ConvertFrom-Json
+    foreach ($i in @($b.interfaces)) {
+        $ad = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { ('{' + ([string]$_.InterfaceGuid).Trim('{}').ToUpper() + '}') -eq $i.guid }
+        if ($ad) {
+            # Back to DHCP-provided servers, then the static ones this interface had (if any).
+            Set-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -ResetServerAddresses
+            $servers = @((([string]$i.v4) -split '[ ,]') + (([string]$i.v6) -split '[ ,]') | Where-Object { $_ })
+            if ($servers.Count -gt 0) { Set-DnsClientServerAddress -InterfaceIndex $ad.ifIndex -ServerAddresses $servers }
+        }
+        $dck = "HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\InterfaceSpecificParameters\$($i.guid)"
+        if ((Get-RegTreeDump $dck) -ne [string]$i.dnscache_dump) {
+            if (Test-Path $dck) { Remove-Item -Path $dck -Recurse -Force }
+            if ($i.dnscache_reg -and (Test-Path $i.dnscache_reg)) { & reg.exe import $i.dnscache_reg 2>&1 | Out-Null }
+        }
+    }
+    if ($b.doh_entry.existed) {
+        Set-DnsClientDohServerAddress -ServerAddress $b.server -DohTemplate $b.doh_entry.template `
+            -AllowFallbackToUdp ([bool]$b.doh_entry.fallback) -AutoUpgrade ([bool]$b.doh_entry.autoupgrade) | Out-Null
+    } else {
+        Remove-DnsClientDohServerAddress -ServerAddress $b.server -ErrorAction SilentlyContinue
+    }
+    Remove-Item -Path $DnsOnlyBackup -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path $DnsOnlyRegDir -Recurse -Force -ErrorAction SilentlyContinue
+    Clear-DnsClientCache -ErrorAction SilentlyContinue
+}
+
+function Restore-PreFortressState {
+    # Everything a mode may have changed, back to the snapshot (firewall excepted: Disable-KillSwitch).
+    Restore-DnsOnlySettings
+    Restore-BrowserDoh
+    Restore-YogaDnsState
+}
+
+function Apply-Mode([string]$Mode) {
+    Assert-Admin
+    $errLog = "$DataDir\last-error.log"
+    Remove-Item -Path $errLog -Force -ErrorAction SilentlyContinue
+    try {
+        Save-PreState
+        # A DNS-only switch is undone first, so the profile below sees this PC's real DNS servers.
+        Restore-DnsOnlySettings
+        # 1. Render and check first. A profile this server cannot serve changes nothing here.
+        $strict = $true
+        $staged = Render-Config $Mode "$ActiveConfig.new" $strict
+        $p = Get-Content -Path $ParamsPath -Raw | ConvertFrom-Json
+        $vip = if ($p.dns_vip) { [string]$p.dns_vip } else { '10.255.255.53' }
+
+        if ($Mode -eq 'full') { Invoke-Hooks 'full' }   # P1 (opt-in); F4: Traffic mode stops no other program
+        Stop-FortressCore
+        Move-Item -Path $staged -Destination $ActiveConfig -Force
+        if ($Mode -eq 'full') {
+            # F2/B9: AdGuard answers everything; YogaDNS and browser DoH would go around it.
+            Stop-YogaDns
+            Disable-BrowserDoh
+        } else {
+            # F4: this PC's DNS setup exactly as before Fortress: browsers and YogaDNS included.
+            Restore-BrowserDoh
+            Restore-YogaDnsState
+        }
+
+        Start-FortressCore   # B8: Windows service with restart on failure
+
+        # 2. A start that does not work must never strand this PC: back to normal internet.
+        #    (The kill switch is for a working tunnel that drops later, not for a failed start.)
+        $problem = $null
+        if (-not (Wait-TunInterface)) { $problem = 'the fortress0 adapter did not come up' }
+        else {
+            Set-NetIPInterface -InterfaceAlias 'fortress0' -AddressFamily IPv4 -AutomaticMetric Disabled -InterfaceMetric 5 -ErrorAction SilentlyContinue
+            Set-NetIPInterface -InterfaceAlias 'fortress0' -AddressFamily IPv6 -AutomaticMetric Disabled -InterfaceMetric 5 -ErrorAction SilentlyContinue
+            if ($Mode -eq 'full') {
+                if (-not (Test-TunnelDns)) { $problem = 'DNS did not answer through the tunnel (is the server up and updated?)' }
+            } elseif (-not (Test-TrafficTunnel $vip)) {
+                $problem = 'the tunnel did not carry traffic (is the server up?)'
+            } elseif (-not (Test-SystemDns)) {
+                # F4 requirement 5: strict_route's DNS firewall rules can block this PC's own DNS.
+                # Traffic mode must leave DNS working exactly as without the VPN, so drop them.
+                $strict = $false
+                Stop-FortressCore
+                $null = Render-Config $Mode $ActiveConfig $strict
+                Start-FortressCore
+                if (-not (Wait-TunInterface)) { $problem = 'the fortress0 adapter did not come up (second try)' }
+                elseif (-not (Test-TrafficTunnel $vip)) { $problem = 'the tunnel did not carry traffic (second try)' }
+                elseif (-not (Test-SystemDns)) { $problem = "this PC's own DNS stopped working with the tunnel up" }
+            }
+        }
+        if ($problem) {
+            Apply-Off | Out-Null
+            throw "Could not start '$Mode': $problem. Fortress is OFF again and your normal connection is back. Logs: $LogDir"
+        }
+
+        Enable-KillSwitch
+        Set-Content -Path $StateMode -Value $Mode -NoNewline
+        $script:TrafficStrictRoute = if ($Mode -eq 'traffic') { $strict } else { $null }
+        Write-PublicStatus $Mode
+
+        Clear-DnsClientCache -ErrorAction SilentlyContinue
+        Write-Output "Sovereign Fortress active mode: $Mode$(if ($Mode -eq 'traffic') { " (DNS left to this PC; strict_route=$($strict.ToString().ToLower()))" })"
+    } catch {
+        ($_ | Out-String) | Set-Content -Path $errLog -Encoding UTF8 -ErrorAction SilentlyContinue
+        Write-PublicStatus (Get-CurrentMode) ("Switch to '$Mode' failed: " + $_.Exception.Message)
+        throw
+    }
+}
+
+function Apply-DnsOnly {
+    # F5: no VPN; Windows' own DoH sends every lookup to this device's Fortress DNS address.
+    Assert-Admin
+    $errLog = "$DataDir\last-error.log"
+    Remove-Item -Path $errLog -Force -ErrorAction SilentlyContinue
+    try {
+        $target = Get-DnsOnlyTarget   # throws (nothing changed) without Fortress DNS
+        Save-PreState
+        Stop-FortressCore
+        Disable-KillSwitch
+        Stop-YogaDns              # its own resolver would go around Windows DoH
+        Disable-BrowserDoh        # browsers' own DoH too
+        Enable-DnsOnlySettings $target
+        if (-not (Test-SystemDns -ExpectFortressBlock)) {
+            Apply-Off | Out-Null
+            throw "DNS-only did not get answers from Fortress DNS ($($target.Template -replace '/dns-query/.*$', '/dns-query/...')). Everything is restored and Fortress is OFF."
+        }
+        Set-Content -Path $StateMode -Value 'dns-only' -NoNewline
+        Write-PublicStatus 'dns-only'
+        Write-Output "Sovereign Fortress DNS-only: Windows DoH -> Fortress DNS (device '$($target.Device)'), no VPN."
+    } catch {
+        ($_ | Out-String) | Set-Content -Path $errLog -Encoding UTF8 -ErrorAction SilentlyContinue
+        Write-PublicStatus (Get-CurrentMode) ("Switch to 'dns-only' failed: " + $_.Exception.Message)
+        throw
+    }
+}
+
+function Apply-Off {
+    Assert-Admin
+    Remove-Item -Path "$DataDir\last-error.log" -Force -ErrorAction SilentlyContinue
+    Stop-FortressCore
+    Disable-KillSwitch
+    Restore-PreFortressState
+    Remove-Item -Path $PreStateFile -Force -ErrorAction SilentlyContinue
+    Set-Content -Path $StateMode -Value 'off' -NoNewline
+    Write-PublicStatus 'off'
+    Clear-DnsClientCache -ErrorAction SilentlyContinue
+    Write-Output "Sovereign Fortress is OFF (restored firewall, DNS settings, browser DoH and YogaDNS)."
+}
+
+function Read-AutostartChoice {
+    # F9: the start-up mode as stored; 'off' when none or unreadable.
+    $m = ''
+    if (Test-Path $AutostartFile -ErrorAction SilentlyContinue) {
+        $m = [string](Get-Content -Path $AutostartFile -Raw -ErrorAction SilentlyContinue)
+    }
+    $m = $m.Trim()
+    if ($m -cin $AutostartModes) { return $m }
+    return 'off'
+}
+
+function Get-Autostart {
+    # F9: what the start-up task starts: the stored choice, unless [client] start_on_boot = false.
+    if (-not (Get-ClientSettings).start_on_boot) { return 'off' }
+    return Read-AutostartChoice
+}
+
+function Set-Autostart([string]$Mode) {
+    if ($Mode -cnotin @($AutostartModes + 'off')) { throw "Unknown start-up mode: $Mode" }
+    [System.IO.File]::WriteAllText($AutostartFile, $Mode, [System.Text.UTF8Encoding]::new($false))
+}
+
+function Invoke-Exclusive([scriptblock]$Body, [int]$WaitSec = 300) {
+    # F9: one change at a time across processes (a mode switch, the start-up task, a protocol
+    # switch, install). Nested calls in the same process just run. Without admin rights the body
+    # runs as is: everything it could change needs them, and it says so itself.
+    if ($script:ExclusiveDepth -gt 0 -or -not (Test-IsAdmin)) { return (& $Body) }
+    $sec = New-Object System.Security.AccessControl.MutexSecurity
+    foreach ($who in @('NT AUTHORITY\SYSTEM', 'BUILTIN\Administrators')) {
+        $sec.AddAccessRule((New-Object System.Security.AccessControl.MutexAccessRule($who, 'FullControl', 'Allow')))
+    }
+    $created = $false
+    $m = [System.Threading.Mutex]::new($false, $ExclusiveName, [ref]$created, $sec)
+    $owned = $false
+    try {
+        try { $owned = $m.WaitOne([TimeSpan]::FromSeconds($WaitSec)) }
+        catch [System.Threading.AbandonedMutexException] { $owned = $true }   # its holder died
+        if (-not $owned) { throw "Another Fortress change is still running. Try again in a minute." }
+        $script:ExclusiveDepth = 1
+        & $Body
+    } finally {
+        $script:ExclusiveDepth = 0
+        if ($owned) { $m.ReleaseMutex() }
+        $m.Dispose()
+    }
+}
+
+function Write-AutostartLog([string]$Text) {
+    # F9: what the start-up task did, one line each (no secrets), kept under 256 KB.
+    try {
+        New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
+        if ((Test-Path $AutostartLog) -and (Get-Item $AutostartLog).Length -gt 262144) {
+            [System.IO.File]::WriteAllLines($AutostartLog, [string[]](Get-Content -Path $AutostartLog -Tail 400), [System.Text.UTF8Encoding]::new($false))
+        }
+        $one = (($Text -split "`r?`n" | Where-Object { $_.Trim() }) -join ' | ')
+        [System.IO.File]::AppendAllText($AutostartLog, "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $one`r`n", [System.Text.UTF8Encoding]::new($false))
+    } catch { }
+}
+
+function Test-CoreRunning {
+    $svc = Get-Service -Name $CoreSvc -ErrorAction SilentlyContinue
+    return [bool]($svc -and $svc.Status -in @('Running', 'StartPending'))
+}
+
+function Test-ModeWorking([string]$Mode) {
+    # F9: one quick check (a few seconds at most) that the running mode does its job.
+    # Asking sing-box's or Fortress's DNS address directly skips Windows' DNS cache.
+    try {
+        if ($Mode -eq 'full') {
+            return [bool](Resolve-DnsName -Name 'example.com' -Type A -Server '172.19.0.2' -DnsOnly -QuickTimeout -ErrorAction Stop)
+        }
+        if ($Mode -eq 'traffic') {
+            $p = Get-Content -Path $ParamsPath -Raw | ConvertFrom-Json
+            $vip = if ($p.dns_vip) { [string]$p.dns_vip } else { '10.255.255.53' }
+            return [bool](Resolve-DnsName -Name 'example.com' -Type A -Server $vip -DnsOnly -QuickTimeout -ErrorAction Stop)
+        }
+        if ($Mode -eq 'dns-only') {
+            # A new name each time, so the cache cannot answer; "no such name" is an answer too.
+            $name = 'fortress-check-' + [guid]::NewGuid().ToString('N').Substring(0, 12) + '.example.com'
+            try { $null = Resolve-DnsName -Name $name -Type A -DnsOnly -QuickTimeout -ErrorAction Stop; return $true }
+            catch { return ($_.FullyQualifiedErrorId -like 'DNS_ERROR_RCODE_NAME_ERROR*' -or $_.Exception.NativeErrorCode -eq 9003) }
+        }
+    } catch { }
+    return $false
+}
+
+function Get-ResumeStep([string]$Want, [string]$Current, [bool]$CoreRunning, [bool]$NetworkUp, [int]$BadChecks) {
+    # F9: what the start-up task does next: 'stop' (no start-up mode), 'wait' (no network yet),
+    # 'start' (the mode is not running), 'repair' (it runs, but three checks in a row failed),
+    # 'watch' (it runs: check it).
+    if ($Want -cnotin $AutostartModes) { return 'stop' }
+    if (-not $NetworkUp) { return 'wait' }
+    if ($Current -ne $Want -or ($Want -ne 'dns-only' -and -not $CoreRunning)) { return 'start' }
+    if ($BadChecks -ge 3) { return 'repair' }
+    return 'watch'
+}
+
+function Start-AutostartMode([string]$Mode, [switch]$Again) {
+    # F9: start the start-up mode. A start that fails leaves the normal connection, exactly as a
+    # failed start from the window does; the start-up task tries again later.
+    try {
+        $out = Invoke-Exclusive {
+            if ((Get-Autostart) -ne $Mode) { return 'skipped: the start-up mode changed meanwhile' }
+            if (-not $Again -and (Get-CurrentMode) -eq $Mode -and ($Mode -eq 'dns-only' -or (Test-CoreRunning))) {
+                return "skipped: $Mode is already running"
+            }
+            if ($Mode -eq 'dns-only') { Apply-DnsOnly } else { Apply-Mode $Mode }
+        }
+        Write-AutostartLog "start ${Mode}: $(@($out) -join ' ')"
+        return $true
+    } catch {
+        Write-AutostartLog "start $Mode failed: $($_.Exception.Message)"
+        return $false
+    }
+}
+
+function Repair-AutostartMode([string]$Mode) {
+    # F9: the mode runs but stopped answering. Full/Traffic: restart only the tunnel core, so the
+    # kill switch stays in place (a tunnel that drops must not leak). DNS-only: start it again.
+    if ($Mode -eq 'dns-only') { $null = Start-AutostartMode $Mode -Again; return }
+    try {
+        Invoke-Exclusive {
+            if ((Get-Autostart) -ne $Mode -or (Get-CurrentMode) -ne $Mode) { return }
+            Restart-Service -Name $CoreSvc -Force
+            if (Wait-TunInterface) {
+                Set-NetIPInterface -InterfaceAlias 'fortress0' -AddressFamily IPv4 -AutomaticMetric Disabled -InterfaceMetric 5 -ErrorAction SilentlyContinue
+                Set-NetIPInterface -InterfaceAlias 'fortress0' -AddressFamily IPv6 -AutomaticMetric Disabled -InterfaceMetric 5 -ErrorAction SilentlyContinue
+            }
+        }
+        Write-AutostartLog "repair ${Mode}: the tunnel stopped answering, so its core was restarted"
+    } catch { Write-AutostartLog "repair $Mode failed: $($_.Exception.Message)" }
+}
+
+function Wait-Autostart([int]$Seconds, [string]$Mode) {
+    # F9: sleep in 5 s steps and end early when the start-up mode changes. While Full or DNS-only
+    # runs, YogaDNS stays paused, as the mode switch left it (its own autorun starts it at logon).
+    for ($t = 0; $t -lt $Seconds; $t += 5) {
+        Start-Sleep -Seconds 5
+        if ((Get-Autostart) -ne $Mode) { return }
+        if ($Mode -in @('full', 'dns-only') -and (Get-CurrentMode) -eq $Mode -and (Test-YogaRunning) -and (Get-Autostart) -eq $Mode) {
+            Stop-YogaDns
+            Write-AutostartLog "YogaDNS was started (its own autorun); paused again while $Mode runs"
+        }
+    }
+}
+
+function Invoke-Resume {
+    # F9: the start-up task. Windows runs it at boot, before anyone logs in; choosing a mode
+    # starts it too. It runs while a start-up mode is set: starts that mode once a network is up,
+    # checks every 30 s that it works, restarts the tunnel after three failed checks in a row,
+    # and tries a failed start again (after 30 s, then up to every 5 minutes). 'off' ends it.
+    Assert-Admin
+    $want = Get-Autostart
+    if ($want -eq 'off') {
+        # A boot without a start-up mode starts clean, as every boot did before F9.
+        $up = (Get-Date) - (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
+        if ($up.TotalMinutes -lt 15) { Invoke-Exclusive { Apply-Off } | Out-Null }
+        return
+    }
+    Write-AutostartLog "start-up task running (start-up mode: $want)"
+    $bad = 0; $fails = 0; $next = [datetime]::MinValue; $lastRepair = [datetime]::MinValue; $waiting = $false
+    while ($true) {
+        $want = Get-Autostart
+        $cur = Get-CurrentMode
+        $step = Get-ResumeStep $want $cur (Test-CoreRunning) ((Get-PhysicalDnsInterfaces).Count -gt 0) $bad
+        if ($step -eq 'stop') { Write-AutostartLog 'start-up mode is off: the start-up task ends'; return }
+        if ($step -eq 'wait') {
+            if (-not $waiting) { Write-AutostartLog 'waiting for a network connection'; $waiting = $true }
+        } else { $waiting = $false }
+        if ($step -eq 'start' -and $cur -eq $want -and $want -ne 'dns-only') {
+            # The core is down while its mode is on: after a crash its service restarts it within
+            # seconds (B8), so give it that chance; after a boot it stays down and is started here.
+            Start-Sleep -Seconds 10
+            if (Test-CoreRunning) { $step = 'watch' }
+        }
+        if ($step -eq 'start') {
+            if ((Get-Date) -ge $next) {
+                if (Start-AutostartMode $want) { $fails = 0; $bad = 0 }
+                else { $fails++; $next = (Get-Date).AddSeconds([Math]::Min(300, 30 * [Math]::Pow(2, $fails - 1))) }
+            }
+        } elseif ($step -eq 'watch') {
+            if (Test-ModeWorking $want) { $bad = 0 } else { $bad++ }
+        } elseif ($step -eq 'repair') {
+            if (((Get-Date) - $lastRepair).TotalMinutes -ge 5) { Repair-AutostartMode $want; $lastRepair = Get-Date }
+            $bad = 0
+        }
+        Wait-Autostart 30 $want
+    }
+}
+
+function Invoke-UserMode([string]$Mode) {
+    # F9: a mode chosen in the window or on the command line. Once it works it is the start-up
+    # mode, and the start-up task (which keeps it working) runs from now on.
+    Invoke-Exclusive {
+        if ($Mode -eq 'dns-only') { Apply-DnsOnly } else { Apply-Mode $Mode }
+        Set-Autostart $Mode
+        Write-PublicStatus $Mode
+    }
+    if ((Get-Autostart) -ne 'off') {
+        Start-ScheduledTask -TaskPath $TaskFolder -TaskName 'autostart' -ErrorAction SilentlyContinue
+    }
+}
+
+function Invoke-UserOff {
+    # F9: 'off' also ends the start-up mode: at once, so the start-up task stops trying, and again
+    # once any mode switch still running has finished (that switch sets its own start-up mode
+    # when it succeeds, and Off pressed during it must still win). Windows then starts with
+    # Fortress off until a mode is chosen again.
+    Set-Autostart 'off'
+    Invoke-Exclusive {
+        Set-Autostart 'off'
+        Apply-Off
+    }
+}
+
+function Lock-DirectoryAcl([string]$Path, [switch]$AllowUsersRead) {
+    # Protected ACL: no inherited entries, SYSTEM + Administrators full control. Users get
+    # read/execute only where -AllowUsersRead is passed (program files, public status).
+    $acl = Get-Acl $Path
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($rule in @($acl.Access)) { [void]$acl.RemoveAccessRule($rule) }
+    $inherit = 'ContainerInherit,ObjectInherit'
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule('NT AUTHORITY\SYSTEM', 'FullControl', $inherit, 'None', 'Allow')))
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule('BUILTIN\Administrators', 'FullControl', $inherit, 'None', 'Allow')))
+    if ($AllowUsersRead) {
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule('BUILTIN\Users', 'ReadAndExecute', $inherit, 'None', 'Allow')))
+    }
+    Set-Acl -Path $Path -AclObject $acl
+}
+
+function Get-PublicServerFacts {
+    # F8: the only two things the public status takes from the admin-only parameters: the
+    # server's address (every profile dials it, so it is public anyway) and whether the backup
+    # route is on.
+    $out = @{ server_ipv4 = ''; backup_route = $false }
+    try {
+        $sp = Get-Content -Path $ParamsPath -Raw -ErrorAction Stop | ConvertFrom-Json
+        if ([string]$sp.server_ipv4 -match '^\d{1,3}(\.\d{1,3}){3}$') { $out.server_ipv4 = [string]$sp.server_ipv4 }
+        $out.backup_route = [bool][string]$sp.cdn_host
+    } catch { }
+    return $out
+}
+
+function Write-PublicStatus([string]$Mode, [string]$ErrorText = '') {
+    # Only non-secret fields: mode, a one-line error summary, kill-switch state, timestamp.
+    if (-not (Test-Path $PublicDir)) { return }
+    $summary = ''
+    if ($ErrorText) {
+        $summary = ($ErrorText -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
+        if ($summary.Length -gt 200) { $summary = $summary.Substring(0, 200) }
+    }
+    $ks = if (Test-KillSwitchEnabled) { 'on' } else { 'off' }
+    $obj = [ordered]@{ mode = $Mode; error = $summary; kill_switch = $ks; updated_utc = (Get-Date).ToUniversalTime().ToString('o') }
+    # F7/F8: for the Fortress window.
+    $obj.protocol = Get-ProtocolChoice
+    $obj.clash_controller = $ClashController
+    $facts = Get-PublicServerFacts
+    if ($facts.server_ipv4) { $obj.server_ipv4 = $facts.server_ipv4 }
+    $obj.backup_route = $facts.backup_route
+    $obj.startup_mode = Get-Autostart   # F9: what Windows starts at boot ('off': nothing)
+    if ($Mode -eq 'traffic') {
+        # F4: whether strict_route had to be dropped so this PC's own DNS keeps working.
+        $sr = $script:TrafficStrictRoute
+        if ($null -eq $sr) { $prev = Read-PublicStatus; if ($prev) { $sr = $prev.traffic_strict_route } }
+        $obj.traffic_strict_route = $sr
+    }
+    [System.IO.File]::WriteAllText($StatusFile, ($obj | ConvertTo-Json), [System.Text.UTF8Encoding]::new($false))
+}
+
+function Read-PublicStatus {
+    if (-not (Test-Path $StatusFile)) { return $null }
+    try { return (Get-Content $StatusFile -Raw | ConvertFrom-Json) } catch { return $null }
+}
+
+function Show-FortressToast([string]$Text) {
+    # Built-in WinRT toast API; shown under the Windows PowerShell app identity.
+    try {
+        $null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+        $tpl = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)
+        $nodes = $tpl.GetElementsByTagName('text')
+        $null = $nodes.Item(0).AppendChild($tpl.CreateTextNode('Sovereign Fortress'))
+        $null = $nodes.Item(1).AppendChild($tpl.CreateTextNode($Text))
+        $appId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
+        [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show([Windows.UI.Notifications.ToastNotification]::new($tpl))
+    } catch {
+        Write-Warning "Sovereign Fortress: $Text"
+    }
+}
+
+function Invoke-Watch {
+    # B8: per-user watchdog (every minute). If a mode is active but the core service stays
+    # down, say so, at most once every 10 minutes. F9: also when the start-up mode could not
+    # start yet (the start-up task keeps trying).
+    $pub = Read-PublicStatus
+    if (-not $pub) { return }
+    $startup = [string]$pub.startup_mode
+    if ($pub.mode -in @('full', 'traffic')) {
+        $svc = Get-Service -Name $CoreSvc -ErrorAction SilentlyContinue
+        if ($svc -and $svc.Status -in @('Running', 'StartPending')) { return }
+        if ($pub.kill_switch -eq 'on') {
+            $text = "Tunnel is down. The kill switch is blocking traffic until it recovers or you run 'off'."
+        } else {
+            $text = "Tunnel is down. Traffic and DNS are NOT protected until it recovers. Consider 'killswitch on'."
+        }
+    } elseif ($pub.mode -eq 'off' -and $startup -in @('full', 'traffic', 'dns-only') -and [string]$pub.error) {
+        $text = "Could not start $startup yet; Fortress keeps trying (choose Off to stop). $($pub.error)"
+    } else { return }
+    $stamp = "$env:LOCALAPPDATA\SovereignFortress\last-tunnel-warning.txt"
+    if ((Test-Path $stamp) -and (((Get-Date) - (Get-Item $stamp).LastWriteTime).TotalMinutes -lt 10)) { return }
+    Show-FortressToast $text
+    New-Item -ItemType Directory -Path (Split-Path $stamp) -Force | Out-Null
+    Set-Content -Path $stamp -Value (Get-Date -Format o)
+}
+
+function Set-KillSwitch([string]$State) {
+    Assert-Admin
+    if ($State -notin @('on', 'off')) { throw "Usage: fortress.ps1 killswitch on|off" }
+    Set-Content -Path $KillSwitchFlag -Value $State -NoNewline
+    $mode = if (Test-Path $StateMode) { (Get-Content $StateMode -Raw).Trim() } else { 'off' }
+    if ($State -eq 'on' -and $mode -in @('full', 'traffic')) { Enable-KillSwitch }
+    if ($State -eq 'off') { Disable-KillSwitch }
+    Write-PublicStatus $mode
+    Write-Output "Kill switch: $State$(if ($State -eq 'on') { ' (applies while full/traffic is active; only off lifts it)' })"
+}
+
+function Set-Protocol([string]$Name) {
+    # F7: which protocol the "proxy" group uses. With a VPN mode on, the profile is rendered and
+    # started again with the checks of Apply-Mode; if the new choice does not get through on this
+    # network, the previous one comes back, so a choice can never leave this PC without internet.
+    Assert-Admin
+    if ($Name -cnotin $ProtocolChoices) { throw "Usage: fortress.ps1 protocol $($ProtocolChoices -join '|')" }
+    if ($Name -eq 'cdn-vmess') {
+        $p = if (Test-Path $ParamsPath) { Get-Content -Path $ParamsPath -Raw | ConvertFrom-Json } else { $null }
+        if (-not ($p -and [string]$p.cdn_host)) { throw "The backup route (cdn-vmess) is not on for this PC: the server has no cdn_host, or this PC needs a re-sync. Nothing was changed." }
+    }
+    $prev = Get-ProtocolChoice
+    Set-Content -Path $ProtocolFile -Value $Name -NoNewline
+    $mode = Get-CurrentMode
+    if ($mode -notin @('full', 'traffic')) {
+        Write-PublicStatus $mode
+        Write-Output "Protocol: $Name (used from the next 'full' or 'traffic')."
+        return
+    }
+    try {
+        Apply-Mode $mode | Out-Null
+    } catch {
+        $why = $_.Exception.Message
+        Set-Content -Path $ProtocolFile -Value $prev -NoNewline
+        try { Apply-Mode $mode | Out-Null } catch { }
+        Write-PublicStatus (Get-CurrentMode) "Protocol '$Name' did not work here, so '$prev' is back. ($why)"
+        throw "Protocol '$Name' did not work on this network, so '$prev' is back on. ($why)"
+    }
+    Write-Output "Protocol: $Name ($mode mode restarted with it)."
+}
+
+function Set-Wstunnel([string]$State) {
+    # B6: WireGuard over WebSocket. Import the '?format=wg&wstunnel=1' profile into WireGuard
+    # for Windows, then 'wstunnel on' before activating it.
+    Assert-Admin
+    if ($State -eq 'off') {
+        Stop-Service -Name $WsSvc -Force -ErrorAction SilentlyContinue
+        Write-Output "wstunnel client stopped."
+        return
+    }
+    if ($State -ne 'on') { throw "Usage: fortress.ps1 wstunnel on|off" }
+    if (-not (Test-Path $ParamsPath)) { throw "Missing synced params: $ParamsPath" }
+    $p = Get-Content -Path $ParamsPath -Raw | ConvertFrom-Json
+    $prefix = [string]$p.wstunnel_path_prefix
+    $domain = [string]$p.domain
+    $port = [int]$p.wstunnel_port
+    if ($prefix -notmatch '^[A-Za-z0-9_-]{16,}$') { throw "params.json has no wstunnel_path_prefix; re-sync after the v3 server deploy." }
+    if ($domain -notmatch '^[A-Za-z0-9.-]+$' -or $port -lt 1 -or $port -gt 65535) { throw "params.json domain/port invalid" }
+    $wsArgs = "client -L `"udp://51820:127.0.0.1:51820?timeout_sec=0`" -P $prefix wss://${domain}:$port"
+    Install-ServiceWrapper -Id $WsSvc -WrapperExe $WsSvcExe -Executable "$InstallDir\wstunnel.exe" `
+        -Arguments $wsArgs -Description 'Sovereign Fortress wstunnel client (WireGuard over WebSocket)'
+    Restart-Service -Name $WsSvc -Force
+    Write-Output "wstunnel client running: WireGuard endpoint 127.0.0.1:51820 -> wss://${domain}:$port"
+}
+
+function Install-AppShortcut {
+    # F8: a Start-menu shortcut to the Fortress window (Python's windowless pythonw.exe, so no
+    # console flashes up). Optional: without Python the command line works as before.
+    $pyw = Get-Command pythonw.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not ($pyw -and (Test-Path "$InstallDir\fortress_app.py"))) {
+        Write-Output "  (No pythonw.exe found: start the window with 'pythonw `"$InstallDir\fortress_app.py`"' once Python is installed.)"
+        return
+    }
+    try {
+        $lnk = (New-Object -ComObject WScript.Shell).CreateShortcut($AppShortcut)
+        $lnk.TargetPath = $pyw.Source
+        $lnk.Arguments = "`"$InstallDir\fortress_app.py`""
+        $lnk.WorkingDirectory = $InstallDir
+        $lnk.Description = 'Sovereign Fortress: status, mode, protocol and connection test'
+        $lnk.Save()
+        Write-Output "  Start menu: 'Sovereign Fortress' opens the Fortress window."
+    } catch { Write-Warning "Could not create the Start-menu shortcut: $($_.Exception.Message)" }
+}
+
+function Install-Fortress {
+    Assert-Admin
+    Write-Output "[1/5] Cleaning any previous SovereignFortress installation..."
+    # Keep the user's kill-switch choice across a reinstall (the data folder is recreated).
+    $keepKillSwitch = Test-KillSwitchEnabled
+    # F9: the start-up mode too; its task is stopped so nothing starts while files are replaced.
+    $keepAutostart = Read-AutostartChoice
+    Stop-ScheduledTask -TaskPath $TaskFolder -TaskName 'autostart' -ErrorAction SilentlyContinue
+    # P1: the new hook settings decide (the staged ones win over a previous install's).
+    if (Test-Path "$StageDir\client-settings.json") { $script:ClientSettingsFile = "$StageDir\client-settings.json" }
+    if (Test-Path "$StageDir\hooks") { $script:HookDir = "$StageDir\hooks" }
+    Invoke-Hooks 'install'
+    $script:ClientSettingsFile = "$PublicDir\client-settings.json"
+    $script:HookDir = "$InstallDir\hooks"
+    Stop-FortressCore
+    Disable-KillSwitch
+    # Undo whatever a running mode changed before its snapshots are deleted with the data folder.
+    if ((Get-CurrentMode) -ne 'off') { Restore-PreFortressState } else { Restore-BrowserDoh; Restore-DnsOnlySettings }
+    Get-ScheduledTask -TaskPath $TaskFolder -ErrorAction SilentlyContinue | Unregister-ScheduledTask -Confirm:$false -ErrorAction SilentlyContinue
+    if (Test-Path $InstallDir) { Remove-Item -Path $InstallDir -Recurse -Force -ErrorAction SilentlyContinue }
+    if (Test-Path $DataDir) { Remove-Item -Path $DataDir -Recurse -Force -ErrorAction SilentlyContinue }
+
+    if (-not (Test-Path "$StageDir\sing-box.exe")) {
+        throw "Staged sing-box.exe missing from $StageDir. Run 'python tools\fortress_sync.py stage' first."
+    }
+
+    # Check BitLocker advisory only (non-blocking)
+    try {
+        $bl = Get-BitLockerVolume -MountPoint 'C:' -ErrorAction SilentlyContinue
+        if ($bl -and $bl.ProtectionStatus -ne 'On') {
+            Write-Warning "BitLocker on C: is not enabled ($($bl.ProtectionStatus)). Recommend enabling BitLocker for full disk protection."
+        }
+    } catch { }
+
+    Write-Output "[2/5] Installing binaries and templates to $InstallDir & $DataDir..."
+    New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+    New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
+
+    foreach ($f in @('sing-box.exe', 'libcronet.dll', 'wstunnel.exe', 'fortress.ps1', 'full.template.json', 'traffic.template.json', 'doh-providers.json', 'fortress_app.py')) {
+        $src = Join-Path $StageDir $f
+        if (Test-Path $src) {
+            Copy-Item -Path $src -Destination (Join-Path $InstallDir $f) -Force
+        }
+    }
+    # P1: opt-in hooks and their switches (fortress.toml [client.hooks]).
+    if (Test-Path "$StageDir\hooks") {
+        New-Item -ItemType Directory -Path $HookDir -Force | Out-Null
+        Copy-Item -Path "$StageDir\hooks\*.ps1" -Destination $HookDir -Force
+    }
+    if (Test-Path "$StageDir\params.json") {
+        Copy-Item -Path "$StageDir\params.json" -Destination $ParamsPath -Force
+    }
+
+    # S7: program files are readable by everyone (no secrets); the data folder is not.
+    Lock-DirectoryAcl $InstallDir -AllowUsersRead
+    Lock-DirectoryAcl $DataDir
+    New-Item -ItemType Directory -Path $PublicDir -Force | Out-Null
+    Lock-DirectoryAcl $PublicDir -AllowUsersRead
+    if (Test-Path "$StageDir\client-settings.json") { Copy-Item -Path "$StageDir\client-settings.json" -Destination $ClientSettingsFile -Force }
+    # F8: the window's API secret, readable by SYSTEM, Administrators and this user only.
+    $curUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+    New-Item -ItemType Directory -Path $UiDir -Force | Out-Null
+    Lock-DirectoryAcl $UiDir
+    $uiAcl = Get-Acl $UiDir
+    $uiAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($curUser, 'ReadAndExecute', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
+    Set-Acl -Path $UiDir -AclObject $uiAcl
+    $null = Get-ClashSecret
+    if (-not (Test-Path $StateMode)) { Set-Content -Path $StateMode -Value 'off' -NoNewline }
+    if (-not (Test-Path $KillSwitchFlag)) { Set-Content -Path $KillSwitchFlag -Value $(if ($keepKillSwitch) { 'on' } else { 'off' }) -NoNewline }
+    Set-Autostart $keepAutostart
+    Write-PublicStatus ((Get-Content $StateMode -Raw).Trim())
+
+    # B8: sing-box as a restart-on-failure Windows service (LocalSystem, manual start).
+    New-Item -ItemType Directory -Path $SvcDir -Force | Out-Null
+    foreach ($w in @($CoreSvcExe, $WsSvcExe)) {
+        $src = Join-Path $StageDir (Split-Path $w -Leaf)
+        if (-not (Test-Path $src)) { throw "Staged service wrapper missing: $src. Run 'python tools\fortress_sync.py stage'." }
+        Copy-Item -Path $src -Destination $w -Force
+    }
+    Install-ServiceWrapper -Id $CoreSvc -WrapperExe $CoreSvcExe -Executable "$InstallDir\sing-box.exe" `
+        -Arguments "run -c `"$ActiveConfig`"" -Description 'Sovereign Fortress tunnel core (sing-box)'
+
+    Write-Output "[3/5] Registering zero-UAC SYSTEM scheduled tasks under $TaskFolder..."
+    $principalSys = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 0)
+
+    # F7: one fixed task per protocol choice ('fortress.ps1 protocol <name>' without admin rights).
+    $protoTasks = @($ProtocolChoices | ForEach-Object { @{ N = "proto_$_"; A = "_apply_protocol $_" } })
+    foreach ($t in @(@{N='full'; A='_apply_full'}, @{N='traffic'; A='_apply_traffic'}, @{N='dnsonly'; A='_apply_dnsonly'},
+                     @{N='off'; A='_apply_off'}) + $protoTasks) {
+        $act = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$InstallDir\fortress.ps1`" $($t.A)"
+        Register-ScheduledTask -TaskPath $TaskFolder -TaskName $t.N -Action $act -Principal $principalSys -Settings $settings -Force | Out-Null
+    }
+
+    # F9: the start-up task, at every boot before anyone logs in (and after a mode is chosen):
+    # starts the start-up mode and keeps it working, or, with none, starts clean (all off).
+    # One copy at a time; Windows starts it again if it ever fails.
+    $bootAct = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$InstallDir\fortress.ps1`" _resume"
+    $bootTrig = New-ScheduledTaskTrigger -AtStartup
+    $bootSet = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 0) `
+        -MultipleInstances IgnoreNew -StartWhenAvailable -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+    Register-ScheduledTask -TaskPath $TaskFolder -TaskName 'autostart' -Action $bootAct -Trigger $bootTrig -Principal $principalSys -Settings $bootSet -Force | Out-Null
+
+    # B8: per-user watchdog, every minute from logon, warns if the tunnel stays down.
+    # conhost --headless keeps the console from flashing.
+    $wAct = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$InstallDir\fortress.ps1`" _watch"
+    $wTrig = New-ScheduledTaskTrigger -AtLogOn -User $curUser
+    $wTrig.Repetition = (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 1)).Repetition
+    $wPrin = New-ScheduledTaskPrincipal -UserId $curUser -LogonType Interactive -RunLevel Limited
+    Register-ScheduledTask -TaskPath $TaskFolder -TaskName 'watchdog' -Action $wAct -Trigger $wTrig -Principal $wPrin -Settings $settings -Force | Out-Null
+
+    # Interactive user task for YogaDNS launcher (Highest RunLevel so DnsFltEngineDrv attaches cleanly on off restore)
+    $yogaExe = $YogaExePaths | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if ($yogaExe) {
+        $uPrin = New-ScheduledTaskPrincipal -UserId $curUser -LogonType Interactive -RunLevel Highest
+        $yAct = New-ScheduledTaskAction -Execute $yogaExe -Argument '/AutoRun'
+        Register-ScheduledTask -TaskPath $TaskFolder -TaskName 'yogadns' -Action $yAct -Principal $uPrin -Settings $settings -Force | Out-Null
+    }
+
+    Write-Output "[4/5] Allowing Authenticated Users to trigger \SovereignFortress\ tasks cleanly..."
+    $sched = New-Object -ComObject Schedule.Service
+    $sched.Connect()
+    $folder = $sched.GetFolder('SovereignFortress')
+    foreach ($tn in @('full', 'traffic', 'dnsonly', 'off', 'yogadns') + @($protoTasks | ForEach-Object { $_.N })) {
+        try {
+            $task = $folder.GetTask($tn)
+            $sddl = $task.GetSecurityDescriptor(0xF)
+            if ($sddl -notmatch ';;;AU\)' -and $sddl -notmatch ';;;S-1-5-11\)') {
+                if ($sddl -match '^(.*?)(S:.*)$') {
+                    $newSddl = $Matches[1] + '(A;;GRGX;;;AU)' + $Matches[2]
+                } else {
+                    $newSddl = $sddl + '(A;;GRGX;;;AU)'
+                }
+                $task.SetSecurityDescriptor($newSddl, 0)
+            }
+        } catch { }
+    }
+
+    Install-AppShortcut
+
+    Write-Output "[5/5] Sovereign Fortress installed cleanly. Use 'fortress.ps1 full|traffic|dns-only|off|status' (optional: 'killswitch on')."
+    $resume = Get-Autostart
+    if ($resume -ne 'off') {
+        Start-ScheduledTask -TaskPath $TaskFolder -TaskName 'autostart' -ErrorAction SilentlyContinue
+        Write-Output "Start-up mode: $resume (as before the reinstall); it is starting again now. 'off' ends it."
+    }
+}
+
+function Uninstall-Fortress {
+    Assert-Admin
+    if (Test-Path $DataDir) { Set-Autostart 'off' }   # F9: the start-up task ends first
+    Stop-ScheduledTask -TaskPath $TaskFolder -TaskName 'autostart' -ErrorAction SilentlyContinue
+    Apply-Off
+    Remove-ServiceWrapper -Id $WsSvc -WrapperExe $WsSvcExe
+    Remove-ServiceWrapper -Id $CoreSvc -WrapperExe $CoreSvcExe
+    Invoke-Hooks 'uninstall' -All   # P1: hooks put back what they set aside, enabled or not
+    Remove-Item -Path 'HKCU:\Software\SovereignFortress' -Recurse -Force -ErrorAction SilentlyContinue
+    Get-ScheduledTask -TaskPath $TaskFolder -ErrorAction SilentlyContinue | Unregister-ScheduledTask -Confirm:$false -ErrorAction SilentlyContinue
+    try {
+        $sched = New-Object -ComObject Schedule.Service
+        $sched.Connect()
+        $sched.GetFolder('\').DeleteFolder('SovereignFortress', 0)
+    } catch { }
+    Remove-Item -Path $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path $DataDir -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path $AppShortcut -Force -ErrorAction SilentlyContinue   # F8
+    Write-Output "Sovereign Fortress uninstalled cleanly."
+}
+
+function Trigger-Task([string]$TaskName, [int]$WaitSteps = 35) {
+    $t = Get-ScheduledTask -TaskPath $TaskFolder -TaskName $TaskName -ErrorAction SilentlyContinue
+    if (-not $t) {
+        throw "Task $TaskFolder$TaskName not registered. Run elevated 'install' first."
+    }
+    schtasks.exe /Run /TN "$TaskFolder$TaskName" | Out-Null
+    for ($i = 0; $i -lt $WaitSteps; $i++) {
+        Start-Sleep -Milliseconds 300
+        if ((Get-ScheduledTask -TaskPath $TaskFolder -TaskName $TaskName).State -ne 'Running') {
+            break
+        }
+    }
+    Get-Status
+}
+
+function Get-Status {
+    # Readable without elevation: the public status file. Admins also see the full error log.
+    $pub = $null
+    if (Test-Path $StatusFile) {
+        try { $pub = Get-Content $StatusFile -Raw | ConvertFrom-Json } catch { $pub = $null }
+    }
+    $mode = if ($pub) { $pub.mode } elseif (Test-Path $StateMode -ErrorAction SilentlyContinue) {
+        (Get-Content $StateMode -Raw).Trim()
+    } else { 'not_installed' }
+    $sb = Get-Process -Name 'sing-box' -ErrorAction SilentlyContinue
+    $svc = Get-Service -Name $CoreSvc -ErrorAction SilentlyContinue
+    $ws = Get-Service -Name $WsSvc -ErrorAction SilentlyContinue
+    $tun = Get-NetAdapter -Name 'fortress0' -ErrorAction SilentlyContinue
+    $yoga = Get-Process -Name 'YogaDNS' -ErrorAction SilentlyContinue
+    $fw = Get-NetFirewallProfile -Name Domain, Private, Public | Select-Object Name, DefaultOutboundAction
+    Write-Output "Mode        : $mode"
+    Write-Output "Core service: $(if ($svc) { "$($svc.Status) ($CoreSvc, restarts on failure)" } else { 'NOT INSTALLED (run install)' })"
+    $ksText = 'off'
+    if ($pub -and $pub.kill_switch -eq 'on') {
+        $ksText = if ($mode -in @('full', 'traffic')) { 'on (active: blocks traffic if the tunnel drops)' } else { 'on (armed: applies when you turn on full or traffic)' }
+    }
+    Write-Output "Kill switch : $ksText"
+    $startup = if ($pub -and [string]$pub.startup_mode) { [string]$pub.startup_mode } else { 'off' }
+    Write-Output "Start-up    : $(if ($startup -ne 'off') { "$startup (starts with Windows; 'off' ends it)" } else { "off (Windows starts with Fortress off)" })"
+    $proto =if ($pub -and [string]$pub.protocol) { [string]$pub.protocol } else { Get-ProtocolChoice }
+    Write-Output "Protocol    : $proto$(if ($proto -eq 'auto') { ' (fastest that works)' } elseif ($proto -eq 'stealth') { ' (VLESS-Reality, then the backup route)' })"
+    if ($ws) { Write-Output "wstunnel    : $($ws.Status)" }
+    Write-Output "sing-box    : $(if ($sb) { "RUNNING (PID $(($sb | Select-Object -ExpandProperty Id) -join ','))" } else { 'STOPPED' })"
+    Write-Output "TUN fortress0: $(if ($tun) { "$($tun.Status) (ifIndex $($tun.ifIndex))" } else { 'ABSENT' })"
+    Write-Output "YogaDNS     : $(if ($yoga) { "RUNNING (PID $($yoga.Id))" } else { 'STOPPED' })"
+    if ($mode -eq 'traffic' -and $pub -and $null -ne $pub.traffic_strict_route) {
+        Write-Output "DNS         : left to this PC (strict_route=$(([string]$pub.traffic_strict_route).ToLower()))"
+    }
+    if ($mode -eq 'dns-only') {
+        $doh = @(Get-DnsClientDohServerAddress -ErrorAction SilentlyContinue | Where-Object { $_.DohTemplate -match '/dns-query/' -and $_.DohTemplate -notmatch 'google|cloudflare|quad9' })
+        Write-Output "DNS         : Windows DoH -> $(if ($doh) { ($doh[0].DohTemplate -replace '/dns-query/.*$', '/dns-query/<device>') } else { '?' }) (no VPN)"
+    }
+    Write-Output "Firewall    : $(($fw | ForEach-Object { "$($_.Name)=$($_.DefaultOutboundAction)" }) -join ', ')"
+    if ((Test-IsAdmin) -and (Test-Path "$DataDir\last-error.log")) {
+        Write-Warning "Last task error: $(Get-Content "$DataDir\last-error.log" -Raw)"
+    } elseif ($pub -and $pub.error) {
+        Write-Warning "Last task error: $($pub.error) (run elevated for the full log)"
+    }
+}
+
+switch ($Action) {
+    'install'        { Invoke-Exclusive { Install-Fortress } 600 }
+    'uninstall'      { Invoke-Exclusive { Uninstall-Fortress } 600 }
+    # F9: a mode chosen here or in the window becomes the start-up mode once it works; 'off' ends it.
+    'full'           { if (-not (Confirm-NoOtherVpn 'full')) { Write-Output 'Not started.'; break }
+                       if (Test-IsAdmin) { Invoke-UserMode 'full' } else { Trigger-Task 'full' } }
+    'traffic'        { if (-not (Confirm-NoOtherVpn 'traffic')) { Write-Output 'Not started.'; break }
+                       if (Test-IsAdmin) { Invoke-UserMode 'traffic' } else { Trigger-Task 'traffic' } }
+    'dns-only'       { if (Test-IsAdmin) { Invoke-UserMode 'dns-only' } else { Trigger-Task 'dnsonly' } }
+    'off'            { if (Test-IsAdmin) { Invoke-UserOff } else { Trigger-Task 'off' } }
+    '_apply_full'    { Invoke-UserMode 'full' }
+    '_apply_traffic' { Invoke-UserMode 'traffic' }
+    '_apply_dnsonly' { Invoke-UserMode 'dns-only' }
+    '_apply_off'     { Invoke-UserOff }
+    'protocol'       { if (-not $Value) { Write-Output "Protocol: $(Get-ProtocolChoice). Choose: fortress.ps1 protocol $($ProtocolChoices -join '|')"; break }
+                       if ($Value -cnotin $ProtocolChoices) { throw "Usage: fortress.ps1 protocol $($ProtocolChoices -join '|')" }
+                       # F7: a fixed SYSTEM task per choice, so no admin rights and no free-form input.
+                       if (Test-IsAdmin) { Invoke-Exclusive { Set-Protocol $Value } } else { Trigger-Task "proto_$Value" 200 } }
+    '_apply_protocol' { Invoke-Exclusive { Set-Protocol $Value } }
+    'killswitch'     { Invoke-Exclusive { Set-KillSwitch $Value } }
+    'wstunnel'       { Set-Wstunnel $Value }
+    '_watch'         { Invoke-Watch }
+    '_resume'        { Invoke-Resume }
+    'status'         { Get-Status }
+}

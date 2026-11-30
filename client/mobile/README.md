@@ -1,0 +1,30 @@
+# Mobile Client Setup (Android / iOS)
+
+## Which app
+- **sing-box** (official app; Play Store, F-Droid, App Store): recommended. The Full and Traffic profiles are sing-box JSON and need **sing-box 1.14 or newer**. For an app with an older 1.12 or 1.13 core, the portal page has "(1.12)" links with the same profiles minus the one 1.14-only setting.
+- **NekoBox for Android**: imports the share links only (see the NekoBox note below).
+- **WireGuard** (official app): optional, also over the WSTunnel TCP fallback.
+
+## Adding your phone
+Every device has its own logins and its own portal page. On the server, `sudo fortressctl device list` shows the phone's page, `https://<domain>:8443/portal/<phone token>`. Open it on the phone (or scan its QR code) and import from there:
+- **sing-box:** `?mode=full&format=singbox` (every DNS lookup through Fortress AdGuard), or `?mode=traffic&format=singbox` (traffic through the VPN; DNS stays as the phone already does it). With `&dns=tunnel` that DNS also travels through the VPN to the same resolver.
+- **NekoBox:** the subscription link `?format=nekobox`.
+- **WireGuard:** `?format=wg`, or `?format=wg&wstunnel=1` for WireGuard over TCP.
+
+**Protocol:** in the sing-box app, open the `proxy` group and pick `auto` (the fastest that works, the default), `stealth` (only VLESS-Reality and the backup route, the two that look like an ordinary HTTPS website) or one protocol. Adding `&protocol=stealth` to a profile link starts with that choice. The portal page's "Which protocol?" card (and the main README's [table](../../README.md#which-protocol)) says what each one is for.
+
+Keep the page address private: it holds the phone's logins. `sudo fortressctl device remove phone` revokes them all.
+
+Hysteria 2 (UDP 8443), TUIC v5 (UDP 443) and Fortress DNS use real Let's Encrypt certificates: leave `allowInsecure` / `insecure` off. The profiles fail over between VLESS-Reality (TCP 443), SS-2022 (TCP 10443), Hysteria 2 and TUIC automatically, so networks that block UDP fall back to TCP. With the backup route on (`cdn_host` on the server), the sing-box profiles and the NekoBox subscription (`Fortress-CDN`) also connect through a CDN (Amazon CloudFront), which they use when the server's own address is blocked; re-import the profile after the server turns it on.
+
+## Full mode: every DNS lookup through Fortress AdGuard
+The sing-box Full profile sends DNS to AdGuard over DoT inside the tunnel, answers plain DNS sent to any address, and refuses other DoT/DoQ and known DoH services so apps fall back to that captured DNS. Two phone settings can still route DNS around it:
+- **Android:** Settings → Network → **Private DNS**: **Off**, **Automatic**, or your own Fortress DNS hostname from the portal page (`<device id>.<dns name>`). Another provider's hostname (for example `dns.google`) is refused in Full mode.
+- **iOS:** Settings → General → VPN & Device Management: remove other **DNS** configuration profiles, and turn off **iCloud Private Relay** (Fortress AdGuard blocks it too).
+
+**NekoBox** ignores the profiles' DNS settings: set its **Remote DNS** to the DoH address the portal page shows for this device (`https://<dns name>/dns-query/<device id>`). Without Fortress DNS (no DNS name on the server), use the sing-box or WireGuard profile instead.
+
+**WireGuard app:** the profile already sets `DNS = 10.255.255.53`, which is Fortress AdGuard inside the tunnel.
+
+## Without the VPN
+With Fortress DNS the portal page also lists this device's DoH, DoT ("Private DNS" on Android) and DoQ addresses and iOS configuration profiles, usable with or without the VPN.
