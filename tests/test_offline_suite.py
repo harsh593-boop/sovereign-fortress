@@ -1372,6 +1372,15 @@ class IdempotentDeployTests(_VaultStateCase):
         self.assertEqual(sec["uuid"], MOCK_PARAMS["uuid"])
         self.assertEqual(sec["nextdns_id"], MOCK_PARAMS["nextdns_id"], "empty --nextdns-id keeps the stored one")
         self.assertEqual(self.vault.unseal_vault(self.PW, self.vault.VAULT_PATH)["secrets"]["uuid"], MOCK_PARAMS["uuid"])
+        # An old profile ID is never handed to clients (none uses it), and "none" forgets it.
+        self.assertNotIn("nextdns_id", self.vault.client_params(sec))
+        same = ("init", "--domain", MOCK_PARAMS["domain"], "--ipv4", MOCK_PARAMS["server_ipv4"],
+                "--sni", MOCK_PARAMS["reality_sni"], "--nextdns-id", "none")
+        with self.assertRaises(SystemExit):
+            self.run_cmd(*same)   # forgetting it is a settings change
+        self.run_cmd(*same, "--apply-settings")
+        self.assertEqual(self.secrets()["nextdns_id"], "")
+        self.assertEqual(self.secrets()["uuid"], MOCK_PARAMS["uuid"], "keys kept")
 
     def test_rotate_one_group_with_backup(self) -> None:
         self.init()

@@ -49,8 +49,8 @@ SERVER_IPV4="${3:?Missing public IPv4}"
 # S14: no default Reality target. Pick a TLS 1.3 + HTTP/2 site near this VPS (see README);
 # F3 adds a self-hosted target as the default.
 REALITY_SNI="${4:?Missing Reality target (TLS 1.3 + h2 site near this VPS; see README)}"
-# Optional, empty by default: only your own NextDNS profile, never someone else's.
-# Without it the Traffic-mode profile is not offered until v3 F4 (provider-agnostic Traffic mode).
+# Optional, empty by default: only your own NextDNS profile, never someone else's. Unused since
+# Traffic mode leaves DNS to each device; "none" forgets a stored one (with FORTRESS_APPLY_SETTINGS=1).
 NEXTDNS_ID="${5:-}"
 UNLOCK_MODE="${FORTRESS_UNLOCK_MODE:-manual}"
 

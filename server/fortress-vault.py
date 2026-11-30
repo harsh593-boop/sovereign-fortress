@@ -65,9 +65,10 @@ SVC_NGINX = "fortress-ngx"
 SECRETS_FILE = "secrets.json"
 
 # Client-side parameters: everything a client needs, nothing that lets someone impersonate the
-# server (Reality / WireGuard server private keys) or log into AdGuard.
+# server (Reality / WireGuard server private keys) or log into AdGuard. Not the optional NextDNS
+# profile ID either: no client uses it since Traffic mode leaves DNS to each device.
 CLIENT_KEYS = (
-    "version", "server_ipv4", "domain", "reality_sni", "nextdns_id", "uuid", "reality_public_key",
+    "version", "server_ipv4", "domain", "reality_sni", "uuid", "reality_public_key",
     "reality_short_id", "hy2_password", "salamander_password", "tuic_password", "ss2022_password",
     "wg_server_public_key", "wg_client_private_key", "wg_client_ip", "sub_token", "doh_token",
     "portal_port", "doh_port", "wstunnel_port", "wstunnel_path_prefix", "dns_vip",
@@ -1287,8 +1288,8 @@ def _restart_services() -> None:
 def _wanted_settings(args: argparse.Namespace) -> dict:
     """Settings that clients depend on: changing a stored value needs --apply-settings."""
     wanted = {"domain": args.domain, "server_ipv4": args.ipv4, "reality_sni": args.sni}
-    if args.nextdns_id:
-        wanted["nextdns_id"] = args.nextdns_id  # empty argument = keep whatever is stored
+    if args.nextdns_id:  # empty argument = keep whatever is stored; "none" forgets it
+        wanted["nextdns_id"] = "" if args.nextdns_id == "none" else args.nextdns_id
     if getattr(args, "dns_vip", ""):
         validate_dns_vip(args.dns_vip, getattr(args, "wan_cidr", ""))
         wanted["dns_vip"] = args.dns_vip
@@ -1394,7 +1395,7 @@ def cmd_init(args: argparse.Namespace) -> None:
     sec, source = _existing_state(pw)
     wanted = _wanted_settings(args)
     if sec is None:
-        sec = generate_secrets(args.domain, args.ipv4, args.sni, args.nextdns_id)
+        sec = generate_secrets(args.domain, args.ipv4, args.sni, "" if args.nextdns_id == "none" else args.nextdns_id)
         sec.update(wanted)
         print("Fresh install: generated new keys.")
     else:
