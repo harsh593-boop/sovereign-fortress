@@ -69,6 +69,14 @@ export DEBIAN_FRONTEND=noninteractive
 wait_for_apt
 apt-get "${APT_WAIT[@]}" update -qq
 apt-get "${APT_WAIT[@]}" install -y -qq wireguard-tools iptables-persistent netfilter-persistent curl tar ca-certificates python3 python3-cryptography python3-qrcode python3-bcrypt python3-yaml openssl cryptsetup psmisc >/dev/null
+# WireGuard needs the kernel module. Some cloud kernels (and new releases after an in-place
+# upgrade) ship it in the separate linux-modules-extra package.
+if ! modprobe wireguard 2>/dev/null; then
+  echo "  -> WireGuard kernel module missing for $(uname -r); installing linux-modules-extra-$(uname -r)"
+  apt-get "${APT_WAIT[@]}" install -y -qq "linux-modules-extra-$(uname -r)" >/dev/null 2>&1 || true
+  modprobe wireguard 2>/dev/null \
+    || echo "WARNING: no WireGuard kernel module for $(uname -r); the WireGuard protocols will not start" >&2
+fi
 # B12: zram swap (compressed RAM). Optional: not every image enables the repository it is in.
 apt-get "${APT_WAIT[@]}" install -y -qq systemd-zram-generator >/dev/null 2>&1 \
   || echo "WARNING: systemd-zram-generator not available; no zram swap" >&2

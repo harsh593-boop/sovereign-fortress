@@ -17,6 +17,8 @@ Checks:
        only a registered ClientID; TLS 1.2+ with forward secrecy and AEAD only; login page; VLESS through
        the 443 router; plain UDP 53 closed (run that one with the VPN off)
      - Raw port handshakes on TCP (443, 8443, 8080, 10443, and 8445 with F3)
+     - Which key exchange each TLS listener picks when offered post-quantum X25519MLKEM768
+       (reported), and that the portal issues no TLS session tickets (forward secrecy)
   2. Client Live Egress & Leak Suite (--phase client --mode full|traffic|off):
      - sing-box.exe process + fortress0 adapter + Windows Firewall state
      - Public IPv4 egress check
@@ -321,6 +323,133 @@ def verify_server(p: dict, admin_lockout: bool = False) -> list[str]:
             failures.append(f"TCP {port} failed: {e}")
 
     failures += verify_robustness(p, admin_lockout)
+    failures += verify_post_quantum(p)
+    return failures
+
+
+GROUP_NAMES = {0x11EC: "X25519MLKEM768", 0x001D: "X25519", 0x0017: "secp256r1"}
+_HRR_RANDOM = bytes.fromhex("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")
+
+
+def mlkem768_encapsulation_key() -> bytes:
+    """A well-formed ML-KEM-768 public key (3 x 256 coefficients < q, packed 12 bits each, then
+    a 32-byte seed). Only its form matters: the probe never decapsulates the server's answer."""
+    coeffs = [int.from_bytes(os.urandom(2), "big") % 3329 for _ in range(768)]
+    packed = bytearray()
+    for a, b in zip(coeffs[0::2], coeffs[1::2]):
+        packed += bytes((a & 0xFF, (a >> 8) | ((b & 0x0F) << 4), b >> 4))
+    return bytes(packed) + os.urandom(32)
+
+
+def tls13_client_hello(sni: str) -> bytes:
+    """A TLS 1.3 ClientHello that offers X25519MLKEM768 (with a key share) and X25519 (without):
+    a post-quantum server answers at once; a classical one asks again for X25519."""
+    def ext(kind: int, body: bytes) -> bytes:
+        return struct.pack("!HH", kind, len(body)) + body
+    name = sni.encode()
+    share = mlkem768_encapsulation_key() + os.urandom(32)
+    exts = b"".join((
+        ext(0x0000, struct.pack("!HBH", len(name) + 3, 0, len(name)) + name),
+        ext(0x000A, struct.pack("!HHH", 4, 0x11EC, 0x001D)),
+        ext(0x000D, struct.pack("!H9H", 18, 0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601, 0x0807)),
+        ext(0x002B, b"\x02\x03\x04"),
+        ext(0x002D, b"\x01\x01"),
+        ext(0x0033, struct.pack("!HHH", len(share) + 4, 0x11EC, len(share)) + share),
+    ))
+    body = (b"\x03\x03" + os.urandom(32) + b"\x20" + os.urandom(32) + struct.pack("!H3H", 6, 0x1301, 0x1302, 0x1303)
+            + b"\x01\x00" + struct.pack("!H", len(exts)) + exts)
+    hs = b"\x01" + len(body).to_bytes(3, "big") + body
+    return b"\x16\x03\x01" + struct.pack("!H", len(hs)) + hs
+
+
+def parse_server_hello(data: bytes) -> str:
+    """The key exchange a server picked: its group name, 'retry:<group>' for a HelloRetryRequest
+    (the server lacks the offered post-quantum share), or 'alert'/'no answer'."""
+    if len(data) < 6:
+        return "no answer"
+    if data[0] == 0x15:
+        return "alert"
+    if data[0] != 0x16 or data[5] != 0x02:
+        return "unexpected answer"
+    hs = data[9:]
+    random, sid_len = hs[2:34], hs[34]
+    pos = 35 + sid_len + 3
+    ext_end = pos + 2 + struct.unpack("!H", hs[pos:pos + 2])[0]
+    pos += 2
+    while pos + 4 <= min(ext_end, len(hs)):
+        kind, size = struct.unpack("!HH", hs[pos:pos + 4])
+        if kind == 0x0033:
+            group = struct.unpack("!H", hs[pos + 4:pos + 6])[0]
+            label = GROUP_NAMES.get(group, f"0x{group:04x}")
+            return f"retry:{label}" if random == _HRR_RANDOM else label
+        pos += 4 + size
+    return "no key share"
+
+
+def tls13_group(ip: str, port: int, sni: str, timeout: float = 8.0) -> str:
+    with socket.create_connection((ip, port), timeout=timeout) as s:
+        s.sendall(tls13_client_hello(sni))
+        data, deadline = b"", time.time() + timeout
+        while len(data) < 5 or len(data) < 5 + struct.unpack("!H", data[3:5])[0]:
+            if time.time() > deadline:
+                break
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    return parse_server_hello(data)
+
+
+def portal_issues_tickets(host: str, port: int, timeout: float = 8.0) -> bool:
+    """True if the portal hands out TLS session tickets (it should not: without tickets a stolen
+    ticket key can never decrypt a recorded session, so every session has forward secrecy)."""
+    ctx = _tls_context()
+    with socket.create_connection((host, port), timeout=timeout) as raw, \
+            ctx.wrap_socket(raw, server_hostname=host) as s:
+        s.sendall(f"GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode())
+        try:
+            while s.recv(65536):
+                pass
+        except (ssl.SSLEOFError, ConnectionResetError):
+            pass
+        return bool(s.session and s.session.has_ticket)
+
+
+def verify_post_quantum(p: dict) -> list[str]:
+    """Which key exchange each TLS listener picks for a client that offers post-quantum
+    X25519MLKEM768. Reported, not failed: it depends on the server's OS (Ubuntu 26.04's
+    OpenSSL 3.5 for the portal) and on each program's TLS library. The session-ticket check fails."""
+    failures: list[str] = []
+    ip, domain, pport = p["server_ipv4"], p["domain"], p["portal_port"]
+    print("\n  --- Post-quantum key exchange and forward secrecy ---")
+    targets = [(pport, domain, "portal"), (8080, domain, "WireGuard over WebSocket (wstunnel)")]
+    d = p.get("dns_domain")
+    if d and (p.get("devices") or {}):
+        cid = sorted(p["devices"].values())[0]
+        targets.append((853, f"{cid}.{d}", "Fortress DNS over TLS"))
+        if p.get("admin_access", "public") == "public":
+            targets.append((8445, d, "Fortress DNS over HTTPS"))
+        if p.get("doh_on_443"):
+            targets.append((443, d, "Fortress DNS over HTTPS on 443"))
+    for port, sni, label in targets:
+        try:
+            got = tls13_group(ip, port, sni)
+        except OSError as e:
+            got = f"error: {e}"
+        if got == "X25519MLKEM768":
+            print(f"  [PASS] {label} ({port}): post-quantum key exchange X25519MLKEM768")
+        else:
+            print(f"  [INFO] {label} ({port}): not post-quantum yet ({got})")
+    try:
+        tickets = portal_issues_tickets(domain, pport)
+        ok = not tickets
+        print(f"  [{'PASS' if ok else 'FAIL'}] portal issues no TLS session tickets (forward secrecy for every session)"
+              f": {'none' if ok else 'a ticket was sent'}")
+        if not ok:
+            failures.append("portal issues TLS session tickets")
+    except (OSError, ssl.SSLError) as e:
+        print(f"  [FAIL] portal session-ticket check: {e}")
+        failures.append("portal session-ticket check")
     return failures
 
 

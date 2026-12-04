@@ -696,7 +696,12 @@ else
 fi
 for u in "${SERVICES[@]}"; do
   systemctl enable "$u"
-  systemctl restart "$u"
+  if ! systemctl restart "$u"; then
+    # Show why, then stop as before (no half-started deployment is reported as done).
+    echo "=== $u failed to start; its last log lines: ===" >&2
+    journalctl -u "$u" -n 25 --no-pager -o cat >&2 || true
+    exit 1
+  fi
 done
 CHECK_SERVICES+=("${SERVICES[@]}")
 if (( NGINX_WANTED )); then

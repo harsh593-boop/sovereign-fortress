@@ -24,6 +24,7 @@ import re
 import shutil
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -3491,6 +3492,77 @@ class LiveCheckScriptTests(unittest.TestCase):
         bash = shutil.which("bash")
         if os.name != "nt" and bash:
             self.assertEqual(subprocess.run([bash, "-n", str(ROOT / "tests" / "live_multidevice_check.sh")]).returncode, 0)
+
+    def _verify_live(self):
+        sys.path.insert(0, str(ROOT / "tests"))
+        try:
+            import verify_live
+        finally:
+            sys.path.pop(0)
+        return verify_live
+
+    def test_post_quantum_probe_offers_a_valid_ml_kem_key(self) -> None:
+        v = self._verify_live()
+        key = v.mlkem768_encapsulation_key()
+        self.assertEqual(len(key), 1184)
+        try:
+            from cryptography.hazmat.primitives.asymmetric import mlkem
+        except ImportError:
+            self.skipTest("this cryptography has no ML-KEM to check the key with")
+        mlkem.MLKEM768PublicKey.from_public_bytes(key)  # raises on a malformed key
+
+    def test_post_quantum_probe_reads_server_hellos(self) -> None:
+        v = self._verify_live()
+
+        def server_hello(random: bytes, group: int) -> bytes:
+            ks = struct.pack("!HHH", 0x0033, 2, group)
+            body = b"\x03\x03" + random + b"\x00" + b"\x13\x01" + b"\x00" + struct.pack("!H", len(ks)) + ks
+            hs = b"\x02" + len(body).to_bytes(3, "big") + body
+            return b"\x16\x03\x03" + struct.pack("!H", len(hs)) + hs
+
+        self.assertEqual(v.parse_server_hello(server_hello(os.urandom(32), 0x11EC)), "X25519MLKEM768")
+        self.assertEqual(v.parse_server_hello(server_hello(v._HRR_RANDOM, 0x001D)), "retry:X25519")
+        self.assertEqual(v.parse_server_hello(b"\x15\x03\x03\x00\x02\x02\x28"), "alert")
+        self.assertEqual(v.parse_server_hello(b""), "no answer")
+
+    def test_post_quantum_probe_against_a_real_tls_server(self) -> None:
+        """The ClientHello is accepted by OpenSSL: a post-quantum build answers X25519MLKEM768,
+        an older one asks again for X25519."""
+        v = self._verify_live()
+        with tempfile.TemporaryDirectory() as d:
+            cert, key = _make_test_cert(pathlib.Path(d))
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(str(cert), str(key))
+            srv = socket.create_server(("127.0.0.1", 0))
+            port = srv.getsockname()[1]
+
+            def serve() -> None:
+                conn, _ = srv.accept()
+                with contextlib.suppress(OSError, ssl.SSLError):
+                    ctx.wrap_socket(conn, server_side=True).close()
+                conn.close()
+
+            th = threading.Thread(target=serve, daemon=True)
+            th.start()
+            try:
+                got = v.tls13_group("127.0.0.1", port, "localhost", timeout=5)
+            finally:
+                th.join(5)
+                srv.close()
+        self.assertIn(got, ("X25519MLKEM768", "retry:X25519"))
+
+    def test_verify_live_reports_post_quantum_and_tickets(self) -> None:
+        live = (ROOT / "tests" / "verify_live.py").read_text(encoding="utf-8")
+        for needle in ("failures += verify_post_quantum(p)", "portal issues no TLS session tickets",
+                       "(8080, domain, \"WireGuard over WebSocket (wstunnel)\")"):
+            self.assertIn(needle, live)
+
+    def test_deploy_explains_a_failed_service_and_loads_wireguard(self) -> None:
+        deploy = (ROOT / "server" / "deploy.sh").read_text(encoding="utf-8")
+        self.assertIn('journalctl -u "$u" -n 25', deploy)
+        binaries = (ROOT / "server" / "install-binaries.sh").read_text(encoding="utf-8")
+        self.assertIn("modprobe wireguard", binaries)
+        self.assertIn('linux-modules-extra-$(uname -r)', binaries)
 
     def test_verify_live_covers_the_outside_checks(self) -> None:
         live = (ROOT / "tests" / "verify_live.py").read_text(encoding="utf-8")
