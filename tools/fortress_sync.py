@@ -484,7 +484,7 @@ def load_traffic_settings(cfg_path: pathlib.Path) -> dict:
 HOOK_NAME_RE = re.compile(r"[a-z][a-z0-9_]{0,31}")
 # F7: what the profiles' "proxy" group starts with (fortress.ps1 protocol <name> changes it).
 # WireGuard ("wg" over UDP, "wg-tcp" through wstunnel) is picked by hand only, never by auto.
-PROTOCOL_CHOICES = ("auto", "stealth", "vless-reality", "hy2-std", "tuic-v5", "ss2022", "hy2-sal", "cdn-vmess",
+PROTOCOL_CHOICES = ("auto", "stealth", "quantum-safe", "vless-reality", "hy2-std", "tuic-v5", "ss2022", "hy2-sal", "cdn-vmess",
                     "wg", "wg-tcp")
 WG_CHOICES = ("wg", "wg-tcp")
 

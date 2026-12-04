@@ -4464,13 +4464,16 @@ class ProtocolPickerTests(unittest.TestCase):
                 g = self._groups(cfg)
                 # Phones always have WireGuard to pick; Windows only the WireGuard chosen.
                 picker = [*members, *(["wg"] if label.startswith("portal") else [])]
-                self.assertEqual(g["proxy"], {"type": "selector", "tag": "proxy", "outbounds": ["auto", "stealth", *picker],
+                self.assertEqual(g["proxy"], {"type": "selector", "tag": "proxy", "outbounds": ["auto", "stealth", "quantum-safe", *picker],
                                               "default": "auto", "interrupt_exist_connections": True}, label)
                 self.assertEqual((g["auto"]["outbounds"], g["auto"]["tolerance"], g["auto"]["interval"]), (members, 80, "1m"), label)
                 # stealth: only what looks like ordinary HTTPS, VLESS-Reality first, the backup route next
                 want = ["vless-reality", *(["cdn-vmess"] if "cdn-vmess" in members else [])]
                 self.assertEqual(g["stealth"]["outbounds"], want, label)
                 self.assertEqual(g["stealth"]["tolerance"], portal.STEALTH_TOLERANCE, label)
+                # quantum-safe: only post-quantum, forward-secret protocols, the fastest of them
+                self.assertEqual((g["quantum-safe"]["outbounds"], g["quantum-safe"]["tolerance"]),
+                                 (["hy2-std", "tuic-v5", "hy2-sal"], 80), label)
                 self.assertTrue(cfg["route"]["final"] == "proxy", f"{label}: everything goes through the picker")
 
     def test_stealth_tolerance_is_a_priority_list_without_overflow(self) -> None:
@@ -4524,9 +4527,9 @@ class ProtocolPickerTests(unittest.TestCase):
     def test_windows_command_tasks_and_fallback(self) -> None:
         src = self.PS1.read_text(encoding="utf-8")
         params = src[:src.index("$ErrorActionPreference")]
-        for choice in ("auto", "stealth", *self.MEMBERS, "cdn-vmess"):
+        for choice in ("auto", "stealth", "quantum-safe", *self.MEMBERS, "cdn-vmess"):
             self.assertIn(f"'{choice}'", params, f"{choice} is an accepted value")
-        self.assertIn("$ProtocolChoices = @('auto', 'stealth', 'vless-reality', 'hy2-std', 'tuic-v5', 'ss2022', 'hy2-sal', 'cdn-vmess', 'wg', 'wg-tcp')", src)
+        self.assertIn("$ProtocolChoices = @('auto', 'stealth', 'quantum-safe', 'vless-reality', 'hy2-std', 'tuic-v5', 'ss2022', 'hy2-sal', 'cdn-vmess', 'wg', 'wg-tcp')", src)
         self.assertIn('$protoTasks = @($ProtocolChoices | ForEach-Object { @{ N = "proto_$_"; A = "_apply_protocol $_" } })', src)
         self.assertIn("foreach ($tn in @('full', 'traffic', 'dnsonly', 'off', 'yogadns') + @($protoTasks", src,
                       "users may start the protocol tasks without admin rights")
@@ -4542,7 +4545,7 @@ class ProtocolPickerTests(unittest.TestCase):
     def test_resolve_protocol_in_powershell(self) -> None:
         if os.name != "nt":
             self.skipTest("Windows PowerShell")
-        pre = "$ProtocolChoices = @('auto', 'stealth', 'vless-reality', 'hy2-std', 'tuic-v5', 'ss2022', 'hy2-sal', 'cdn-vmess', 'wg', 'wg-tcp')"
+        pre = "$ProtocolChoices = @('auto', 'stealth', 'quantum-safe', 'vless-reality', 'hy2-std', 'tuic-v5', 'ss2022', 'hy2-sal', 'cdn-vmess', 'wg', 'wg-tcp')"
         res = _run_ps_function(self.PS1, "Resolve-Protocol",
                                "@((Resolve-Protocol 'stealth' $false), (Resolve-Protocol 'cdn-vmess' $false), "
                                "(Resolve-Protocol 'cdn-vmess' $true), (Resolve-Protocol 'Stealth' $false), (Resolve-Protocol 'x' $true)) -join ','", pre)
@@ -4752,7 +4755,11 @@ class FortressWindowTests(unittest.TestCase):
                                        "error": ""}, "hy2-std"))
         self.assertEqual(rows, {"Mode": "Full", "Starts with Windows": "no (Off ends it)", "Kill switch": "on",
                                 "Protocol choice": "Stealth (VLESS-Reality, then the backup route)",
-                                "In use now": "Hysteria 2", "Backup route": "on"})
+                                "In use now": "Hysteria 2", "Protection": "Post-quantum + forward secrecy",
+                                "Backup route": "on"})
+        rows = dict(self.app.describe({"mode": "traffic", "protocol": "auto"}, "ss2022"))
+        self.assertEqual(rows["Protection"], "One fixed key: no forward secrecy")
+        self.assertEqual(set(self.app.PROTECTION), {*self.app.PROTOCOLS, *self.app.WIREGUARD}, "every protocol is rated")
         rows = dict(self.app.describe({"mode": "dns-only", "protocol": "auto", "error": "Switch failed",
                                        "startup_mode": "dns-only"}, ""))
         self.assertEqual((rows["Mode"], rows["Last problem"]), ("DNS only", "Switch failed"))

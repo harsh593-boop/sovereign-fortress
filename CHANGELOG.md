@@ -27,6 +27,7 @@ Run `deploy.sh` again with the same arguments: every key is kept. Afterwards:
 - WireGuard has a per-device pre-shared key (256 random bits) on both ends and in every profile, mixed into each handshake: post-quantum protection for recorded WireGuard traffic. Existing devices get one at the next deploy; re-import WireGuard profiles (and re-sync the PC) to use it.
 - The portal accepts TLS 1.3 only, and issues no session tickets, so every connection does its own key exchange (forward secrecy per connection).
 - Fortress DNS (DoT and DoH) limits TLS 1.2 to ECDHE with AES-GCM or ChaCha20; the old CBC suites are refused (`override_tls_ciphers`). The live checks test it.
+- A `quantum-safe` protocol choice (phones and Windows): the fastest of Hysteria 2, TUIC and Salamander, the protocols with post-quantum key exchange and forward secrecy. The Windows window shows the protection of the protocol in use.
 - The SSH tools offer the post-quantum `mlkem768x25519-sha256` key exchange first (`tools/ssh_pq_kex.py`, checked against OpenSSH 10.2). It is used with OpenSSH 9.9 or newer on the server (Ubuntu 26.04); older servers still get curve25519.
 
 ### Fixes

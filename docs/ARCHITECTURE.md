@@ -114,7 +114,7 @@ The host firewall lives in its own chains (`FORTRESS-IN`, `FORTRESS-FWD`, `FORTR
 
 **Choosing the Reality target.** A borrowed site must support TLS 1.3, X25519 and HTTP/2, have a trusted certificate, and be close to the server: Reality contacts it for every new connection, so its latency is added to each one. A famous name served from an unrelated cloud address is an easy mismatch for a censor to spot, so there is no default target. `check-reality-target.sh` validates a candidate from the server and reports its distance before any change is made.
 
-**Automatic selection.** Each client profile contains a `urltest` group that measures every transport once a minute and uses the fastest working one, wrapped in a `selector` that allows `auto`, `stealth` (VLESS-Reality, then the backup route only) or a single transport.
+**Automatic selection.** Each client profile contains a `urltest` group that measures every transport once a minute and uses the fastest working one, wrapped in a `selector` that allows `auto`, `stealth` (VLESS-Reality, then the backup route only), `quantum-safe` (the fastest of the three QUIC transports, whose key exchange is post-quantum and forward secret) or a single transport.
 
 ### 3.5 DNS pipeline
 - **One resolver address.** Every tunnel uses the same DNS address, `10.255.255.53`, a virtual IP on the server answered by AdGuard Home.

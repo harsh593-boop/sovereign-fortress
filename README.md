@@ -119,7 +119,7 @@ A future quantum computer threatens the key exchange (X25519, ECDH) and signatur
 | Vault on disk | none (passphrase, PBKDF2 600 000 rounds) | AES-256-GCM | yes |
 
 What that means:
-- For traffic that must stay secret for many years, pick **Hysteria 2**, **TUIC** or **WireGuard**, not VLESS-Reality (`stealth`). `auto` may use any of them. Most traffic inside the tunnel is HTTPS, which modern browsers already protect with X25519MLKEM768 end to end; the VPN layer protects which sites you visit.
+- For traffic that must stay secret for many years, pick **`quantum-safe`** (Hysteria 2, TUIC or Salamander, whichever is fastest) or **WireGuard**, not VLESS-Reality (`stealth`). `auto` may use any protocol. The Windows window shows the protection of the protocol in use ("Protection": post-quantum, forward secrecy, or neither). Most traffic inside the tunnel is HTTPS, which modern browsers already protect with X25519MLKEM768 end to end; the VPN layer protects which sites you visit.
 - Shadowsocks-2022, the VMess layer of the backup route and the WireGuard pre-shared key are only as safe as the way their keys reached the device: through the portal or SSH, both classic on Ubuntu 24.04 and post-quantum on Ubuntu 26.04. Someone who recorded that download and could later break it could read recorded Shadowsocks traffic (or WireGuard traffic, with its pre-shared key). Rotating keys (`fortressctl rotate`) after the server moves to Ubuntu 26.04 closes this.
 - Signatures (certificates, Reality's key, SSH host keys) matter only at the moment of connecting; a future quantum computer cannot use them against traffic recorded today. Public CAs do not issue post-quantum certificates yet.
 
@@ -206,7 +206,7 @@ One-time, in a normal PowerShell in the repository folder:
 5. `python tools\fortress_sync.py sync` fetches this PC's parameters (`[client] device`, default `pc`) and stages verified sing-box, wstunnel and WinSW binaries and the client files. You type the 2FA code at each SSH login.
 6. In an **administrator** PowerShell: `powershell -ExecutionPolicy Bypass -File client\windows\fortress.ps1 install`. This is the only UAC prompt: it installs to `C:\Program Files\SovereignFortress` and registers scheduled tasks so mode switches need no admin rights.
 
-Day to day (no admin needed): `fortress.ps1 full`, `traffic`, `dns-only`, `off` and `status` ([modes](#modes)). `fortress.ps1 killswitch on` blocks all traffic outside the tunnel while a mode is on. `fortress.ps1 protocol stealth` (or `auto`, or one protocol) picks the protocol ([protocol choice](#protocol-choice)).
+Day to day (no admin needed): `fortress.ps1 full`, `traffic`, `dns-only`, `off` and `status` ([modes](#modes)). `fortress.ps1 killswitch on` blocks all traffic outside the tunnel while a mode is on. `fortress.ps1 protocol stealth` (or `auto`, `quantum-safe`, or one protocol) picks the protocol ([protocol choice](#protocol-choice)).
 
 **The Fortress window**: Start menu → **Sovereign Fortress** (install adds it when Python's `pythonw.exe` is present). It shows the mode, kill switch, protocol choice, the protocol in use right now and whether the backup route is on. It has buttons for the four modes, a protocol picker that says what the selected protocol is for ([which protocol?](#which-protocol)) and **Test connection**, which shows the address the internet sees and how fast each protocol answers. It runs the same `fortress.ps1` commands, so it never asks for admin rights.
 
@@ -282,6 +282,7 @@ Every profile's `proxy` group is a picker. The sing-box apps on phones show it a
 | --- | --- |
 | `auto` (default) | The fastest protocol that works, checked every minute. |
 | `stealth` | Only the two protocols that look like an ordinary HTTPS website: VLESS-Reality while it works, then the [backup route](#backup-route-through-a-cdn) (when it is on). It never falls back to the others, because they are easier to recognise; on a network that blocks both, there is no connection, so use `auto` there. |
+| `quantum-safe` | The fastest of Hysteria 2, TUIC and Hysteria 2 Salamander: the protocols whose key exchange is post-quantum (X25519MLKEM768) and makes new keys for every connection (forward secrecy); see [Cryptography](#cryptography). All three use UDP, so on a network that blocks UDP pick `auto` or `wg-tcp`. |
 | one protocol | `vless-reality`, `hy2-std`, `tuic-v5`, `ss2022`, `hy2-sal`, `cdn-vmess` (the backup route, only while it is on), `wg` (WireGuard), or `wg-tcp` (WireGuard over TCP, Windows only). A single protocol that gets blocked stays blocked. |
 
 #### Which protocol?

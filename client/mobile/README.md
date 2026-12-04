@@ -11,7 +11,7 @@ Every device has its own logins and its own portal page. On the server, `sudo fo
 - **NekoBox:** the subscription link `?format=nekobox`.
 - **WireGuard:** `?format=wg`, or `?format=wg&wstunnel=1` for WireGuard over TCP.
 
-**Protocol:** in the sing-box app, open the `proxy` group and pick `auto` (the fastest that works, the default), `stealth` (only VLESS-Reality and the backup route, the two that look like an ordinary HTTPS website) or one protocol, `wg` (WireGuard) included. WireGuard over TCP needs the wstunnel program, which phones do not run, so it is Windows-only; on a network that blocks UDP pick VLESS-Reality. Adding `&protocol=stealth` to a profile link starts with that choice. The portal page's "Which protocol?" card (and the main README's [table](../../README.md#which-protocol)) says what each one is for.
+**Protocol:** in the sing-box app, open the `proxy` group and pick `auto` (the fastest that works, the default), `stealth` (only VLESS-Reality and the backup route, the two that look like an ordinary HTTPS website) or one protocol, `wg` (WireGuard) included. `quantum-safe` uses the fastest of Hysteria 2, TUIC and Salamander, the protocols safe against future quantum computers (UDP only). WireGuard over TCP needs the wstunnel program, which phones do not run, so it is Windows-only; on a network that blocks UDP pick VLESS-Reality. Adding `&protocol=stealth` to a profile link starts with that choice. The portal page's "Which protocol?" card (and the main README's [table](../../README.md#which-protocol)) says what each one is for.
 
 Keep the page address private: it holds the phone's logins. `sudo fortressctl device remove phone` revokes them all.
 

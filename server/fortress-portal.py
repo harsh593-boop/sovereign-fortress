@@ -202,7 +202,13 @@ PROTOCOLS = ("vless-reality", "hy2-std", "tuic-v5", "ss2022", "hy2-sal")
 # WireGuard as sing-box's own endpoint: picked by hand only, never by auto or stealth (it is
 # the easiest to recognise, and the same key must never be used by two endpoints at once).
 WG_TAG, WG_TCP_TAG = "wg", "wg-tcp"
-PROTOCOL_CHOICES = ("auto", "stealth", *PROTOCOLS, CDN_TAG, WG_TAG)
+# "quantum-safe": only protocols whose key exchange is post-quantum (X25519MLKEM768) and forward
+# secret per connection: the three QUIC ones. Not VLESS-Reality (X25519 only), not
+# Shadowsocks-2022 (one static key, no forward secrecy), not the backup route (static VMess key
+# inside), not WireGuard (picked by hand only; a group would probe it every minute).
+QUANTUM_TAG = "quantum-safe"
+QUANTUM_PROTOCOLS = ("hy2-std", "tuic-v5", "hy2-sal")
+PROTOCOL_CHOICES = ("auto", "stealth", QUANTUM_TAG, *PROTOCOLS, CDN_TAG, WG_TAG)
 # WireGuard over TCP needs the wstunnel program next to sing-box: the Windows client runs it.
 WINDOWS_CHOICES = (*PROTOCOL_CHOICES, WG_TCP_TAG)
 STEALTH_PROTOCOLS = ("vless-reality", CDN_TAG)
@@ -220,6 +226,9 @@ PROTOCOL_HELP = {
     "stealth": ("Only the two that look like an ordinary HTTPS website: VLESS-Reality, and the backup route "
                 "when the server's address is blocked. For networks that watch or block VPNs (campus, work, "
                 "censored countries). It never falls back to the others, so if both are blocked, pick Automatic."),
+    QUANTUM_TAG: ("The fastest of Hysteria 2, TUIC and Hysteria 2 Salamander: the ones whose encryption is safe "
+                  "against future quantum computers and uses new keys for every connection. All three use UDP, so "
+                  "on a network that blocks UDP pick Automatic or WireGuard over TCP."),
     "vless-reality": ("TCP 443. Looks like a visit to a real, well-known website, so it is the hardest to spot. "
                       "Fast. The first choice on filtered networks."),
     "hy2-std": ("UDP 8443 (QUIC). The fastest on slow, lossy or far-away connections such as mobile data or weak "
@@ -239,7 +248,7 @@ PROTOCOL_HELP = {
 }
 
 
-PROTOCOL_NAMES = {"auto": "auto", "stealth": "stealth", "vless-reality": "VLESS-Reality", "hy2-std": "Hysteria 2",
+PROTOCOL_NAMES = {"auto": "auto", "stealth": "stealth", QUANTUM_TAG: "quantum-safe", "vless-reality": "VLESS-Reality", "hy2-std": "Hysteria 2",
                   "tuic-v5": "TUIC v5", "ss2022": "Shadowsocks-2022", "hy2-sal": "Hysteria 2 Salamander",
                   CDN_TAG: "Backup route", WG_TAG: "WireGuard", WG_TCP_TAG: "WireGuard over TCP"}
 
@@ -302,7 +311,7 @@ def build_singbox_client_config(p: dict, mode: str, dns_path: str = "direct", pr
         {
             "type": "selector",
             "tag": "proxy",
-            "outbounds": ["auto", "stealth", *members, *([WG_TAG] if wg else [])],
+            "outbounds": ["auto", "stealth", QUANTUM_TAG, *members, *([WG_TAG] if wg else [])],
             "default": effective_protocol(protocol, bool(cdn), bool(wg)),
             "interrupt_exist_connections": True,
         },
@@ -310,6 +319,8 @@ def build_singbox_client_config(p: dict, mode: str, dns_path: str = "direct", pr
         {"type": "urltest", "tag": "auto", "outbounds": members, "url": URLTEST_URL, "interval": "1m", "tolerance": 80},
         {"type": "urltest", "tag": "stealth", "outbounds": stealth, "url": URLTEST_URL, "interval": "1m",
          "tolerance": STEALTH_TOLERANCE},
+        {"type": "urltest", "tag": QUANTUM_TAG, "outbounds": list(QUANTUM_PROTOCOLS), "url": URLTEST_URL,
+         "interval": "1m", "tolerance": 80},
         {
             "type": "vless",
             "tag": "vless-reality",

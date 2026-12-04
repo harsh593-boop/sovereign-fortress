@@ -1,4 +1,4 @@
-# Copyright (c) 2026 the owner of this repository. All rights reserved.
+﻿# Copyright (c) 2026 the owner of this repository. All rights reserved.
 # SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 -- see LICENSE and NOTICE.
 # No commercial or corporate use, redistribution or modification without written permission.
 #Requires -Version 5.1
@@ -38,7 +38,7 @@ param(
 
     # on|off for killswitch and wstunnel; a protocol choice (F7) for 'protocol'.
     [Parameter(Position = 1)]
-    [ValidateSet('on', 'off', 'auto', 'stealth', 'vless-reality', 'hy2-std', 'tuic-v5', 'ss2022', 'hy2-sal', 'cdn-vmess',
+    [ValidateSet('on', 'off', 'auto', 'stealth', 'quantum-safe', 'vless-reality', 'hy2-std', 'tuic-v5', 'ss2022', 'hy2-sal', 'cdn-vmess',
                  'wg', 'wg-tcp')]
     [string]$Value,
 
@@ -75,9 +75,9 @@ $PreStateFile   = "$DataDir\pre-state.json"
 $DnsOnlyBackup  = "$DataDir\dnsonly-backup.json"
 $DnsOnlyRegDir  = "$DataDir\dnsonly-reg"
 # F7: which member of the profiles' "proxy" group is used: auto (fastest), stealth (VLESS-Reality,
-# then the backup route; nothing else) or one protocol. 'fortress.ps1 protocol <name>' sets it.
+# then the backup route; nothing else), quantum-safe (the fastest of the post-quantum QUIC ones) or one protocol. 'fortress.ps1 protocol <name>' sets it.
 # WireGuard ('wg' over UDP, 'wg-tcp' through the local wstunnel client) is picked by hand only.
-$ProtocolChoices = @('auto', 'stealth', 'vless-reality', 'hy2-std', 'tuic-v5', 'ss2022', 'hy2-sal', 'cdn-vmess', 'wg', 'wg-tcp')
+$ProtocolChoices = @('auto', 'stealth', 'quantum-safe', 'vless-reality', 'hy2-std', 'tuic-v5', 'ss2022', 'hy2-sal', 'cdn-vmess', 'wg', 'wg-tcp')
 $ProtocolFile    = "$DataDir\protocol.txt"
 # Set while Fortress itself runs the wstunnel service for 'wg-tcp' (not a manual 'wstunnel on').
 $WsAutoFlag      = "$DataDir\wstunnel-for-wg-tcp.txt"
@@ -1622,7 +1622,7 @@ function Get-Status {
     $startup = if ($pub -and [string]$pub.startup_mode) { [string]$pub.startup_mode } else { 'off' }
     Write-Output "Start-up    : $(if ($startup -ne 'off') { "$startup (starts with Windows; 'off' ends it)" } else { "off (Windows starts with Fortress off)" })"
     $proto =if ($pub -and [string]$pub.protocol) { [string]$pub.protocol } else { Get-ProtocolChoice }
-    Write-Output "Protocol    : $proto$(if ($proto -eq 'auto') { ' (fastest that works)' } elseif ($proto -eq 'stealth') { ' (VLESS-Reality, then the backup route)' } elseif ($proto -eq 'wg-tcp') { ' (WireGuard through wstunnel, TCP)' })"
+    Write-Output "Protocol    : $proto$(if ($proto -eq 'auto') { ' (fastest that works)' } elseif ($proto -eq 'stealth') { ' (VLESS-Reality, then the backup route)' } elseif ($proto -eq 'quantum-safe') { ' (Hysteria 2, TUIC or Salamander: post-quantum)' } elseif ($proto -eq 'wg-tcp') { ' (WireGuard through wstunnel, TCP)' })"
     if ($ws) { Write-Output "wstunnel    : $($ws.Status)" }
     Write-Output "sing-box    : $(if ($sb) { "RUNNING (PID $(($sb | Select-Object -ExpandProperty Id) -join ','))" } else { 'STOPPED' })"
     Write-Output "TUN fortress0: $(if ($tun) { "$($tun.Status) (ifIndex $($tun.ifIndex))" } else { 'ABSENT' })"

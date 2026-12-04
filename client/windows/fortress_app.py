@@ -36,10 +36,12 @@ MODES = (("full", "Full"), ("traffic", "Traffic"), ("dns-only", "DNS only"), ("o
 PROTOCOLS = ("vless-reality", "hy2-std", "tuic-v5", "ss2022", "hy2-sal", "cdn-vmess")
 # WireGuard is picked by hand; its profile has only the chosen one ("wg-tcp" runs wstunnel).
 WIREGUARD = ("wg", "wg-tcp")
-CHOICES = ("auto", "stealth", *PROTOCOLS, *WIREGUARD)
+CHOICES = ("auto", "stealth", "quantum-safe", *PROTOCOLS, *WIREGUARD)
+GROUPS = ("auto", "stealth", "quantum-safe")   # pickers whose member changes by itself
 LABELS = {
     "auto": "Automatic (fastest that works)",
     "stealth": "Stealth (VLESS-Reality, then the backup route)",
+    "quantum-safe": "Quantum-safe (Hysteria 2, TUIC, Salamander)",
     "vless-reality": "VLESS-Reality only",   # not "Stealth": that one adds the backup route
 
     "hy2-std": "Hysteria 2",
@@ -56,6 +58,9 @@ HELP = {
     "stealth": ("Only the two that look like an ordinary HTTPS website: VLESS-Reality, and the backup route "
                 "when the server's address is blocked. For networks that watch or block VPNs (campus, work, "
                 "censored countries). It never falls back to the others, so if both are blocked, pick Automatic."),
+    "quantum-safe": ("The fastest of Hysteria 2, TUIC and Hysteria 2 Salamander: the ones whose encryption is safe "
+                     "against future quantum computers and uses new keys for every connection. All three use UDP, so "
+                     "on a network that blocks UDP pick Automatic or WireGuard over TCP."),
     "vless-reality": ("TCP 443. Looks like a visit to a real, well-known website, so it is the hardest to spot. "
                       "Fast. The first choice on filtered networks."),
     "hy2-std": ("UDP 8443 (QUIC). The fastest on slow, lossy or far-away connections such as mobile data or weak "
@@ -72,6 +77,19 @@ HELP = {
            "block. Picked by hand only, never by Automatic. Works in Full and Traffic like the others."),
     "wg-tcp": ("WireGuard inside an HTTPS WebSocket on TCP 8080 (wstunnel), for networks that block UDP. "
                "Windows only: Fortress starts wstunnel for it. Slower than plain WireGuard."),
+}
+# How well the protocol in use protects traffic someone records today: post-quantum key
+# exchange (safe from a future quantum computer) and forward secrecy (new keys per connection,
+# so one stolen key does not open old traffic). Measured; README "Cryptography".
+PROTECTION = {
+    "hy2-std": "Post-quantum + forward secrecy",
+    "tuic-v5": "Post-quantum + forward secrecy",
+    "hy2-sal": "Post-quantum + forward secrecy",
+    "wg": "Post-quantum (pre-shared key) + forward secrecy",
+    "wg-tcp": "Post-quantum (pre-shared key) + forward secrecy",
+    "vless-reality": "Forward secrecy, not post-quantum",
+    "cdn-vmess": "Post-quantum to Amazon; inside, one fixed key (no forward secrecy)",
+    "ss2022": "One fixed key: no forward secrecy",
 }
 CREATE_NO_WINDOW = 0x08000000
 
@@ -113,10 +131,10 @@ def api_get(status: dict, secret: str, path: str, timeout: float = 8.0) -> dict 
 
 
 def in_use(status: dict, secret: str) -> str:
-    """The protocol carrying traffic now: the picker's member, and inside auto/stealth theirs."""
+    """The protocol carrying traffic now: the picker's member, and inside a group its member."""
     proxy = api_get(status, secret, "/proxies/proxy", 3) or {}
     now = str(proxy.get("now") or "")
-    if now in ("auto", "stealth"):
+    if now in GROUPS:
         inner = str((api_get(status, secret, f"/proxies/{now}", 3) or {}).get("now") or "")
         return inner or now
     return now
@@ -188,6 +206,8 @@ def describe(status: dict, now: str) -> list[tuple[str, str]]:
             ("Protocol choice", LABELS.get(choice, choice))]
     if mode in ("full", "traffic"):
         rows.append(("In use now", LABELS.get(now, now) if now else "unknown (status API not reachable)"))
+        if now in PROTECTION:
+            rows.append(("Protection", PROTECTION[now]))
     rows.append(("Backup route", "on" if status.get("backup_route") else "off"))
     if status.get("error"):
         rows.append(("Last problem", str(status["error"])))

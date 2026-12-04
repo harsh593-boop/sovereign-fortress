@@ -148,6 +148,8 @@ device = "pc"
 #   "stealth"  only the two that look like an ordinary HTTPS website: VLESS-Reality while it
 #              works, then cdn-vmess (the backup route, when cdn_host is set). Never the others,
 #              so on a network that blocks both there is no connection; use "auto" there.
+#   "quantum-safe"  the fastest of hy2-std, tuic-v5 and hy2-sal: post-quantum key exchange and
+#              forward secrecy on every connection. All UDP, so it fails where UDP is blocked.
 #   or one protocol only: "vless-reality", "hy2-std", "tuic-v5", "ss2022", "hy2-sal", or
 #   "cdn-vmess" (the backup route; only while the server has cdn_host set). A single protocol
 #   that gets blocked stays blocked, so "auto" or "stealth" is the safer choice.
