@@ -38,7 +38,8 @@ CHOICES = ("auto", "stealth", *PROTOCOLS)
 LABELS = {
     "auto": "Automatic (fastest that works)",
     "stealth": "Stealth (VLESS-Reality, then the backup route)",
-    "vless-reality": "VLESS-Reality",
+    "vless-reality": "VLESS-Reality only",   # not "Stealth": that one adds the backup route
+
     "hy2-std": "Hysteria 2",
     "tuic-v5": "TUIC v5",
     "ss2022": "Shadowsocks-2022",
@@ -253,6 +254,9 @@ def main() -> None:
             ttk.Label(status_rows, text=v, wraplength=300).grid(row=r, column=1, sticky="w")
         choices = [c for c in CHOICES if c != "cdn-vmess" or state["status"].get("backup_route")]
         proto_menu.configure(values=[LABELS[c] for c in choices])
+        # DNS-only and Off use no VPN, so the protocol choice does nothing there (live feedback).
+        vpn_on = str(state["status"].get("mode") or "off") in ("full", "traffic")
+        proto_box.configure(text="Protocol" if vpn_on else "Protocol (used when Full or Traffic is on)")
         try:
             choosing = root.focus_get() == proto_menu   # leave a pick alone until "Use"
         except (KeyError, tk.TclError):
@@ -305,7 +309,7 @@ def main() -> None:
                 names = [p for p in PROTOCOLS if p != "cdn-vmess" or st.get("backup_route")]
                 for name in names:
                     ms = delay_ms(st, secret, name)
-                    lines.append(f"  {LABELS[name]}: {f'{ms} ms' if ms else 'no answer'}")
+                    lines.append(f"  {LABELS[name].removesuffix(' only')}: {f'{ms} ms' if ms else 'no answer'}")
             elif st.get("mode") in ("full", "traffic"):
                 lines.append("  (per-protocol test needs the status API; reinstall Fortress to get it)")
             root.after(0, lambda: (say("\n".join(lines)), set_busy(False)))

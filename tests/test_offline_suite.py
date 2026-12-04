@@ -2800,7 +2800,7 @@ class NeverStrandThePcTests(unittest.TestCase):
         self.assertLess(failure.index("Apply-Off"), failure.index("throw"))
         self.assertIn("your normal connection is back", failure)
         dns = self.SRC[self.SRC.index("function Test-TunnelDns"):]
-        self.assertIn("-Server '172.19.0.2'", dns[:600])
+        self.assertIn("Wait-DnsServer '172.19.0.2'", dns[:600])
 
     def test_kill_switch_only_after_a_verified_tunnel(self) -> None:
         apply = self._apply()
@@ -3619,6 +3619,26 @@ class StartWithWindowsTests(unittest.TestCase):
         self.assertIn("Stop-YogaDns", wait, "YogaDNS's own autorun must not undo Full or DNS-only after logon")
         self.assertIn("keeps trying", self._body("Invoke-Watch"))
         self.assertIn("$obj.startup_mode = Get-Autostart", self._body("Write-PublicStatus"))
+
+    def test_start_and_reconnect_are_quick(self) -> None:
+        # Live: after a restart or a network change the PC waited 2-5 minutes for its internet.
+        src = self.SRC
+        for fn in ("Test-TunnelDns", "Test-TrafficTunnel"):
+            body = self._body(fn)
+            self.assertIn("Wait-DnsServer", body, f"{fn}: bounded in total time")
+            self.assertNotIn("Resolve-DnsName", body)
+        self.assertIn("while ($sw.Elapsed.TotalSeconds -lt 20)", self._body("Test-SystemDns"))
+        self.assertIn("-QuickTimeout", self._body("Test-DnsServer"), "Windows' own lookup: raw packets can be filtered")
+        self.assertIn("while ($sw.Elapsed.TotalSeconds -lt $Seconds)", self._body("Wait-DnsServer"))
+        resume = self._body("Invoke-Resume")
+        self.assertIn("[Math]::Min(60, 10 * [Math]::Pow(2, $fails - 1))", resume, "a failed start is tried again within a minute")
+        self.assertIn("TotalSeconds -ge 60", resume, "repairs at most once a minute, not every 5 minutes")
+        self.assertIn("Wait-Autostart 60 $want -UntilNetwork", resume, "starts as soon as a network appears")
+        self.assertIn("(Test-NetworkUp)", resume)
+        self.assertNotIn("Wait-Autostart 30", resume)
+        self.assertIn("Get-NetAdapter -Physical", self._body("Test-NetworkUp"))
+        self.assertIn("TotalMinutes -lt 4", self._body("Invoke-Watch"), "no alarm while the restart is still connecting")
+        self.assertNotIn("Resolve-DnsName -Name 'example.com' -Type A -Server '172.19.0.2'", src)
 
     def test_resume_steps(self) -> None:
         if os.name != "nt":

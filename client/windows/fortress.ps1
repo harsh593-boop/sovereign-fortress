@@ -611,21 +611,35 @@ function Wait-TunInterface {
     return $false
 }
 
-function Test-TunnelDns {
-    # The tunnel is only usable if its DNS answers (sing-box answers on the TUN DNS address).
-    for ($i = 0; $i -lt 30; $i++) {
-        try {
-            if (Resolve-DnsName -Name 'example.com' -Type A -Server '172.19.0.2' -DnsOnly -QuickTimeout -ErrorAction Stop) { return $true }
-        } catch { }
-        Start-Sleep -Milliseconds 500
+function Test-DnsServer([string]$Server, [string]$Name = 'example.com') {
+    # One DNS question to $Server; $true when it answers with an address. Windows' own lookup
+    # (Resolve-DnsName) is used on purpose: on some PCs local firewall rules drop DNS packets a
+    # script sends itself (live finding).
+    try { return [bool](Resolve-DnsName -Name $Name -Type A -Server $Server -DnsOnly -QuickTimeout -ErrorAction Stop) }
+    catch { return $false }
+}
+
+function Wait-DnsServer([string]$Server, [int]$Seconds) {
+    # $Server answers within $Seconds in all. (Unbounded retries made one mode start take up to
+    # 5 minutes while the tunnel was not ready: live finding, F9.)
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($sw.Elapsed.TotalSeconds -lt $Seconds) {
+        if (Test-DnsServer $Server) { return $true }
+        Start-Sleep -Milliseconds 400
     }
     return $false
 }
 
+function Test-TunnelDns {
+    # The tunnel is only usable if its DNS answers (sing-box answers on the TUN DNS address).
+    return (Wait-DnsServer '172.19.0.2' 25)
+}
+
 function Test-SystemDns([switch]$ExpectFortressBlock) {
     # This PC's own resolver path answers. With -ExpectFortressBlock the answer must also come
-    # from Fortress AdGuard (a known ad domain resolves to 0.0.0.0).
-    for ($i = 0; $i -lt 20; $i++) {
+    # from Fortress AdGuard (a known ad domain resolves to 0.0.0.0). At most ~20 s in all.
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($sw.Elapsed.TotalSeconds -lt 20) {
         Clear-DnsClientCache -ErrorAction SilentlyContinue
         try {
             $null = Resolve-DnsName -Name 'example.com' -Type A -DnsOnly -QuickTimeout -ErrorAction Stop
@@ -641,11 +655,18 @@ function Test-SystemDns([switch]$ExpectFortressBlock) {
 function Test-TrafficTunnel([string]$Vip) {
     # Traffic mode answers no DNS itself; the tunnel works if Fortress's DNS address (routed
     # through the proxy by its own rule) answers.
-    for ($i = 0; $i -lt 30; $i++) {
-        try {
-            if (Resolve-DnsName -Name 'example.com' -Type A -Server $Vip -DnsOnly -QuickTimeout -ErrorAction Stop) { return $true }
-        } catch { }
-        Start-Sleep -Milliseconds 500
+    return (Wait-DnsServer $Vip 25)
+}
+
+function Test-NetworkUp {
+    # F9: a real network adapter is connected with a usable IPv4 address. (Not "has a default
+    # route": in Traffic mode that test said "no network" while the tunnel ran, so the start-up
+    # task stopped checking it: live finding.)
+    $up = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' })
+    foreach ($a in $up) {
+        $ip = @(Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+                Where-Object { $_.IPAddress -notlike '169.254.*' })
+        if ($ip.Count -gt 0) { return $true }
     }
     return $false
 }
@@ -976,13 +997,11 @@ function Test-ModeWorking([string]$Mode) {
     # F9: one quick check (a few seconds at most) that the running mode does its job.
     # Asking sing-box's or Fortress's DNS address directly skips Windows' DNS cache.
     try {
-        if ($Mode -eq 'full') {
-            return [bool](Resolve-DnsName -Name 'example.com' -Type A -Server '172.19.0.2' -DnsOnly -QuickTimeout -ErrorAction Stop)
-        }
+        if ($Mode -eq 'full') { return (Wait-DnsServer '172.19.0.2' 5) }
         if ($Mode -eq 'traffic') {
             $p = Get-Content -Path $ParamsPath -Raw | ConvertFrom-Json
             $vip = if ($p.dns_vip) { [string]$p.dns_vip } else { '10.255.255.53' }
-            return [bool](Resolve-DnsName -Name 'example.com' -Type A -Server $vip -DnsOnly -QuickTimeout -ErrorAction Stop)
+            return (Wait-DnsServer $vip 5)
         }
         if ($Mode -eq 'dns-only') {
             # A new name each time, so the cache cannot answer; "no such name" is an answer too.
@@ -1041,12 +1060,14 @@ function Repair-AutostartMode([string]$Mode) {
     } catch { Write-AutostartLog "repair $Mode failed: $($_.Exception.Message)" }
 }
 
-function Wait-Autostart([int]$Seconds, [string]$Mode) {
-    # F9: sleep in 5 s steps and end early when the start-up mode changes. While Full or DNS-only
-    # runs, YogaDNS stays paused, as the mode switch left it (its own autorun starts it at logon).
-    for ($t = 0; $t -lt $Seconds; $t += 5) {
-        Start-Sleep -Seconds 5
+function Wait-Autostart([int]$Seconds, [string]$Mode, [switch]$UntilNetwork) {
+    # F9: sleep in 2 s steps and end early when the start-up mode changes (or, with
+    # -UntilNetwork, as soon as a network is up). While Full or DNS-only runs, YogaDNS stays
+    # paused, as the mode switch left it (its own autorun starts it at logon).
+    for ($t = 0; $t -lt $Seconds; $t += 2) {
+        Start-Sleep -Seconds 2
         if ((Get-Autostart) -ne $Mode) { return }
+        if ($UntilNetwork -and (Test-NetworkUp)) { return }
         if ($Mode -in @('full', 'dns-only') -and (Get-CurrentMode) -eq $Mode -and (Test-YogaRunning) -and (Get-Autostart) -eq $Mode) {
             Stop-YogaDns
             Write-AutostartLog "YogaDNS was started (its own autorun); paused again while $Mode runs"
@@ -1056,9 +1077,11 @@ function Wait-Autostart([int]$Seconds, [string]$Mode) {
 
 function Invoke-Resume {
     # F9: the start-up task. Windows runs it at boot, before anyone logs in; choosing a mode
-    # starts it too. It runs while a start-up mode is set: starts that mode once a network is up,
-    # checks every 30 s that it works, restarts the tunnel after three failed checks in a row,
-    # and tries a failed start again (after 30 s, then up to every 5 minutes). 'off' ends it.
+    # starts it too. It runs while a start-up mode is set: starts that mode as soon as a network
+    # is up, checks every 10 s that it works, restarts the tunnel after three failed checks in a
+    # row (at most once a minute), and tries a failed start again (after 10 s, then up to every
+    # minute). 'off' ends it. (It used to be 30 s checks and up to 5 minutes between tries: the
+    # PC then waited 2-5 minutes for its internet after a restart or a network change.)
     Assert-Admin
     $want = Get-Autostart
     if ($want -eq 'off') {
@@ -1072,29 +1095,36 @@ function Invoke-Resume {
     while ($true) {
         $want = Get-Autostart
         $cur = Get-CurrentMode
-        $step = Get-ResumeStep $want $cur (Test-CoreRunning) ((Get-PhysicalDnsInterfaces).Count -gt 0) $bad
+        $step = Get-ResumeStep $want $cur (Test-CoreRunning) (Test-NetworkUp) $bad
         if ($step -eq 'stop') { Write-AutostartLog 'start-up mode is off: the start-up task ends'; return }
         if ($step -eq 'wait') {
             if (-not $waiting) { Write-AutostartLog 'waiting for a network connection'; $waiting = $true }
-        } else { $waiting = $false }
+            Wait-Autostart 60 $want -UntilNetwork
+            continue
+        }
+        if ($waiting) { Write-AutostartLog 'network connected'; $waiting = $false }
         if ($step -eq 'start' -and $cur -eq $want -and $want -ne 'dns-only') {
             # The core is down while its mode is on: after a crash its service restarts it within
             # seconds (B8), so give it that chance; after a boot it stays down and is started here.
-            Start-Sleep -Seconds 10
-            if (Test-CoreRunning) { $step = 'watch' }
+            $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
+            if (((Get-Date) - $boot).TotalMinutes -gt 5) {
+                Start-Sleep -Seconds 6
+                if (Test-CoreRunning) { $step = 'watch' }
+            }
         }
         if ($step -eq 'start') {
             if ((Get-Date) -ge $next) {
-                if (Start-AutostartMode $want) { $fails = 0; $bad = 0 }
-                else { $fails++; $next = (Get-Date).AddSeconds([Math]::Min(300, 30 * [Math]::Pow(2, $fails - 1))) }
+                $t0 = Get-Date
+                if (Start-AutostartMode $want) { $fails = 0; $bad = 0; Write-AutostartLog "  (took $([int]((Get-Date) - $t0).TotalSeconds) s)" }
+                else { $fails++; $next = (Get-Date).AddSeconds([Math]::Min(60, 10 * [Math]::Pow(2, $fails - 1))) }
             }
         } elseif ($step -eq 'watch') {
             if (Test-ModeWorking $want) { $bad = 0 } else { $bad++ }
         } elseif ($step -eq 'repair') {
-            if (((Get-Date) - $lastRepair).TotalMinutes -ge 5) { Repair-AutostartMode $want; $lastRepair = Get-Date }
+            if (((Get-Date) - $lastRepair).TotalSeconds -ge 60) { Repair-AutostartMode $want; $lastRepair = Get-Date }
             $bad = 0
         }
-        Wait-Autostart 30 $want
+        Wait-Autostart $(if ($step -eq 'start') { 4 } else { 10 }) $want
     }
 }
 
@@ -1207,6 +1237,10 @@ function Invoke-Watch {
     if ($pub.mode -in @('full', 'traffic')) {
         $svc = Get-Service -Name $CoreSvc -ErrorAction SilentlyContinue
         if ($svc -and $svc.Status -in @('Running', 'StartPending')) { return }
+        $boot = (Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue).LastBootUpTime
+        if ($boot -and ((Get-Date) - $boot).TotalMinutes -lt 4 -and $startup -eq $pub.mode) {
+            return   # F9: just after a restart the start-up task is still connecting; no alarm yet
+        }
         if ($pub.kill_switch -eq 'on') {
             $text = "Tunnel is down. The kill switch is blocking traffic until it recovers or you run 'off'."
         } else {
