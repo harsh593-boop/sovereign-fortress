@@ -1991,13 +1991,25 @@ class WireGuardOverWstunnelTests(unittest.TestCase):
         nets = self._allowed(self.portal.build_wireguard_conf(MOCK_PARAMS, wstunnel=True))
         vps = ipaddress.ip_address(MOCK_PARAMS["server_ipv4"])
         self.assertFalse(any(vps in n for n in nets), "VPS address must stay outside the tunnel")
-        self.assertEqual(sum(n.num_addresses for n in nets), 2**32 - 1, "everything else is tunnelled")
+        v4 = [n for n in nets if n.version == 4]
+        self.assertEqual(sum(n.num_addresses for n in v4), 2**32 - 1, "everything else is tunnelled")
         for probe in ("1.1.1.1", "203.0.113.11", "255.255.255.254", "0.0.0.1"):
             self.assertTrue(any(ipaddress.ip_address(probe) in n for n in nets), probe)
 
     def test_direct_mode_keeps_full_route(self) -> None:
         nets = self._allowed(self.portal.build_wireguard_conf(MOCK_PARAMS, wstunnel=False))
-        self.assertEqual(nets, [ipaddress.ip_network("0.0.0.0/0")])
+        self.assertEqual(nets, [ipaddress.ip_network("0.0.0.0/0"), ipaddress.ip_network("::/0")])
+
+    def test_ipv6_cannot_leave_around_wireguard(self) -> None:
+        # Full check: with IPv4-only AllowedIPs, a dual-stack network carried IPv6 outside the
+        # tunnel. All IPv6 now enters it (the server drops it), from a private address.
+        for ws in (False, True):
+            conf = self.portal.build_wireguard_conf(MOCK_PARAMS, wstunnel=ws)
+            self.assertIn(ipaddress.ip_network("::/0"), self._allowed(conf))
+            addr = next(ln for ln in conf.splitlines() if ln.startswith("Address = ")).split("=", 1)[1]
+            v6 = [ipaddress.ip_interface(a.strip()) for a in addr.split(",") if ":" in a]
+            self.assertEqual(len(v6), 1)
+            self.assertTrue(v6[0].ip.is_private and v6[0].network.prefixlen == 128, v6[0])
 
     def test_portal_ships_matching_client_command(self) -> None:
         cmd = self.portal.wstunnel_client_command({**MOCK_PARAMS, "wstunnel_path_prefix": "x" * 24})

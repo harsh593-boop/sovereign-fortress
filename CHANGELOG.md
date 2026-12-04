@@ -45,6 +45,7 @@ Run `deploy.sh` again with the same arguments: every key is kept. Afterwards:
 - Hysteria uses BBR instead of fixed rates; failover covers all five transports every minute; the SS-2022 share link is SIP002.
 - README rewritten from the real configuration and checked by a test, with a "How it works" part: the big picture, a page visit step by step, DNS in each mode, leak protection, the kill switch, the vault, why each part was chosen, what it protects against and what it does not.
 - Full mode does not resolve the public DoH services in `doh-providers.json` (Windows and phone profiles), so a browser's own "secure DNS" cannot start; before, a connection now and then slipped past the TLS-name check.
+- WireGuard profiles (direct UDP and over TCP through wstunnel) route all IPv6 into the tunnel as well (`::/0`, with a private IPv6 address), where the server drops it. Before, on a network with IPv6, IPv6 traffic went around WireGuard. Re-import the WireGuard profiles to get it.
 - The Windows tunnel core restarts 2 seconds after every crash, the third in a row too, so it is back within about 3 seconds each time.
 - Windows starts a mode in seconds instead of minutes: DNS checks with a short overall limit, checks every 10 seconds, a failed start retried after 10 seconds and then up to every minute, and no tunnel-down warning in the first minutes after boot.
 - A NextDNS ID once stored on the server is no longer handed to clients; `--nextdns-id none` forgets it.

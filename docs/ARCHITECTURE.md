@@ -110,7 +110,7 @@ The host firewall lives in its own chains (`FORTRESS-IN`, `FORTRESS-FWD`, `FORTR
 | Shadowsocks-2022 | TCP + UDP 10443 | Server key plus a per-device user key (`2022-blake3-aes-256-gcm`) | Low overhead, minimal CPU and battery cost; suited to networks that only block known VPN signatures. |
 | Hysteria 2 Salamander | UDP 9444 | As Hysteria 2, plus an obfuscation key | Removes QUIC's recognisable framing, for networks that block QUIC but allow UDP. |
 | VMess over WebSocket + TLS | TCP 443 through a CDN | Per-device UUID; secret path | Backup route that does not reveal or depend on the server's address. |
-| WireGuard | UDP 51820, or TCP 8080 via wstunnel | Per-device peer key | Compatibility with the standard WireGuard apps. |
+| WireGuard | UDP 51820, or TCP 8080 via wstunnel | Per-device peer key | Compatibility with the standard WireGuard apps. Both variants route `0.0.0.0/0` **and** `::/0` into the tunnel, with a private /128 IPv6 address: the server forwards no IPv6, so on dual-stack networks IPv6 is black-holed instead of leaking, and address selection (a private source ranks below IPv4 for public destinations) makes applications use IPv4 immediately. Over wstunnel, the server's own address is excluded from the IPv4 routes so the TCP carrier stays outside the tunnel. |
 
 **Choosing the Reality target.** A borrowed site must support TLS 1.3, X25519 and HTTP/2, have a trusted certificate, and be close to the server: Reality contacts it for every new connection, so its latency is added to each one. A famous name served from an unrelated cloud address is an easy mismatch for a censor to spot, so there is no default target. `check-reality-target.sh` validates a candidate from the server and reports its distance before any change is made.
 

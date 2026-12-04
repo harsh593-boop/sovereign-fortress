@@ -499,21 +499,29 @@ def allowed_ips_excluding(host_ipv4: str) -> str:
     return ", ".join(str(n) for n in sorted(whole.address_exclude(host)))
 
 
+WG_BLACKHOLE_V6 = "fdfe:dcba:9876:8::"   # private IPv6 the server never routes
+
+
 def build_wireguard_conf(p: dict, wstunnel: bool = False) -> str:
     endpoint = "127.0.0.1:51820" if wstunnel else f"{p['server_ipv4']}:51820"
     # Direct UDP: WireGuard already routes its own endpoint outside the tunnel.
     allowed = allowed_ips_excluding(p["server_ipv4"]) if wstunnel else "0.0.0.0/0"
+    # IPv4 only: all IPv6 goes INTO the tunnel too (::/0), where the server drops it, so on a
+    # dual-stack network nothing leaves around WireGuard over IPv6. The private address (ranked
+    # below IPv4 for public destinations) makes apps pick IPv4 at once.
+    v4 = str(p["wg_client_ip"])
+    v6 = f"{WG_BLACKHOLE_V6}{v4.split('/')[0].rsplit('.', 1)[1]}/128"
     return "\n".join([
         "[Interface]",
         f"PrivateKey = {p['wg_client_private_key']}",
-        f"Address = {p['wg_client_ip']}",
+        f"Address = {v4}, {v6}",
         f"DNS = {p.get('dns_vip') or '10.255.255.53'}",  # F1/B4: the DNS VIP, answered by AdGuard
         "MTU = 1380",
         "",
         "[Peer]",
         f"PublicKey = {p['wg_server_public_key']}",
         f"Endpoint = {endpoint}",
-        f"AllowedIPs = {allowed}",
+        f"AllowedIPs = {allowed}, ::/0",
         "PersistentKeepalive = 25",
         "",
     ])
