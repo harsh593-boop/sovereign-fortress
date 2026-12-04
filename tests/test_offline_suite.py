@@ -2748,7 +2748,8 @@ class ClientProfileFixTests(unittest.TestCase):
                 self.assertNotIn("down_mbps", o, label)
             ut = next(o for o in cfg["outbounds"] if o["tag"] == "auto")   # F7: "proxy" is the picker now
             proxies = {o["tag"] for o in cfg["outbounds"] if o["type"] not in ("urltest", "selector", "direct")}
-            self.assertEqual(set(ut["outbounds"]), proxies, f"{label}: every transport in the urltest group")
+            # every transport except Shadowsocks-2022 (no forward secrecy: picked by hand only)
+            self.assertEqual(set(ut["outbounds"]), proxies - {"ss2022"}, f"{label}: every transport in the urltest group")
             self.assertEqual(ut["interval"], "1m", label)
 
     def test_quic_transports_dial_the_name_and_tcp_ones_keep_the_ip(self) -> None:
@@ -3563,6 +3564,12 @@ class LiveCheckScriptTests(unittest.TestCase):
         binaries = (ROOT / "server" / "install-binaries.sh").read_text(encoding="utf-8")
         self.assertIn("modprobe wireguard", binaries)
         self.assertIn('linux-modules-extra-$(uname -r)', binaries)
+        # Ubuntu 25.04+ AppArmor keeps wg/wg-quick to /etc/wireguard; the RAM config gets a local rule.
+        self.assertIn("for prof in wg wg-quick; do", deploy)
+        self.assertIn("printf '# Sovereign Fortress: the WireGuard config is kept in RAM", deploy)
+        self.assertIn('%s/wg/ r,\\n%s/wg/** r,\\n', deploy)
+        self.assertIn('apparmor_parser -r "/etc/apparmor.d/${prof}"', deploy)
+        self.assertLess(deploy.index("for prof in wg wg-quick; do"), deploy.index('for u in "${SERVICES[@]}"; do'))
 
     def test_verify_live_covers_the_outside_checks(self) -> None:
         live = (ROOT / "tests" / "verify_live.py").read_text(encoding="utf-8")
@@ -4225,7 +4232,7 @@ class CdnFallbackTests(unittest.TestCase):
                 self.assertEqual(members[-1], "cdn-vmess", f"{label}: last in {group}")
             ut = next(o for o in cfg["outbounds"] if o["tag"] == "auto")
             proxies = {o["tag"] for o in cfg["outbounds"] if o["type"] not in ("urltest", "selector", "direct")}
-            self.assertEqual(set(ut["outbounds"]), proxies, label)
+            self.assertEqual(set(ut["outbounds"]), proxies - {"ss2022"}, label)
             cdn = next(o for o in cfg["outbounds"] if o["tag"] == "cdn-vmess")
             self.assertEqual(cdn, _cdn_expected(MOCK_PARAMS["uuid"]), label)
             self.assertNotIn(MOCK_PARAMS["server_ipv4"], json.dumps(cdn), f"{label}: never the blocked address")
@@ -4538,7 +4545,9 @@ class ProtocolPickerTests(unittest.TestCase):
                 picker = [*members, *(["wg"] if label.startswith("portal") else [])]
                 self.assertEqual(g["proxy"], {"type": "selector", "tag": "proxy", "outbounds": ["auto", "stealth", "quantum-safe", *picker],
                                               "default": "auto", "interrupt_exist_connections": True}, label)
-                self.assertEqual((g["auto"]["outbounds"], g["auto"]["tolerance"], g["auto"]["interval"]), (members, 80, "1m"), label)
+                # auto: only forward-secret protocols, so never Shadowsocks-2022 (one fixed key)
+                self.assertEqual((g["auto"]["outbounds"], g["auto"]["tolerance"], g["auto"]["interval"]),
+                                 ([m for m in members if m != "ss2022"], 80, "1m"), label)
                 # stealth: only what looks like ordinary HTTPS, VLESS-Reality first, the backup route next
                 want = ["vless-reality", *(["cdn-vmess"] if "cdn-vmess" in members else [])]
                 self.assertEqual(g["stealth"]["outbounds"], want, label)

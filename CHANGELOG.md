@@ -30,7 +30,8 @@ Run `deploy.sh` again with the same arguments: every key is kept. Afterwards:
 - A `quantum-safe` protocol choice (phones and Windows): the fastest of Hysteria 2, TUIC and Salamander, the protocols with post-quantum key exchange and forward secrecy. The Windows window shows the protection of the protocol in use.
 - The SSH tools offer the post-quantum `mlkem768x25519-sha256` key exchange first (`tools/ssh_pq_kex.py`, checked against OpenSSH 10.2). It is used with OpenSSH 9.9 or newer on the server (Ubuntu 26.04); older servers still get curve25519.
 - The live checks report, for each TLS listener (portal, wstunnel, DoT, DoH), whether it agrees on the post-quantum X25519MLKEM768 key exchange, and check that the portal sends no session tickets.
-- Deploy loads the WireGuard kernel module (installing the kernel's extra modules if a cloud kernel lacks it) and prints the log of any service that fails to start.
+- `auto` uses only protocols with forward secrecy: Shadowsocks-2022 (one fixed key) is picked by hand only.
+- Deploy lets WireGuard read its config from RAM under the AppArmor profiles Ubuntu 25.04 and later ship for `wg` and `wg-quick` (they allow only /etc/wireguard). Deploy also loads the WireGuard kernel module (installing the kernel's extra modules if a cloud kernel lacks it) and prints the log of any service that fails to start.
 
 ### Fixes
 - Certificates renew twice a day through a timer and a deploy hook that re-seals the vault.

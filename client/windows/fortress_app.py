@@ -54,7 +54,8 @@ LABELS = {
 }
 # What each choice is for; the same texts as the portal page (a test keeps them equal).
 HELP = {
-    "auto": "The fastest one that works right now, checked every minute. Best for everyday use.",
+    "auto": ("The fastest one that works right now, checked every minute. Best for everyday use. Uses only "
+             "protocols with forward secrecy, so never Shadowsocks-2022."),
     "stealth": ("Only the two that look like an ordinary HTTPS website: VLESS-Reality, and the backup route "
                 "when the server's address is blocked. For networks that watch or block VPNs (campus, work, "
                 "censored countries). It never falls back to the others, so if both are blocked, pick Automatic."),
@@ -67,7 +68,8 @@ HELP = {
                 "Wi-Fi. Some networks block or slow down QUIC."),
     "tuic-v5": "UDP 443 (QUIC). Another fast QUIC protocol on the HTTP/3 port; a spare when Hysteria 2 is blocked.",
     "ss2022": ("TCP and UDP 10443. Simple and light on battery and CPU. Its traffic is random-looking bytes, which "
-               "strict firewalls notice, so it suits networks that only block known VPN apps."),
+               "strict firewalls notice, so it suits networks that only block known VPN apps. Picked by hand only, "
+               "never by Automatic: one fixed key, so no forward secrecy."),
     "hy2-sal": ("UDP 9444. Hysteria 2 with scrambled packets, for networks that recognise and block QUIC but let "
                 "other UDP through."),
     "cdn-vmess": ("TCP 443 through Amazon CloudFront. You connect to Amazon, not to your server, so it still works "
@@ -88,7 +90,7 @@ PROTECTION = {
     "wg": "Post-quantum (pre-shared key) + forward secrecy",
     "wg-tcp": "Post-quantum (pre-shared key) + forward secrecy",
     "vless-reality": "Forward secrecy, not post-quantum",
-    "cdn-vmess": "Post-quantum to Amazon; inside, one fixed key (no forward secrecy)",
+    "cdn-vmess": "Forward secrecy + post-quantum to Amazon; inside, one fixed key",
     "ss2022": "One fixed key: no forward secrecy",
 }
 CREATE_NO_WINDOW = 0x08000000

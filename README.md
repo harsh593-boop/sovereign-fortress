@@ -119,7 +119,7 @@ A future quantum computer threatens the key exchange (X25519, ECDH) and signatur
 | Vault on disk | none (passphrase, PBKDF2 600 000 rounds) | AES-256-GCM | yes |
 
 What that means:
-- For traffic that must stay secret for many years, pick **`quantum-safe`** (Hysteria 2, TUIC or Salamander, whichever is fastest) or **WireGuard**, not VLESS-Reality (`stealth`). `auto` may use any protocol. The Windows window shows the protection of the protocol in use ("Protection": post-quantum, forward secrecy, or neither). Most traffic inside the tunnel is HTTPS, which modern browsers already protect with X25519MLKEM768 end to end; the VPN layer protects which sites you visit.
+- For traffic that must stay secret for many years, pick **`quantum-safe`** (Hysteria 2, TUIC or Salamander, whichever is fastest) or **WireGuard**, not VLESS-Reality (`stealth`). `auto` uses only protocols with forward secrecy (never Shadowsocks-2022), but may pick VLESS-Reality or the backup route, which are not post-quantum inside. The Windows window shows the protection of the protocol in use ("Protection": post-quantum, forward secrecy, or neither). Most traffic inside the tunnel is HTTPS, which modern browsers already protect with X25519MLKEM768 end to end; the VPN layer protects which sites you visit.
 - Shadowsocks-2022, the VMess layer of the backup route and the WireGuard pre-shared key are only as safe as the way their keys reached the device: through the portal or SSH, both classic on Ubuntu 24.04 and post-quantum on Ubuntu 26.04. Someone who recorded that download and could later break it could read recorded Shadowsocks traffic (or WireGuard traffic, with its pre-shared key). Rotating keys (`fortressctl rotate`) after the server moves to Ubuntu 26.04 closes this.
 - Signatures (certificates, Reality's key, SSH host keys) matter only at the moment of connecting; a future quantum computer cannot use them against traffic recorded today. Public CAs do not issue post-quantum certificates yet.
 
@@ -280,7 +280,7 @@ Every profile's `proxy` group is a picker. The sing-box apps on phones show it a
 
 | Choice | What it does |
 | --- | --- |
-| `auto` (default) | The fastest protocol that works, checked every minute. |
+| `auto` (default) | The fastest protocol that works, checked every minute. It uses only protocols with forward secrecy, so never Shadowsocks-2022. |
 | `stealth` | Only the two protocols that look like an ordinary HTTPS website: VLESS-Reality while it works, then the [backup route](#backup-route-through-a-cdn) (when it is on). It never falls back to the others, because they are easier to recognise; on a network that blocks both, there is no connection, so use `auto` there. |
 | `quantum-safe` | The fastest of Hysteria 2, TUIC and Hysteria 2 Salamander: the protocols whose key exchange is post-quantum (X25519MLKEM768) and makes new keys for every connection (forward secrecy); see [Cryptography](#cryptography). All three use UDP, so on a network that blocks UDP pick `auto` or `wg-tcp`. |
 | one protocol | `vless-reality`, `hy2-std`, `tuic-v5`, `ss2022`, `hy2-sal`, `cdn-vmess` (the backup route, only while it is on), `wg` (WireGuard), or `wg-tcp` (WireGuard over TCP, Windows only). A single protocol that gets blocked stays blocked. |
@@ -293,7 +293,7 @@ The same texts are on each device's portal page and under the picker in the Fort
 | VLESS-Reality (`vless-reality`) | TCP 443 | Looks like a visit to a real, well-known website, so it is the hardest to spot. Fast. The first choice on filtered networks. |
 | Hysteria 2 (`hy2-std`) | UDP 8443 | QUIC. The fastest on slow, lossy or far-away connections such as mobile data or weak Wi-Fi. Some networks block or slow down QUIC. |
 | TUIC v5 (`tuic-v5`) | UDP 443 | Another fast QUIC protocol, on the HTTP/3 port; a spare when Hysteria 2 is blocked. |
-| Shadowsocks-2022 (`ss2022`) | TCP + UDP 10443 | Simple and light on battery and CPU. Its traffic is random-looking bytes, which strict firewalls notice, so it suits networks that only block known VPN apps. |
+| Shadowsocks-2022 (`ss2022`) | TCP + UDP 10443 | Simple and light on battery and CPU. Its traffic is random-looking bytes, which strict firewalls notice, so it suits networks that only block known VPN apps. Picked by hand only, never by `auto`: one fixed key, so no forward secrecy. |
 | Hysteria 2 Salamander (`hy2-sal`) | UDP 9444 | Hysteria 2 with scrambled packets, for networks that recognise and block QUIC but let other UDP through. |
 | Backup route (`cdn-vmess`) | TCP 443 via Amazon CloudFront | You connect to Amazon, not to your server, so it still works when the server's address is blocked. The slowest; the free plan has a monthly allowance (1 million requests, 100 GB), and going over can make it slower but never costs money. |
 | WireGuard (`wg`) | UDP 51820 | Plain WireGuard: simple, fast and light on the battery, but the easiest to recognise and block. Picked by hand only, never by Automatic. Works in Full and Traffic like the others. |

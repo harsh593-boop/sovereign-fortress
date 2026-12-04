@@ -144,7 +144,8 @@ device = "pc"
 # Which protocol the VPN uses (the profiles' "proxy" group). Read by `fortress_sync.py stage`
 # and `sync`; `fortress.ps1 protocol <name>` (or the Fortress window) changes it until the next
 # install. Phones pick in the sing-box app, or add &protocol=<name> to the portal link.
-#   "auto"     (default) the fastest protocol that works, checked every minute
+#   "auto"     (default) the fastest protocol that works, checked every minute (never ss2022:
+#              it has no forward secrecy, so it is picked by hand only)
 #   "stealth"  only the two that look like an ordinary HTTPS website: VLESS-Reality while it
 #              works, then cdn-vmess (the backup route, when cdn_host is set). Never the others,
 #              so on a network that blocks both there is no connection; use "auto" there.

@@ -402,6 +402,22 @@ ExecStop=/usr/bin/wg-quick down ${RAM_DIR}/wg/wg0.conf
 WantedBy=multi-user.target
 EOF
 
+# Ubuntu 25.04+ confines wg and wg-quick with AppArmor to /etc/wireguard; the config here is kept
+# in RAM, so each profile gets a local rule that also allows reading it (and nothing else).
+for prof in wg wg-quick; do
+  [[ -f "/etc/apparmor.d/${prof}" ]] || continue
+  local_rule="/etc/apparmor.d/local/${prof}"
+  install -d -m 0755 /etc/apparmor.d/local
+  if ! grep -qsF "${RAM_DIR}/wg/" "$local_rule"; then
+    printf '# Sovereign Fortress: the WireGuard config is kept in RAM, not in /etc/wireguard.\n%s/wg/ r,\n%s/wg/** r,\n' \
+      "$RAM_DIR" "$RAM_DIR" >>"$local_rule"
+  fi
+  if command -v apparmor_parser >/dev/null 2>&1 && [[ -d /sys/kernel/security/apparmor ]]; then
+    apparmor_parser -r "/etc/apparmor.d/${prof}" \
+      || echo "WARNING: could not reload the AppArmor profile ${prof}; WireGuard may not start" >&2
+  fi
+done
+
 cat >/etc/systemd/system/wstunnel.service <<EOF
 [Unit]
 Description=Sovereign Fortress WSTunnel WebSocket-TLS->WireGuard Bridge

@@ -208,6 +208,10 @@ WG_TAG, WG_TCP_TAG = "wg", "wg-tcp"
 # inside), not WireGuard (picked by hand only; a group would probe it every minute).
 QUANTUM_TAG = "quantum-safe"
 QUANTUM_PROTOCOLS = ("hy2-std", "tuic-v5", "hy2-sal")
+# Picked by hand only, never by "auto": Shadowsocks-2022 encrypts with one fixed key, so a key
+# stolen later would decrypt recorded traffic (no forward secrecy). Every protocol "auto" uses
+# has forward secrecy on the wire (the backup route through its two TLS connections).
+NOT_IN_AUTO = ("ss2022",)
 PROTOCOL_CHOICES = ("auto", "stealth", QUANTUM_TAG, *PROTOCOLS, CDN_TAG, WG_TAG)
 # WireGuard over TCP needs the wstunnel program next to sing-box: the Windows client runs it.
 WINDOWS_CHOICES = (*PROTOCOL_CHOICES, WG_TCP_TAG)
@@ -222,7 +226,8 @@ STEALTH_TOLERANCE = 30000
 # F7/F8: what each choice is for, in plain words. The portal page shows this; the Windows
 # window has the same texts (client/windows/fortress_app.py), kept equal by a test.
 PROTOCOL_HELP = {
-    "auto": "The fastest one that works right now, checked every minute. Best for everyday use.",
+    "auto": ("The fastest one that works right now, checked every minute. Best for everyday use. Uses only "
+             "protocols with forward secrecy, so never Shadowsocks-2022."),
     "stealth": ("Only the two that look like an ordinary HTTPS website: VLESS-Reality, and the backup route "
                 "when the server's address is blocked. For networks that watch or block VPNs (campus, work, "
                 "censored countries). It never falls back to the others, so if both are blocked, pick Automatic."),
@@ -235,7 +240,8 @@ PROTOCOL_HELP = {
                 "Wi-Fi. Some networks block or slow down QUIC."),
     "tuic-v5": "UDP 443 (QUIC). Another fast QUIC protocol on the HTTP/3 port; a spare when Hysteria 2 is blocked.",
     "ss2022": ("TCP and UDP 10443. Simple and light on battery and CPU. Its traffic is random-looking bytes, which "
-               "strict firewalls notice, so it suits networks that only block known VPN apps."),
+               "strict firewalls notice, so it suits networks that only block known VPN apps. Picked by hand only, "
+               "never by Automatic: one fixed key, so no forward secrecy."),
     "hy2-sal": ("UDP 9444. Hysteria 2 with scrambled packets, for networks that recognise and block QUIC but let "
                 "other UDP through."),
     CDN_TAG: ("TCP 443 through Amazon CloudFront. You connect to Amazon, not to your server, so it still works "
@@ -316,7 +322,8 @@ def build_singbox_client_config(p: dict, mode: str, dns_path: str = "direct", pr
             "interrupt_exist_connections": True,
         },
         # B20: every transport, checked every minute, so failover is quick.
-        {"type": "urltest", "tag": "auto", "outbounds": members, "url": URLTEST_URL, "interval": "1m", "tolerance": 80},
+        {"type": "urltest", "tag": "auto", "outbounds": [m for m in members if m not in NOT_IN_AUTO], "url": URLTEST_URL,
+         "interval": "1m", "tolerance": 80},
         {"type": "urltest", "tag": "stealth", "outbounds": stealth, "url": URLTEST_URL, "interval": "1m",
          "tolerance": STEALTH_TOLERANCE},
         {"type": "urltest", "tag": QUANTUM_TAG, "outbounds": list(QUANTUM_PROTOCOLS), "url": URLTEST_URL,
