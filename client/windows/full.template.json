@@ -55,6 +55,9 @@
       "dns_mode": "hijack"
     }
   ],
+  "endpoints": [
+    "__WG_ENDPOINT__"
+  ],
   "outbounds": [
     {
       "type": "selector",
@@ -67,7 +70,8 @@
         "tuic-v5",
         "ss2022",
         "hy2-sal",
-        "__CDN_MEMBER__"
+        "__CDN_MEMBER__",
+        "__WG_MEMBER__"
       ],
       "default": "__DEFAULT_PROTOCOL__",
       "interrupt_exist_connections": true

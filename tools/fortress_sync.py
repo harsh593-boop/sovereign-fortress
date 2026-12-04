@@ -468,7 +468,10 @@ def load_traffic_settings(cfg_path: pathlib.Path) -> dict:
 # <config folder>\hooks\<name>.ps1, turned on with <name> = true under [client.hooks].
 HOOK_NAME_RE = re.compile(r"[a-z][a-z0-9_]{0,31}")
 # F7: what the profiles' "proxy" group starts with (fortress.ps1 protocol <name> changes it).
-PROTOCOL_CHOICES = ("auto", "stealth", "vless-reality", "hy2-std", "tuic-v5", "ss2022", "hy2-sal", "cdn-vmess")
+# WireGuard ("wg" over UDP, "wg-tcp" through wstunnel) is picked by hand only, never by auto.
+PROTOCOL_CHOICES = ("auto", "stealth", "vless-reality", "hy2-std", "tuic-v5", "ss2022", "hy2-sal", "cdn-vmess",
+                    "wg", "wg-tcp")
+WG_CHOICES = ("wg", "wg-tcp")
 
 
 def load_protocol_setting(cfg_path: pathlib.Path) -> str:
@@ -494,9 +497,45 @@ def load_start_on_boot(cfg_path: pathlib.Path) -> bool:
 
 def effective_protocol(choice: str, params: dict) -> str:
     """A choice the profile really has (the backup route only while the server has it on)."""
-    if choice not in PROTOCOL_CHOICES or (choice == "cdn-vmess" and not params.get("cdn_host")):
+    if choice not in PROTOCOL_CHOICES or (choice == "cdn-vmess" and not params.get("cdn_host")) \
+            or (choice in WG_CHOICES and wireguard_endpoint(params, choice) is None):
         return "auto"
     return choice
+
+
+WG_KEY_RE = re.compile(r"[A-Za-z0-9+/]{43}=")
+LOOPBACK_IF = "Loopback Pseudo-Interface 1"   # fortress.ps1 asks Windows for the real name
+
+
+def wireguard_endpoint(params: dict, tag: str, loopback_if: str = LOOPBACK_IF) -> dict | None:
+    """WireGuard as a sing-box endpoint, only in a profile that uses it (the same key in two
+    endpoints at once would break both). "wg-tcp" goes to the local wstunnel client, so it must
+    leave on the loopback interface, not the one auto_detect_interface picks. Same as the
+    portal's wireguard_endpoint and fortress.ps1's Format-WgEndpoint."""
+    priv, pub = str(params.get("wg_client_private_key") or ""), str(params.get("wg_server_public_key") or "")
+    ip = str(params.get("wg_client_ip") or "").split("/")[0]
+    if tag not in WG_CHOICES or not (WG_KEY_RE.fullmatch(priv) and WG_KEY_RE.fullmatch(pub)) \
+            or not re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", ip):
+        return None
+    tcp = tag == "wg-tcp"
+    ep = {"type": "wireguard", "tag": tag, "mtu": 1380, "address": [f"{ip}/32"], "private_key": priv,
+          "peers": [{"address": "127.0.0.1" if tcp else params["server_ipv4"], "port": 51820, "public_key": pub,
+                     "allowed_ips": ["0.0.0.0/0"], "persistent_keepalive_interval": 25}]}
+    psk = str(params.get("wg_preshared_key") or "")
+    if WG_KEY_RE.fullmatch(psk):
+        ep["peers"][0]["pre_shared_key"] = psk   # post-quantum protection of the handshake
+    if tcp:
+        ep["bind_interface"] = loopback_if
+    return ep
+
+
+def expand_wg_placeholders(txt: str, params: dict, protocol: str) -> str:
+    """The chosen WireGuard endpoint and its picker entry, or neither."""
+    choice = effective_protocol(protocol, params)
+    ep = wireguard_endpoint(params, choice) if choice in WG_CHOICES else None
+    if ep is None:
+        return re.sub(r',\s*"__WG_MEMBER__"', "", txt).replace('"__WG_ENDPOINT__"', "")
+    return txt.replace('"__WG_MEMBER__"', json.dumps(choice)).replace('"__WG_ENDPOINT__"', json.dumps(ep))
 
 
 def hooks_dir_for(cfg_path: pathlib.Path) -> pathlib.Path:
@@ -693,6 +732,7 @@ def render_configs_local(params: dict, out_dir: pathlib.Path, dns_path: str = "d
         txt = txt.replace("__CLASH_SECRET__", clash_secret)                          # F8
         txt = expand_list_placeholders(txt, doh)
         txt = expand_cdn_placeholders(txt, p)   # with the -traffic login's UUID in tunnel mode
+        txt = expand_wg_placeholders(txt, p, protocol)
         (out_dir / f"{mode}.json").write_text(txt, encoding="utf-8")
 
 

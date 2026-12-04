@@ -321,6 +321,17 @@ class PortalSlowClientTests(unittest.TestCase):
                     data += chunk
         return data, time.monotonic() - t0
 
+    def test_tls_1_3_only(self) -> None:
+        _, port = self._start()
+        data, _ = self._https_get(port)
+        self.assertTrue(data.startswith(b"HTTP/1."))
+        ctx = ssl.create_default_context(cafile=str(self.cert))
+        ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
+            with self.assertRaises((ssl.SSLError, ConnectionError)):
+                with ctx.wrap_socket(raw, server_hostname="localhost") as tls:
+                    tls.recv(1)
+
     def test_fifty_idle_connections_do_not_block_a_request(self) -> None:
         _, port = self._start()
         idle = [socket.create_connection(("127.0.0.1", port), timeout=5) for _ in range(50)]
@@ -2904,9 +2915,11 @@ class WindowsFailClosedTests(unittest.TestCase):
         self.assertIn("-TaskName 'watchdog'", self.SRC)
 
     def test_wstunnel_service_command(self) -> None:
-        body = self._body("Set-Wstunnel")
+        self.assertIn("Start-WstunnelService $p", self._body("Set-Wstunnel"))
+        body = self._body("Get-WstunnelArgs")
         self.assertIn("-notmatch '^[A-Za-z0-9_-]{16,}$'", body)
-        self.assertIn('client -L `"udp://51820:127.0.0.1:51820?timeout_sec=0`" -P $prefix wss://${domain}:$port', body)
+        self.assertIn('client -L `"udp://51820:127.0.0.1:51820?timeout_sec=0`" -P $prefix --tls-sni-override $domain '
+                      '--tls-verify-certificate wss://${ip}:$port', body)
 
     def test_binaries_are_pinned(self) -> None:
         sync = _load_mod("fortress_sync_b8", ROOT / "tools" / "fortress_sync.py")
@@ -3062,6 +3075,38 @@ class PerDeviceLoginTests(unittest.TestCase):
         vless = next(o for o in cfg["outbounds"] if o["type"] == "vless")
         self.assertEqual(vless["uuid"], lg["uuid"])
         self.assertIn(f"PrivateKey = {lg['wg_private_key']}", portal.build_wireguard_conf(got))
+
+    def test_every_device_has_a_wireguard_preshared_key(self) -> None:
+        # Post-quantum protection: a random 256-bit key mixed into every WireGuard handshake,
+        # one per device, on both ends, and kept across re-deploys.
+        import base64
+        with tempfile.TemporaryDirectory() as td:
+            vault, ram, _ = self._old_deployment(td, "fortress_vault_psk")
+            sec = json.loads((ram / "secrets.json").read_text(encoding="utf-8"))
+            wg = (ram / "wg" / "wg0.conf").read_text(encoding="utf-8")
+        psks = [lg["wg_psk"] for lg in sec["device_logins"].values()]
+        self.assertEqual(len(set(psks)), 2, "one key per device")
+        for name, lg in sec["device_logins"].items():
+            self.assertEqual(len(base64.b64decode(lg["wg_psk"], validate=True)), 32, name)
+            self.assertIn(f"PublicKey = {lg['wg_public_key']}\nPresharedKey = {lg['wg_psk']}\n", wg, name)
+            self.assertEqual(vault.client_params(sec, name)["wg_preshared_key"], lg["wg_psk"])
+        kept = json.loads(json.dumps(sec))
+        vault.ensure_device_logins(kept)
+        self.assertEqual([lg["wg_psk"] for lg in kept["device_logins"].values()], psks, "re-deploys keep them")
+        vault.rotate_device_logins(kept, "wireguard")
+        self.assertTrue(all(lg["wg_psk"] not in psks for lg in kept["device_logins"].values()), "rotation renews them")
+        self.assertIn("wg_preshared_key", vault.CLIENT_KEYS)
+        # Every client profile carries it.
+        portal = _load_mod("fortress_portal_psk", ROOT / "server" / "fortress-portal.py")
+        sync = _load_mod("fortress_sync_psk", ROOT / "tools" / "fortress_sync.py")
+        p = vault.client_params(sec, "phone")
+        psk = p["wg_preshared_key"]
+        for ws in (False, True):
+            self.assertIn(f"\nPresharedKey = {psk}\n", portal.build_wireguard_conf(p, wstunnel=ws))
+        self.assertEqual(portal.wireguard_endpoint(p)["peers"][0]["pre_shared_key"], psk)
+        for tag in ("wg", "wg-tcp"):
+            self.assertEqual(sync.wireguard_endpoint(p, tag)["peers"][0]["pre_shared_key"], psk, tag)
+        self.assertNotIn("PresharedKey", portal.build_wireguard_conf(MOCK_PARAMS), "older servers: none, still works")
 
     def test_removing_a_device_revokes_it_and_frees_its_address(self) -> None:
         vault = _vault_module(pathlib.Path(tempfile.gettempdir()) / "unused", "fortress_vault_p8d")
@@ -4006,7 +4051,9 @@ class CdnFallbackTests(unittest.TestCase):
         for label, cfg in self._client_profiles(CDN_PARAMS):
             for group in ("proxy", "auto", "stealth"):
                 g = next(o for o in cfg["outbounds"] if o["tag"] == group)
-                self.assertEqual(g["outbounds"][-1], "cdn-vmess", f"{label}: last in {group}")
+                # The picker lists WireGuard (picked by hand only) after it.
+                members = [m for m in g["outbounds"] if m not in ("wg", "wg-tcp")]
+                self.assertEqual(members[-1], "cdn-vmess", f"{label}: last in {group}")
             ut = next(o for o in cfg["outbounds"] if o["tag"] == "auto")
             proxies = {o["tag"] for o in cfg["outbounds"] if o["type"] not in ("urltest", "selector", "direct")}
             self.assertEqual(set(ut["outbounds"]), proxies, label)
@@ -4318,7 +4365,9 @@ class ProtocolPickerTests(unittest.TestCase):
             cfgs += [(f"{l} 1.12", portal.for_core(c, "1.12")) for l, c in list(cfgs)]
             for label, cfg in cfgs + self._windows(params, "auto"):
                 g = self._groups(cfg)
-                self.assertEqual(g["proxy"], {"type": "selector", "tag": "proxy", "outbounds": ["auto", "stealth", *members],
+                # Phones always have WireGuard to pick; Windows only the WireGuard chosen.
+                picker = [*members, *(["wg"] if label.startswith("portal") else [])]
+                self.assertEqual(g["proxy"], {"type": "selector", "tag": "proxy", "outbounds": ["auto", "stealth", *picker],
                                               "default": "auto", "interrupt_exist_connections": True}, label)
                 self.assertEqual((g["auto"]["outbounds"], g["auto"]["tolerance"], g["auto"]["interval"]), (members, 80, "1m"), label)
                 # stealth: only what looks like ordinary HTTPS, VLESS-Reality first, the backup route next
@@ -4344,7 +4393,7 @@ class ProtocolPickerTests(unittest.TestCase):
                 self.assertEqual(self._groups(portal.build_singbox_client_config(params, "full", "direct", choice))["proxy"]["default"], want)
                 for label, cfg in self._windows(params, choice):
                     self.assertEqual(self._groups(cfg)["proxy"]["default"], want, label)
-        self.assertEqual(tuple(sync.PROTOCOL_CHOICES), portal.PROTOCOL_CHOICES, "one list of choices")
+        self.assertEqual(tuple(sync.PROTOCOL_CHOICES), portal.WINDOWS_CHOICES, "one list of choices")
 
     def test_portal_link_takes_a_choice(self) -> None:
         portal = _load_mod("fortress_portal_f7d", ROOT / "server" / "fortress-portal.py")
@@ -4380,7 +4429,7 @@ class ProtocolPickerTests(unittest.TestCase):
         params = src[:src.index("$ErrorActionPreference")]
         for choice in ("auto", "stealth", *self.MEMBERS, "cdn-vmess"):
             self.assertIn(f"'{choice}'", params, f"{choice} is an accepted value")
-        self.assertIn("$ProtocolChoices = @('auto', 'stealth', 'vless-reality', 'hy2-std', 'tuic-v5', 'ss2022', 'hy2-sal', 'cdn-vmess')", src)
+        self.assertIn("$ProtocolChoices = @('auto', 'stealth', 'vless-reality', 'hy2-std', 'tuic-v5', 'ss2022', 'hy2-sal', 'cdn-vmess', 'wg', 'wg-tcp')", src)
         self.assertIn('$protoTasks = @($ProtocolChoices | ForEach-Object { @{ N = "proto_$_"; A = "_apply_protocol $_" } })', src)
         self.assertIn("foreach ($tn in @('full', 'traffic', 'dnsonly', 'off', 'yogadns') + @($protoTasks", src,
                       "users may start the protocol tasks without admin rights")
@@ -4391,12 +4440,12 @@ class ProtocolPickerTests(unittest.TestCase):
         self.assertLess(rollback.index("Set-Content -Path $ProtocolFile -Value $prev"), rollback.index("Apply-Mode $mode"),
                         "a choice that does not work here gives the previous one back")
         render = src[src.index("function Render-Config"):src.index("\nfunction ", src.index("function Render-Config") + 1)]
-        self.assertIn("'__DEFAULT_PROTOCOL__'    = $(Resolve-Protocol (Get-ProtocolChoice) ([bool][string]$p.cdn_host))", render)
+        self.assertIn("'__DEFAULT_PROTOCOL__'    = $(Resolve-Protocol (Get-ProtocolChoice) ([bool][string]$p.cdn_host) (Test-WgParams $p))", render)
 
     def test_resolve_protocol_in_powershell(self) -> None:
         if os.name != "nt":
             self.skipTest("Windows PowerShell")
-        pre = "$ProtocolChoices = @('auto', 'stealth', 'vless-reality', 'hy2-std', 'tuic-v5', 'ss2022', 'hy2-sal', 'cdn-vmess')"
+        pre = "$ProtocolChoices = @('auto', 'stealth', 'vless-reality', 'hy2-std', 'tuic-v5', 'ss2022', 'hy2-sal', 'cdn-vmess', 'wg', 'wg-tcp')"
         res = _run_ps_function(self.PS1, "Resolve-Protocol",
                                "@((Resolve-Protocol 'stealth' $false), (Resolve-Protocol 'cdn-vmess' $false), "
                                "(Resolve-Protocol 'cdn-vmess' $true), (Resolve-Protocol 'Stealth' $false), (Resolve-Protocol 'x' $true)) -join ','", pre)
@@ -4415,6 +4464,111 @@ class ProtocolPickerTests(unittest.TestCase):
                 path.write_text(json.dumps(cfg), encoding="utf-8")
                 res = subprocess.run([sb, "check", "-c", str(path)], capture_output=True, text=True, timeout=60)
                 self.assertEqual(res.returncode, 0, f"{choice}: {res.stderr}")
+
+
+class WireGuardChoiceTests(unittest.TestCase):
+    """WireGuard as a protocol choice inside Full and Traffic: sing-box's own WireGuard endpoint,
+    over UDP (phones and Windows) or through the local wstunnel client (Windows)."""
+
+    PS1 = ROOT / "client" / "windows" / "fortress.ps1"
+
+    def _windows(self, params: dict, protocol: str) -> dict:
+        return dict(ProtocolPickerTests._windows(ProtocolPickerTests(), params, protocol))
+
+    def test_phone_profiles_offer_wireguard_but_never_send_it_unasked(self) -> None:
+        portal = _load_mod("fortress_portal_wg1", ROOT / "server" / "fortress-portal.py")
+        for mode in ("full", "traffic"):
+            cfg = portal.build_singbox_client_config(MOCK_PARAMS, mode)
+            (ep,) = cfg["endpoints"]
+            self.assertEqual((ep["type"], ep["tag"], ep["address"]), ("wireguard", "wg", ["10.8.0.2/32"]), mode)
+            (peer,) = ep["peers"]
+            self.assertEqual((peer["address"], peer["port"], peer["allowed_ips"]), (MOCK_PARAMS["server_ipv4"], 51820, ["0.0.0.0/0"]))
+            self.assertNotIn("persistent_keepalive_interval", peer, "nothing is sent while another protocol is in use")
+            groups = {o["tag"]: o for o in cfg["outbounds"] if o["type"] in ("selector", "urltest")}
+            self.assertIn("wg", groups["proxy"]["outbounds"])
+            self.assertNotIn("wg", groups["auto"]["outbounds"], "picked by hand only")
+            self.assertNotIn("wg", groups["stealth"]["outbounds"])
+            self.assertEqual(portal.build_singbox_client_config(MOCK_PARAMS, mode, protocol="wg")["outbounds"][0]["default"], "wg")
+            self.assertEqual(portal.build_singbox_client_config(MOCK_PARAMS, mode, protocol="wg-tcp")["outbounds"][0]["default"],
+                             "auto", "phones have no wstunnel")
+        nowg = {k: v for k, v in MOCK_PARAMS.items() if k != "wg_client_private_key"}
+        cfg = portal.build_singbox_client_config(nowg, "full", protocol="wg")
+        self.assertNotIn("endpoints", cfg)
+        self.assertEqual(cfg["outbounds"][0]["default"], "auto", "no key: no WireGuard, and the choice falls back")
+
+    def test_windows_profile_has_only_the_chosen_wireguard(self) -> None:
+        for choice in ("auto", "vless-reality"):
+            for label, cfg in self._windows(MOCK_PARAMS, choice).items():
+                self.assertEqual(cfg["endpoints"], [], f"{label} {choice}")
+                self.assertNotIn("wg", cfg["outbounds"][0]["outbounds"])
+        for label, cfg in self._windows(MOCK_PARAMS, "wg").items():
+            (ep,) = cfg["endpoints"]
+            self.assertEqual((ep["tag"], ep["peers"][0]["address"]), ("wg", MOCK_PARAMS["server_ipv4"]), label)
+            self.assertNotIn("bind_interface", ep)
+            self.assertEqual(cfg["outbounds"][0]["default"], "wg")
+            self.assertEqual(cfg["outbounds"][0]["outbounds"][-1], "wg")
+        for label, cfg in self._windows(MOCK_PARAMS, "wg-tcp").items():
+            (ep,) = cfg["endpoints"]
+            self.assertEqual((ep["tag"], ep["peers"][0]["address"], ep["peers"][0]["port"]), ("wg-tcp", "127.0.0.1", 51820), label)
+            self.assertEqual(ep["bind_interface"], "Loopback Pseudo-Interface 1",
+                             "to the local wstunnel, not out of the interface auto_detect_interface picks (live finding)")
+            self.assertEqual(cfg["outbounds"][0]["default"], "wg-tcp")
+            # wstunnel's own TCP connection to the server leaves directly, never through the tunnel
+            direct = [r for r in cfg["route"]["rules"] if r.get("outbound") == "direct" and "ip_cidr" in r]
+            self.assertIn(f"{MOCK_PARAMS['server_ipv4']}/32", direct[0]["ip_cidr"], label)
+
+    def test_every_wireguard_profile_passes_singbox_check(self) -> None:
+        sb = _find_singbox()
+        if not sb:
+            _skip_unless_ci(self, "sing-box binary not found locally for schema check")
+        portal = _load_mod("fortress_portal_wg3", ROOT / "server" / "fortress-portal.py")
+        with tempfile.TemporaryDirectory() as td:
+            cfgs = [(f"phone-{m}", portal.build_singbox_client_config(MOCK_PARAMS, m, protocol="wg")) for m in ("full", "traffic")]
+            for choice in ("wg", "wg-tcp", "auto"):
+                cfgs += [(f"{l}-{choice}".replace(" ", "-"), c) for l, c in self._windows(MOCK_PARAMS, choice).items()]
+            for name, cfg in cfgs:
+                if os.name != "nt":
+                    for ep in cfg.get("endpoints", []):
+                        ep.pop("bind_interface", None)   # the Windows interface name exists only there
+                path = pathlib.Path(td) / f"{name}.json"
+                path.write_text(json.dumps(cfg), encoding="utf-8")
+                res = subprocess.run([sb, "check", "-c", str(path)], capture_output=True, text=True, timeout=60)
+                self.assertEqual(res.returncode, 0, f"{name}: {res.stderr}")
+
+    def test_windows_runs_wstunnel_only_for_wg_tcp(self) -> None:
+        src = self.PS1.read_text(encoding="utf-8")
+
+        def body(name: str) -> str:
+            return src[src.index(f"function {name}"):src.index("\nfunction ", src.index(f"function {name}") + 1)]
+        apply = body("Apply-Mode")
+        self.assertLess(apply.index("Start-WstunnelService $p"), apply.index("Start-FortressCore   # B8"))
+        self.assertIn("} else { Stop-WgTcpWstunnel }", apply, "another protocol stops the wstunnel Fortress started")
+        for fn in ("Apply-Off", "Apply-DnsOnly"):
+            self.assertIn("Stop-WgTcpWstunnel", body(fn), fn)
+        stop = body("Stop-WgTcpWstunnel")
+        self.assertIn("if (Test-Path $WsAutoFlag)", stop, "a wstunnel the user started with 'wstunnel on' is left alone")
+        ws = body("Get-WstunnelArgs")
+        self.assertIn("--tls-sni-override $domain --tls-verify-certificate wss://${ip}:$port", ws,
+                      "by address: in Full mode a name lookup would need the tunnel it carries; certificate checked")
+        self.assertIn("Restart-Service -Name $WsSvc", body("Repair-AutostartMode"))
+        self.assertIn("'SovereignFortress KS - wstunnel client'; Program = \"$InstallDir\\wstunnel.exe\"; Core = $true",
+                      body("Get-KillSwitchRuleSpecs"), "the kill switch lets wstunnel out")
+
+    def test_endpoint_in_powershell_matches_python(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows PowerShell")
+        sync = _load_mod("fortress_sync_wg5", ROOT / "tools" / "fortress_sync.py")
+        base = {k: MOCK_PARAMS[k] for k in ("server_ipv4", "wg_client_private_key", "wg_server_public_key", "wg_client_ip")}
+        pre = "function Get-LoopbackInterfaceName { 'Loopback Pseudo-Interface 1' }"
+        for params in (base, {**base, "wg_preshared_key": "F" * 43 + "="}):
+            p = json.dumps(params)
+            for tag in ("wg", "wg-tcp", "x"):
+                with self.subTest(tag=tag, psk="wg_preshared_key" in params):
+                    res = _run_ps_functions(self.PS1, ["Format-WgEndpoint", "Test-WgParams"],
+                                            f"Format-WgEndpoint (ConvertFrom-Json '{p}') '{tag}'", pre)
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    want = sync.wireguard_endpoint(params, tag)
+                    self.assertEqual(json.loads(res.stdout) if res.stdout.strip() else None, want)
 
 
 class WindowStatusApiTests(unittest.TestCase):
@@ -4471,7 +4625,7 @@ class FortressWindowTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.app.fortress_command(*bad)
         portal = _load_mod("fortress_portal_f8w", ROOT / "server" / "fortress-portal.py")
-        self.assertEqual(self.app.CHOICES, portal.PROTOCOL_CHOICES)
+        self.assertEqual(self.app.CHOICES, portal.WINDOWS_CHOICES)
         self.assertNotIn("RunAs", self.APP.read_text(encoding="utf-8"), "never asks for elevation")
 
     def test_status_api_secret_is_never_kept(self) -> None:

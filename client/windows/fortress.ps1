@@ -38,7 +38,8 @@ param(
 
     # on|off for killswitch and wstunnel; a protocol choice (F7) for 'protocol'.
     [Parameter(Position = 1)]
-    [ValidateSet('on', 'off', 'auto', 'stealth', 'vless-reality', 'hy2-std', 'tuic-v5', 'ss2022', 'hy2-sal', 'cdn-vmess')]
+    [ValidateSet('on', 'off', 'auto', 'stealth', 'vless-reality', 'hy2-std', 'tuic-v5', 'ss2022', 'hy2-sal', 'cdn-vmess',
+                 'wg', 'wg-tcp')]
     [string]$Value,
 
     [string]$StageDir = "$env:LOCALAPPDATA\SovereignFortress\staging",
@@ -75,8 +76,11 @@ $DnsOnlyBackup  = "$DataDir\dnsonly-backup.json"
 $DnsOnlyRegDir  = "$DataDir\dnsonly-reg"
 # F7: which member of the profiles' "proxy" group is used: auto (fastest), stealth (VLESS-Reality,
 # then the backup route; nothing else) or one protocol. 'fortress.ps1 protocol <name>' sets it.
-$ProtocolChoices = @('auto', 'stealth', 'vless-reality', 'hy2-std', 'tuic-v5', 'ss2022', 'hy2-sal', 'cdn-vmess')
+# WireGuard ('wg' over UDP, 'wg-tcp' through the local wstunnel client) is picked by hand only.
+$ProtocolChoices = @('auto', 'stealth', 'vless-reality', 'hy2-std', 'tuic-v5', 'ss2022', 'hy2-sal', 'cdn-vmess', 'wg', 'wg-tcp')
 $ProtocolFile    = "$DataDir\protocol.txt"
+# Set while Fortress itself runs the wstunnel service for 'wg-tcp' (not a manual 'wstunnel on').
+$WsAutoFlag      = "$DataDir\wstunnel-for-wg-tcp.txt"
 # F8: sing-box's local status API (127.0.0.1 only) for the Fortress window. Its secret is
 # readable by SYSTEM, Administrators and the user who installed Fortress, nobody else.
 $UiDir           = "$DataDir\ui"
@@ -501,6 +505,62 @@ function Format-CdnOutbound($p) {
         $path + '", "headers": {"Host": "' + $h + '"}}}')
 }
 
+function Test-WgParams($p) {
+    # This PC's WireGuard key, address and the server's key, as the server sends them.
+    $k = '^[A-Za-z0-9+/]{43}=$'
+    return ([string]$p.wg_client_private_key -cmatch $k) -and ([string]$p.wg_server_public_key -cmatch $k) -and
+           (([string]$p.wg_client_ip -split '/')[0] -match '^\d{1,3}(\.\d{1,3}){3}$')
+}
+
+function Get-LoopbackInterfaceName {
+    # 'wg-tcp' talks to wstunnel on 127.0.0.1; sing-box must send it out of the loopback interface
+    # (index 1), not the one auto_detect_interface picks. Its name depends on Windows' language.
+    $n = [string](Get-NetIPInterface -InterfaceIndex 1 -AddressFamily IPv4 -ErrorAction SilentlyContinue).InterfaceAlias
+    if ($n) { return $n } else { return 'Loopback Pseudo-Interface 1' }
+}
+
+function Format-WgEndpoint($p, [string]$Tag) {
+    # WireGuard as a sing-box endpoint, only in a profile that uses it: the same key in two
+    # endpoints at once would break both. Same as tools/fortress_sync.py's wireguard_endpoint.
+    if ($Tag -cnotin @('wg', 'wg-tcp') -or -not (Test-WgParams $p)) { return '' }
+    $tcp = $Tag -eq 'wg-tcp'
+    $peer = if ($tcp) { '127.0.0.1' } else { [string]$p.server_ipv4 }
+    $ep = '{"type": "wireguard", "tag": "' + $Tag + '", "mtu": 1380, "address": ["' + ([string]$p.wg_client_ip -split '/')[0] +
+          '/32"], "private_key": "' + $p.wg_client_private_key + '", "peers": [{"address": "' + $peer +
+          '", "port": 51820, "public_key": "' + $p.wg_server_public_key + '", "allowed_ips": ["0.0.0.0/0"], "persistent_keepalive_interval": 25'
+    # Post-quantum protection of the handshake (a server from before has no pre-shared key).
+    if ([string]$p.wg_preshared_key -cmatch '^[A-Za-z0-9+/]{43}=$') { $ep += ', "pre_shared_key": "' + $p.wg_preshared_key + '"' }
+    $ep += '}]'
+    if ($tcp) { $ep += ', "bind_interface": ' + (ConvertTo-Json (Get-LoopbackInterfaceName)) }
+    return $ep + '}'
+}
+
+function Get-WstunnelArgs($p) {
+    # WireGuard over WebSocket to the server's ADDRESS, with its name only as the TLS name: in
+    # Full mode a name lookup would need the very tunnel this connection carries. The server's
+    # certificate is checked against that name.
+    $prefix = [string]$p.wstunnel_path_prefix; $domain = [string]$p.domain; $port = [int]$p.wstunnel_port; $ip = [string]$p.server_ipv4
+    if ($prefix -notmatch '^[A-Za-z0-9_-]{16,}$') { throw "params.json has no wstunnel_path_prefix; re-sync after the v3 server deploy." }
+    if ($domain -notmatch '^[A-Za-z0-9.-]+$' -or $port -lt 1 -or $port -gt 65535 -or $ip -notmatch '^\d{1,3}(\.\d{1,3}){3}$') {
+        throw "params.json domain/port/server address invalid"
+    }
+    return "client -L `"udp://51820:127.0.0.1:51820?timeout_sec=0`" -P $prefix --tls-sni-override $domain --tls-verify-certificate wss://${ip}:$port"
+}
+
+function Start-WstunnelService($p) {
+    Install-ServiceWrapper -Id $WsSvc -WrapperExe $WsSvcExe -Executable "$InstallDir\wstunnel.exe" `
+        -Arguments (Get-WstunnelArgs $p) -Description 'Sovereign Fortress wstunnel client (WireGuard over WebSocket)'
+    Restart-Service -Name $WsSvc -Force
+}
+
+function Stop-WgTcpWstunnel {
+    # Stops the wstunnel service only if Fortress started it for 'wg-tcp'.
+    if (Test-Path $WsAutoFlag) {
+        Stop-Service -Name $WsSvc -Force -ErrorAction SilentlyContinue
+        Remove-Item -Path $WsAutoFlag -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Get-PhysicalDnsInterfaces {
     # The interfaces Windows really resolves through: up, with an IPv4 default route, not the tunnel.
     return @(Get-NetIPConfiguration -ErrorAction SilentlyContinue | Where-Object {
@@ -524,9 +584,10 @@ function Get-LocalDnsServerRoutes([string]$ServerIp) {
     return @($out)
 }
 
-function Resolve-Protocol([string]$Choice, [bool]$HasCdn) {
+function Resolve-Protocol([string]$Choice, [bool]$HasCdn, [bool]$HasWg = $true) {
     # F7: a choice the profile really has, else auto (sing-box refuses an unknown default).
-    if ($Choice -cnotin $ProtocolChoices -or ($Choice -eq 'cdn-vmess' -and -not $HasCdn)) { return 'auto' }
+    if ($Choice -cnotin $ProtocolChoices -or ($Choice -eq 'cdn-vmess' -and -not $HasCdn) -or
+        ($Choice -in @('wg', 'wg-tcp') -and -not $HasWg)) { return 'auto' }
     return $Choice
 }
 
@@ -568,7 +629,7 @@ function Render-Config([string]$Mode, [string]$OutPath = $ActiveConfig, [bool]$S
         # F3: AdGuard's DoT certificate is for the DNS name once the server has one.
         '__DNS_TLS_NAME__'        = $(if ($p.dns_domain) { $p.dns_domain } else { $p.domain })
         # F7: what the "proxy" group starts with; the backup route only while the server has it on.
-        '__DEFAULT_PROTOCOL__'    = $(Resolve-Protocol (Get-ProtocolChoice) ([bool][string]$p.cdn_host))
+        '__DEFAULT_PROTOCOL__'    = $(Resolve-Protocol (Get-ProtocolChoice) ([bool][string]$p.cdn_host) (Test-WgParams $p))
         '__CLASH_SECRET__'        = $(Get-ClashSecret)   # F8: the window's local status API
     }
     foreach ($k in $map.Keys) {
@@ -581,6 +642,13 @@ function Render-Config([string]$Mode, [string]$OutPath = $ActiveConfig, [bool]$S
         $raw = $raw.Replace('"__CDN_MEMBER__"', '"cdn-vmess"').Replace('"__CDN_OUTBOUND__"', $cdn)
     } else {
         $raw = [regex]::Replace($raw, ',\s*"__CDN_(MEMBER|OUTBOUND)__"', '')
+    }
+    # WireGuard: the chosen endpoint and its picker entry, or neither.
+    $wg = Format-WgEndpoint $p $map['__DEFAULT_PROTOCOL__']
+    if ($wg) {
+        $raw = $raw.Replace('"__WG_MEMBER__"', '"' + $map['__DEFAULT_PROTOCOL__'] + '"').Replace('"__WG_ENDPOINT__"', $wg)
+    } else {
+        $raw = [regex]::Replace($raw, ',\s*"__WG_MEMBER__"', '').Replace('"__WG_ENDPOINT__"', '')
     }
     if ($Mode -eq 'traffic') {
         $extra = (Get-LocalDnsServerRoutes ([string]$p.server_ipv4) | ForEach-Object { ', "' + $_ + '"' }) -join ''
@@ -835,6 +903,11 @@ function Apply-Mode([string]$Mode) {
         if ($Mode -eq 'full') { Invoke-Hooks 'full' }   # P1 (opt-in); F4: Traffic mode stops no other program
         Stop-FortressCore
         Move-Item -Path $staged -Destination $ActiveConfig -Force
+        # WireGuard over TCP: the local wstunnel client carries it to the server (TCP 8080).
+        if ((Resolve-Protocol (Get-ProtocolChoice) ([bool][string]$p.cdn_host) (Test-WgParams $p)) -eq 'wg-tcp') {
+            Start-WstunnelService $p
+            Set-Content -Path $WsAutoFlag -Value 'on' -NoNewline
+        } else { Stop-WgTcpWstunnel }
         if ($Mode -eq 'full') {
             # F2/B9: AdGuard answers everything; YogaDNS and browser DoH would go around it.
             Stop-YogaDns
@@ -898,6 +971,7 @@ function Apply-DnsOnly {
         $target = Get-DnsOnlyTarget   # throws (nothing changed) without Fortress DNS
         Save-PreState
         Stop-FortressCore
+        Stop-WgTcpWstunnel
         Disable-KillSwitch
         Stop-YogaDns              # its own resolver would go around Windows DoH
         Disable-BrowserDoh        # browsers' own DoH too
@@ -920,6 +994,7 @@ function Apply-Off {
     Assert-Admin
     Remove-Item -Path "$DataDir\last-error.log" -Force -ErrorAction SilentlyContinue
     Stop-FortressCore
+    Stop-WgTcpWstunnel
     Disable-KillSwitch
     Restore-PreFortressState
     Remove-Item -Path $PreStateFile -Force -ErrorAction SilentlyContinue
@@ -1050,6 +1125,7 @@ function Repair-AutostartMode([string]$Mode) {
     try {
         Invoke-Exclusive {
             if ((Get-Autostart) -ne $Mode -or (Get-CurrentMode) -ne $Mode) { return }
+            if (Test-Path $WsAutoFlag) { Restart-Service -Name $WsSvc -Force -ErrorAction SilentlyContinue }   # wg-tcp
             Restart-Service -Name $CoreSvc -Force
             if (Wait-TunInterface) {
                 Set-NetIPInterface -InterfaceAlias 'fortress0' -AddressFamily IPv4 -AutomaticMetric Disabled -InterfaceMetric 5 -ErrorAction SilentlyContinue
@@ -1277,6 +1353,10 @@ function Set-Protocol([string]$Name) {
         $p = if (Test-Path $ParamsPath) { Get-Content -Path $ParamsPath -Raw | ConvertFrom-Json } else { $null }
         if (-not ($p -and [string]$p.cdn_host)) { throw "The backup route (cdn-vmess) is not on for this PC: the server has no cdn_host, or this PC needs a re-sync. Nothing was changed." }
     }
+    if ($Name -in @('wg', 'wg-tcp')) {
+        $p = if (Test-Path $ParamsPath) { Get-Content -Path $ParamsPath -Raw | ConvertFrom-Json } else { $null }
+        if (-not ($p -and (Test-WgParams $p))) { throw "WireGuard is not set up for this PC: it needs a re-sync with the server. Nothing was changed." }
+    }
     $prev = Get-ProtocolChoice
     Set-Content -Path $ProtocolFile -Value $Name -NoNewline
     $mode = Get-CurrentMode
@@ -1309,16 +1389,9 @@ function Set-Wstunnel([string]$State) {
     if ($State -ne 'on') { throw "Usage: fortress.ps1 wstunnel on|off" }
     if (-not (Test-Path $ParamsPath)) { throw "Missing synced params: $ParamsPath" }
     $p = Get-Content -Path $ParamsPath -Raw | ConvertFrom-Json
-    $prefix = [string]$p.wstunnel_path_prefix
-    $domain = [string]$p.domain
-    $port = [int]$p.wstunnel_port
-    if ($prefix -notmatch '^[A-Za-z0-9_-]{16,}$') { throw "params.json has no wstunnel_path_prefix; re-sync after the v3 server deploy." }
-    if ($domain -notmatch '^[A-Za-z0-9.-]+$' -or $port -lt 1 -or $port -gt 65535) { throw "params.json domain/port invalid" }
-    $wsArgs = "client -L `"udp://51820:127.0.0.1:51820?timeout_sec=0`" -P $prefix wss://${domain}:$port"
-    Install-ServiceWrapper -Id $WsSvc -WrapperExe $WsSvcExe -Executable "$InstallDir\wstunnel.exe" `
-        -Arguments $wsArgs -Description 'Sovereign Fortress wstunnel client (WireGuard over WebSocket)'
-    Restart-Service -Name $WsSvc -Force
-    Write-Output "wstunnel client running: WireGuard endpoint 127.0.0.1:51820 -> wss://${domain}:$port"
+    Start-WstunnelService $p
+    Remove-Item -Path $WsAutoFlag -Force -ErrorAction SilentlyContinue   # yours now: 'off' does not stop it
+    Write-Output "wstunnel client running: WireGuard endpoint 127.0.0.1:51820 -> wss://$($p.server_ipv4):$($p.wstunnel_port) (TLS name $($p.domain))"
 }
 
 function Install-AppShortcut {
@@ -1549,7 +1622,7 @@ function Get-Status {
     $startup = if ($pub -and [string]$pub.startup_mode) { [string]$pub.startup_mode } else { 'off' }
     Write-Output "Start-up    : $(if ($startup -ne 'off') { "$startup (starts with Windows; 'off' ends it)" } else { "off (Windows starts with Fortress off)" })"
     $proto =if ($pub -and [string]$pub.protocol) { [string]$pub.protocol } else { Get-ProtocolChoice }
-    Write-Output "Protocol    : $proto$(if ($proto -eq 'auto') { ' (fastest that works)' } elseif ($proto -eq 'stealth') { ' (VLESS-Reality, then the backup route)' })"
+    Write-Output "Protocol    : $proto$(if ($proto -eq 'auto') { ' (fastest that works)' } elseif ($proto -eq 'stealth') { ' (VLESS-Reality, then the backup route)' } elseif ($proto -eq 'wg-tcp') { ' (WireGuard through wstunnel, TCP)' })"
     if ($ws) { Write-Output "wstunnel    : $($ws.Status)" }
     Write-Output "sing-box    : $(if ($sb) { "RUNNING (PID $(($sb | Select-Object -ExpandProperty Id) -join ','))" } else { 'STOPPED' })"
     Write-Output "TUN fortress0: $(if ($tun) { "$($tun.Status) (ifIndex $($tun.ifIndex))" } else { 'ABSENT' })"

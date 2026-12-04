@@ -3,7 +3,7 @@
 ## Which app
 - **sing-box** (official app; Play Store, F-Droid, App Store): recommended. The Full and Traffic profiles are sing-box JSON and need **sing-box 1.14 or newer**. For an app with an older 1.12 or 1.13 core, the portal page has "(1.12)" links with the same profiles minus the one 1.14-only setting.
 - **NekoBox for Android**: imports the share links only (see the NekoBox note below).
-- **WireGuard** (official app): optional, also over the WSTunnel TCP fallback.
+- **WireGuard** (official app): optional. Plain WireGuard is also a choice inside the sing-box profiles (`wg`), with Full and Traffic mode; prefer that.
 
 ## Adding your phone
 Every device has its own logins and its own portal page. On the server, `sudo fortressctl device list` shows the phone's page, `https://<domain>:8443/portal/<phone token>`. Open it on the phone (or scan its QR code) and import from there:
@@ -11,7 +11,7 @@ Every device has its own logins and its own portal page. On the server, `sudo fo
 - **NekoBox:** the subscription link `?format=nekobox`.
 - **WireGuard:** `?format=wg`, or `?format=wg&wstunnel=1` for WireGuard over TCP.
 
-**Protocol:** in the sing-box app, open the `proxy` group and pick `auto` (the fastest that works, the default), `stealth` (only VLESS-Reality and the backup route, the two that look like an ordinary HTTPS website) or one protocol. Adding `&protocol=stealth` to a profile link starts with that choice. The portal page's "Which protocol?" card (and the main README's [table](../../README.md#which-protocol)) says what each one is for.
+**Protocol:** in the sing-box app, open the `proxy` group and pick `auto` (the fastest that works, the default), `stealth` (only VLESS-Reality and the backup route, the two that look like an ordinary HTTPS website) or one protocol, `wg` (WireGuard) included. WireGuard over TCP needs the wstunnel program, which phones do not run, so it is Windows-only; on a network that blocks UDP pick VLESS-Reality. Adding `&protocol=stealth` to a profile link starts with that choice. The portal page's "Which protocol?" card (and the main README's [table](../../README.md#which-protocol)) says what each one is for.
 
 Keep the page address private: it holds the phone's logins. `sudo fortressctl device remove phone` revokes them all.
 
@@ -25,6 +25,9 @@ The sing-box Full profile sends DNS to AdGuard over DoT inside the tunnel, answe
 **NekoBox** ignores the profiles' DNS settings: set its **Remote DNS** to the DoH address the portal page shows for this device (`https://<dns name>/dns-query/<device id>`). Without Fortress DNS (no DNS name on the server), use the sing-box or WireGuard profile instead.
 
 **WireGuard app:** the profile already sets `DNS = 10.255.255.53`, which is Fortress AdGuard inside the tunnel.
+
+## Kill switch and reconnecting (Android)
+Settings → Network & internet → VPN → the gear next to **sing-box** → turn on **Always-on VPN** and **Block connections without VPN**. Android then starts the VPN at boot, reconnects it by itself, and lets nothing out while it is down. While the server is down or still locked after a reboot, the phone has no internet until you turn that off.
 
 ## Without the VPN
 With Fortress DNS the portal page also lists this device's DoH, DoT ("Private DNS" on Android) and DoQ addresses and iOS configuration profiles, usable with or without the VPN.

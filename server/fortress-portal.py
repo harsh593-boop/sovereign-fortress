@@ -199,7 +199,12 @@ def cdn_outbound(p: dict) -> dict | None:
 # from); "auto" picks the fastest working protocol (B20), "stealth" uses only the protocols
 # that look like an ordinary HTTPS website: VLESS-Reality, then the backup route (F6).
 PROTOCOLS = ("vless-reality", "hy2-std", "tuic-v5", "ss2022", "hy2-sal")
-PROTOCOL_CHOICES = ("auto", "stealth", *PROTOCOLS, CDN_TAG)
+# WireGuard as sing-box's own endpoint: picked by hand only, never by auto or stealth (it is
+# the easiest to recognise, and the same key must never be used by two endpoints at once).
+WG_TAG, WG_TCP_TAG = "wg", "wg-tcp"
+PROTOCOL_CHOICES = ("auto", "stealth", *PROTOCOLS, CDN_TAG, WG_TAG)
+# WireGuard over TCP needs the wstunnel program next to sing-box: the Windows client runs it.
+WINDOWS_CHOICES = (*PROTOCOL_CHOICES, WG_TCP_TAG)
 STEALTH_PROTOCOLS = ("vless-reality", CDN_TAG)
 URLTEST_URL = "https://www.gstatic.com/generate_204"
 # sing-box's urltest keeps its current member while it works and otherwise takes the first
@@ -227,35 +232,55 @@ PROTOCOL_HELP = {
     CDN_TAG: ("TCP 443 through Amazon CloudFront. You connect to Amazon, not to your server, so it still works "
               "when the server's address is blocked. The slowest, and the free plan has a monthly allowance "
               "(1 million requests, 100 GB); going over can make it slower, never costs money."),
-}
-# Not in the sing-box profiles: WireGuard is its own app, and the profiles already have TCP routes.
-WIREGUARD_HELP = {
-    "wg": "UDP 51820, for the WireGuard app. Simple, fast and easy on the battery, but easy to recognise and block.",
-    "wg-tcp": ("The same WireGuard inside an HTTPS WebSocket on TCP 8080 (wstunnel), for networks that block UDP. "
-               "Needs the wstunnel program running next to WireGuard."),
+    WG_TAG: ("UDP 51820. Plain WireGuard: simple, fast and light on the battery, but the easiest to recognise and "
+             "block. Picked by hand only, never by Automatic. Works in Full and Traffic like the others."),
+    WG_TCP_TAG: ("WireGuard inside an HTTPS WebSocket on TCP 8080 (wstunnel), for networks that block UDP. "
+                 "Windows only: Fortress starts wstunnel for it. Slower than plain WireGuard."),
 }
 
 
 PROTOCOL_NAMES = {"auto": "auto", "stealth": "stealth", "vless-reality": "VLESS-Reality", "hy2-std": "Hysteria 2",
                   "tuic-v5": "TUIC v5", "ss2022": "Shadowsocks-2022", "hy2-sal": "Hysteria 2 Salamander",
-                  CDN_TAG: "Backup route", "wg": "WireGuard", "wg-tcp": "WireGuard over TCP"}
+                  CDN_TAG: "Backup route", WG_TAG: "WireGuard", WG_TCP_TAG: "WireGuard over TCP"}
 
 
 def protocol_guide_html(has_cdn: bool) -> str:
-    """The portal's "Which protocol?" card: every choice in the picker, then WireGuard."""
-    rows = [(c, PROTOCOL_HELP[c]) for c in PROTOCOL_CHOICES if c != CDN_TAG or has_cdn]
-    rows += list(WIREGUARD_HELP.items())
+    """The portal's "Which protocol?" card: every choice in the pickers (phone and Windows)."""
+    rows = [(c, PROTOCOL_HELP[c]) for c in WINDOWS_CHOICES if c != CDN_TAG or has_cdn]
     def tag(k: str) -> str:   # the name the sing-box app shows, where it differs
         return f' (<code style="display:inline">{html.escape(k)}</code>)' if k in PROTOCOL_CHOICES and PROTOCOL_NAMES[k] != k else ""
     items = "".join(f"<li><strong>{html.escape(PROTOCOL_NAMES[k])}</strong>{tag(k)}: {html.escape(v)}</li>" for k, v in rows)
     return f'<div class="card"><h3>Which protocol?</h3><ul>{items}</ul></div>'
 
 
-def effective_protocol(choice: str, has_cdn: bool) -> str:
+def effective_protocol(choice: str, has_cdn: bool, has_wg: bool = True) -> str:
     """The selector's default: a known choice that this profile actually has, else auto."""
-    if choice not in PROTOCOL_CHOICES or (choice == CDN_TAG and not has_cdn):
+    if choice not in PROTOCOL_CHOICES or (choice == CDN_TAG and not has_cdn) or (choice == WG_TAG and not has_wg):
         return "auto"
     return choice
+
+
+WG_KEY_RE = re.compile(r"[A-Za-z0-9+/]{43}=")
+
+
+def wireguard_endpoint(p: dict) -> dict | None:
+    """WireGuard (UDP 51820) as a sing-box endpoint with this device's WireGuard key, or None
+    without one. No keepalive: while another protocol is picked it sends nothing at all, so the
+    network never sees WireGuard unless it is really in use. IPv4 only, like the profiles."""
+    priv, pub = str(p.get("wg_client_private_key") or ""), str(p.get("wg_server_public_key") or "")
+    ip = str(p.get("wg_client_ip") or "").split("/")[0]
+    if not (WG_KEY_RE.fullmatch(priv) and WG_KEY_RE.fullmatch(pub)):
+        return None
+    try:
+        addr = ipaddress.IPv4Address(ip)
+    except ValueError:
+        return None
+    peer = {"address": p["server_ipv4"], "port": 51820, "public_key": pub, "allowed_ips": ["0.0.0.0/0"]}
+    psk = str(p.get("wg_preshared_key") or "")
+    if WG_KEY_RE.fullmatch(psk):
+        peer["pre_shared_key"] = psk   # post-quantum protection of the handshake
+    return {"type": "wireguard", "tag": WG_TAG, "mtu": 1380, "address": [f"{addr}/32"], "private_key": priv,
+            "peers": [peer]}
 
 
 def build_singbox_client_config(p: dict, mode: str, dns_path: str = "direct", protocol: str = "auto") -> dict:
@@ -271,13 +296,14 @@ def build_singbox_client_config(p: dict, mode: str, dns_path: str = "direct", pr
     # picks it only when the server's own address no longer answers.
     members = [*PROTOCOLS, *([CDN_TAG] if cdn else [])]
     stealth = [m for m in STEALTH_PROTOCOLS if m in members]
+    wg = wireguard_endpoint(p)
 
     outbounds = [
         {
             "type": "selector",
             "tag": "proxy",
-            "outbounds": ["auto", "stealth", *members],
-            "default": effective_protocol(protocol, bool(cdn)),
+            "outbounds": ["auto", "stealth", *members, *([WG_TAG] if wg else [])],
+            "default": effective_protocol(protocol, bool(cdn), bool(wg)),
             "interrupt_exist_connections": True,
         },
         # B20: every transport, checked every minute, so failover is quick.
@@ -345,6 +371,7 @@ def build_singbox_client_config(p: dict, mode: str, dns_path: str = "direct", pr
     ]
     if cdn:
         outbounds.insert(-1, cdn)
+    endpoints = {"endpoints": [wg]} if wg else {}
 
     tun_common = {
         "type": "tun",
@@ -377,6 +404,7 @@ def build_singbox_client_config(p: dict, mode: str, dns_path: str = "direct", pr
                 "strategy": "ipv4_only",
             },
             "inbounds": [{**tun_common, "dns_mode": "hijack"}],
+            **endpoints,
             "outbounds": outbounds,
             "route": {
                 "rule_set": [{"tag": "doh-providers", "type": "inline",
@@ -418,6 +446,7 @@ def build_singbox_client_config(p: dict, mode: str, dns_path: str = "direct", pr
         "log": {"level": "warn", "timestamp": True},
         "dns": {"servers": [{"tag": "local", "type": "local"}], "final": "local", "strategy": "ipv4_only"},
         "inbounds": [{**tun_common, "dns_mode": "disabled"}],
+        **endpoints,
         "outbounds": outbounds,
         "route": {
             "rule_set": [{"tag": "doh-providers", "type": "inline",
@@ -511,6 +540,9 @@ def build_wireguard_conf(p: dict, wstunnel: bool = False) -> str:
     # below IPv4 for public destinations) makes apps pick IPv4 at once.
     v4 = str(p["wg_client_ip"])
     v6 = f"{WG_BLACKHOLE_V6}{v4.split('/')[0].rsplit('.', 1)[1]}/128"
+    psk = str(p.get("wg_preshared_key") or "")
+    if psk and not WG_KEY_RE.fullmatch(psk):
+        raise ValueError("wg_preshared_key is malformed")
     return "\n".join([
         "[Interface]",
         f"PrivateKey = {p['wg_client_private_key']}",
@@ -520,6 +552,8 @@ def build_wireguard_conf(p: dict, wstunnel: bool = False) -> str:
         "",
         "[Peer]",
         f"PublicKey = {p['wg_server_public_key']}",
+        # Post-quantum protection: mixed into every handshake (servers from before have none).
+        *([f"PresharedKey = {psk}"] if psk else []),
         f"Endpoint = {endpoint}",
         f"AllowedIPs = {allowed}, ::/0",
         "PersistentKeepalive = 25",
@@ -777,7 +811,9 @@ def make_tls_server(port: int, handler_cls, host: str = "0.0.0.0",
                     certfile: pathlib.Path | None = None,
                     keyfile: pathlib.Path | None = None) -> HardenedTLSServer:
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    # TLS 1.3 only: always forward secret, AEAD ciphers only (AES-GCM, ChaCha20-Poly1305), no RSA
+    # key exchange. Every client of the portal (sing-box apps, browsers, Python) speaks it.
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
     ctx.load_cert_chain(certfile=str(certfile or TLS_CERT), keyfile=str(keyfile or TLS_KEY))
     return HardenedTLSServer((host, port), handler_cls, ctx)
 

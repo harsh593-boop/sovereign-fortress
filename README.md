@@ -10,7 +10,7 @@ A self-hosted VPN and private DNS on one small cloud server, built to keep worki
 **Licence:** source-available under the PolyForm Strict License 1.0.0 ([LICENSE](LICENSE), [NOTICE](NOTICE)): noncommercial use only; commercial or corporate use, redistribution and modified versions need the copyright holder's written permission. Provided as is, without warranty or liability, at your own risk; use it only where and how it is lawful for you. Read the [legal notice](DISCLAIMER.md) before you use it. **AI-assisted:** large parts of the code and documentation were generated with an AI assistant (Anthropic's Claude), then reviewed, changed and tested by the maintainer; read and test it before you rely on it ([AI-assisted work](DISCLAIMER.md#ai-assisted-work)). Copyright (c) 2026 the owner of this repository; all rights reserved except those the licence grants. Changes: see [CHANGELOG.md](CHANGELOG.md).
 
 ## Contents
-1. [How it works](#how-it-works): the big picture, a page visit step by step, DNS in each mode, leak protection, the kill switch, secrets and the vault, why these parts, what it protects against and what it does not, speed
+1. [How it works](#how-it-works): the big picture, a page visit step by step, DNS in each mode, leak protection, the kill switch, secrets and the vault, cryptography (post-quantum status), why these parts, what it protects against and what it does not, speed
 2. [What you need](#what-you-need)
 3. [Install the server](#install-the-server)
 4. [Set up Windows](#set-up-windows)
@@ -100,6 +100,29 @@ Everything secret (VPN keys, passwords, device logins, TLS private keys, the AdG
 
 Why: a copy of the server's disk (a backup, a snapshot, a disk the provider re-uses, someone who gets the disk) contains nothing useful without your passphrase. The price is that after the server restarts, the VPN waits until you unlock the vault ([After a server reboot](#after-a-server-reboot)); `tpm` and `keyfile` unlock modes trade some of that protection for automatic starts.
 
+### Cryptography
+No connection uses RSA, either for key exchange or for Fortress's own certificates. Every certificate of the server is **ECDSA P-256** (Let's Encrypt), the data ciphers are **AES-GCM** or **ChaCha20-Poly1305**, and every TLS connection Fortress's clients make is **TLS 1.3** with forward secrecy (the portal accepts nothing older; Fortress DNS and wstunnel still accept TLS 1.2 with forward-secret AEAD ciphers for older devices).
+
+A future quantum computer threatens the key exchange (X25519, ECDH) and signatures (ECDSA, RSA), not AES-256 or ChaCha20. The practical risk today is "record now, decrypt later", which only the **key exchange** of a connection can prevent. Modern TLS does that with the hybrid **X25519MLKEM768** (X25519 plus the NIST ML-KEM standard). Measured against the live server (the client offered only X25519MLKEM768, and the handshake was checked):
+
+| Connection | Key exchange | Data encryption | Post-quantum |
+| --- | --- | --- | --- |
+| Hysteria 2, Hysteria 2 Salamander, TUIC v5 (QUIC) | X25519MLKEM768 | AES-GCM / ChaCha20-Poly1305 | **yes** |
+| Backup route (phone/PC to CloudFront) | X25519MLKEM768 | AES-GCM, VMess inside | **yes** |
+| Fortress DNS: DoT, DoH, DoH on 443 (AdGuard) | X25519MLKEM768 | AES-GCM | **yes** |
+| wstunnel (TCP 8080) | X25519MLKEM768 | AES-GCM | **yes** (and WireGuard inside) |
+| WireGuard (`wg`, `wg-tcp`, the WireGuard app) | X25519 + per-device **pre-shared key** | ChaCha20-Poly1305 | **yes**, through the pre-shared key |
+| Shadowsocks-2022 | none (pre-shared 256-bit keys) | AES-256-GCM | no public-key step to break; but no forward secrecy (see below) |
+| VLESS-Reality | X25519 only | AES-GCM | **no**: sing-box's Reality client offers only X25519, whatever fingerprint is set (Reality's authentication is built on it) |
+| Portal (TCP 8443) | X25519 | AES-GCM, TLS 1.3 only | **no**: Ubuntu 24.04's OpenSSL 3.0 has no ML-KEM |
+| SSH to the server (`fortress_sync.py`) | curve25519 | AES | **no**: the server's OpenSSH offers post-quantum key exchange, but the Python SSH library (paramiko) does not |
+| Vault on disk | none (passphrase, PBKDF2 600 000 rounds) | AES-256-GCM | yes |
+
+What that means:
+- For traffic that must stay secret for many years, pick **Hysteria 2**, **TUIC** or **WireGuard**, not VLESS-Reality (`stealth`). `auto` may use any of them. Most traffic inside the tunnel is HTTPS, which modern browsers already protect with X25519MLKEM768 end to end; the VPN layer protects which sites you visit.
+- Shadowsocks-2022, the VMess layer of the backup route and the WireGuard pre-shared key are only as safe as the way their keys reached the device: through the portal or SSH, both classic today. Someone who recorded that download and could later break it could read recorded Shadowsocks traffic. Rotating keys (`fortressctl rotate`) limits this.
+- Signatures (certificates, Reality's key, SSH host keys) matter only at the moment of connecting; a future quantum computer cannot use them against traffic recorded today. Public CAs do not issue post-quantum certificates yet.
+
 ### Why these parts
 | Part | Why it was chosen |
 | --- | --- |
@@ -107,7 +130,7 @@ Why: a copy of the server's disk (a backup, a snapshot, a disk the provider re-u
 | **VLESS + Reality** | Needs no certificate of its own: it borrows the TLS handshake of a real, popular website, so to a network it looks like a visit to that site. A prober who connects without the key gets the real site. The hardest protocol to recognise, so it is the first choice. |
 | **Hysteria 2 and TUIC** | Built on QUIC (UDP) with BBR congestion control: much faster than TCP protocols on lossy, far-away or mobile connections. |
 | **Shadowsocks-2022** | Very light and simple, a good spare on networks that only block known VPN apps. |
-| **WireGuard** | The standard VPN app on every platform, for devices where sing-box is not wanted; over TCP through wstunnel where UDP is blocked. |
+| **WireGuard** | Simple, fast and light on the battery. A protocol choice inside Fortress (run by sing-box itself), and the standard WireGuard app on any device; over TCP through wstunnel where UDP is blocked. |
 | **AdGuard Home** | Ad, tracker and malware blocking for every device, DNSSEC checks, encrypted upstreams, and per-device IDs, so only your devices get answers. |
 | **nginx (stream SNI router)** | Lets VLESS-Reality, DNS over HTTPS and the backup route share TCP 443. It reads only the TLS server name and holds no certificate. |
 | **Let's Encrypt through lego, DuckDNS** | Free trusted certificates, proven through DNS records (DNS-01), so no web server or port 80 is needed; DuckDNS gives a free name. |
@@ -249,7 +272,7 @@ Every profile's `proxy` group is a picker. The sing-box apps on phones show it a
 | --- | --- |
 | `auto` (default) | The fastest protocol that works, checked every minute. |
 | `stealth` | Only the two protocols that look like an ordinary HTTPS website: VLESS-Reality while it works, then the [backup route](#backup-route-through-a-cdn) (when it is on). It never falls back to the others, because they are easier to recognise; on a network that blocks both, there is no connection, so use `auto` there. |
-| one protocol | `vless-reality`, `hy2-std`, `tuic-v5`, `ss2022`, `hy2-sal`, or `cdn-vmess` (the backup route, only while it is on). A single protocol that gets blocked stays blocked. |
+| one protocol | `vless-reality`, `hy2-std`, `tuic-v5`, `ss2022`, `hy2-sal`, `cdn-vmess` (the backup route, only while it is on), `wg` (WireGuard), or `wg-tcp` (WireGuard over TCP, Windows only). A single protocol that gets blocked stays blocked. |
 
 #### Which protocol?
 The same texts are on each device's portal page and under the picker in the Fortress window ([Set up Windows](#set-up-windows)).
@@ -262,12 +285,18 @@ The same texts are on each device's portal page and under the picker in the Fort
 | Shadowsocks-2022 (`ss2022`) | TCP + UDP 10443 | Simple and light on battery and CPU. Its traffic is random-looking bytes, which strict firewalls notice, so it suits networks that only block known VPN apps. |
 | Hysteria 2 Salamander (`hy2-sal`) | UDP 9444 | Hysteria 2 with scrambled packets, for networks that recognise and block QUIC but let other UDP through. |
 | Backup route (`cdn-vmess`) | TCP 443 via Amazon CloudFront | You connect to Amazon, not to your server, so it still works when the server's address is blocked. The slowest; the free plan has a monthly allowance (1 million requests, 100 GB), and going over can make it slower but never costs money. |
-| WireGuard (UDP) | UDP 51820 | For the WireGuard app instead of sing-box. Simple, fast and easy on the battery, but easy to recognise and block. Profile: `?format=wg` on the portal link. |
-| WireGuard over TCP | TCP 8080 | The same WireGuard inside an HTTPS WebSocket (wstunnel), for networks that block UDP. Needs the wstunnel program running next to WireGuard (the portal page shows the exact command); the profile (`?format=wg&wstunnel=1`) then connects to `127.0.0.1:51820`, and wstunnel carries it to the server over TCP. |
+| WireGuard (`wg`) | UDP 51820 | Plain WireGuard: simple, fast and light on the battery, but the easiest to recognise and block. Picked by hand only, never by Automatic. Works in Full and Traffic like the others. |
+| WireGuard over TCP (`wg-tcp`) | TCP 8080 | WireGuard inside an HTTPS WebSocket (wstunnel), for networks that block UDP. Windows only: Fortress starts wstunnel for it. Slower than plain WireGuard. |
 
-Both WireGuard profiles send **all** traffic into the tunnel, IPv6 included (`AllowedIPs = 0.0.0.0/0, ::/0`, with a private IPv6 address). The server drops the IPv6, so on a network that has IPv6 nothing leaves around WireGuard, and apps use IPv4 at once. Their DNS is `10.255.255.53`, Fortress AdGuard inside the tunnel. The WireGuard apps have no automatic protocol choice and no Fortress modes; for those, use sing-box. On Windows, WireGuard and the Fortress client are two separate VPNs: use one at a time (Fortress **Off** while WireGuard is connected).
+**WireGuard inside Fortress.** `wg` and `wg-tcp` are choices in the same picker, so Full and Traffic mode, the kill switch, DNS handling and leak protection work exactly as with the other protocols: sing-box runs WireGuard itself (a userspace WireGuard endpoint with this device's own WireGuard key), no WireGuard app or adapter is needed.
 
-WireGuard is not in the sing-box profiles or the picker: it is its own app, and the profiles already have TCP routes (VLESS-Reality, SS-2022, the backup route). Only VLESS-Reality and the backup route are in `stealth`: Hysteria 2 and TUIC are recognisable QUIC, SS-2022 and Salamander are random-looking bytes that strict firewalls flag, and WireGuard has a well-known handshake.
+- **Picked by hand only.** WireGuard is never in `auto` or `stealth`: it has a well-known handshake, and the same device key must never be used by two WireGuard connections at once. The phone profiles contain `wg` without a keepalive, so they send nothing over WireGuard unless it is picked. A Windows profile contains only the WireGuard variant that is chosen.
+- **`wg-tcp` on Windows.** Fortress starts its wstunnel service (`FortressWstunnel`) when this choice is used and stops it when another protocol, DNS only or Off is chosen. wstunnel connects to the server's **address** (with the DNS name only as the TLS name, and the certificate checked), because in Full mode a name lookup would need the very tunnel it carries; its connection leaves directly, outside the tunnel. sing-box sends WireGuard to wstunnel on `127.0.0.1:51820` through the loopback interface. Phones have no wstunnel, so `wg-tcp` is Windows-only.
+- **Post-quantum protection.** Every device has its own WireGuard pre-shared key (256 random bits), used on both ends and in every profile. WireGuard mixes it into each handshake, so recorded traffic stays secret even if X25519 is broken one day by a quantum computer (see [Cryptography](#cryptography)).
+
+**The WireGuard app** remains possible on any device with the portal's `?format=wg` (UDP) or `?format=wg&wstunnel=1` (over TCP, with the wstunnel command the portal page shows) profiles. They send **all** traffic into the tunnel, IPv6 included (`AllowedIPs = 0.0.0.0/0, ::/0`, with a private IPv6 address); the server drops the IPv6, so on a network that has IPv6 nothing leaves around WireGuard. Their DNS is `10.255.255.53`, Fortress AdGuard inside the tunnel. The WireGuard app has no Fortress modes, so prefer the `wg` choice in sing-box. On Windows, the WireGuard app and the Fortress client are two separate VPNs: use one at a time.
+
+Only VLESS-Reality and the backup route are in `stealth`: Hysteria 2 and TUIC are recognisable QUIC, SS-2022 and Salamander are random-looking bytes that strict firewalls flag, and WireGuard has a well-known handshake.
 
 - **Windows:** `fortress.ps1 protocol <choice>` needs no admin rights. Each choice runs as its own fixed scheduled task, and a VPN mode that is on restarts with the new choice. If the choice does not connect on this network, the previous one comes back, so a choice never leaves the PC without internet. `fortress.ps1 protocol` alone shows the current choice. The starting choice is `[client] protocol` in `fortress.toml`; an install resets to it.
 - **Phones:** pick in the app, or add `&protocol=<choice>` to a portal profile link to start with it.

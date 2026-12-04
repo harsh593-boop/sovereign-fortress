@@ -34,7 +34,9 @@ TRACE_URL = "https://cloudflare.com/cdn-cgi/trace"
 
 MODES = (("full", "Full"), ("traffic", "Traffic"), ("dns-only", "DNS only"), ("off", "Off"))
 PROTOCOLS = ("vless-reality", "hy2-std", "tuic-v5", "ss2022", "hy2-sal", "cdn-vmess")
-CHOICES = ("auto", "stealth", *PROTOCOLS)
+# WireGuard is picked by hand; its profile has only the chosen one ("wg-tcp" runs wstunnel).
+WIREGUARD = ("wg", "wg-tcp")
+CHOICES = ("auto", "stealth", *PROTOCOLS, *WIREGUARD)
 LABELS = {
     "auto": "Automatic (fastest that works)",
     "stealth": "Stealth (VLESS-Reality, then the backup route)",
@@ -45,6 +47,8 @@ LABELS = {
     "ss2022": "Shadowsocks-2022",
     "hy2-sal": "Hysteria 2 Salamander",
     "cdn-vmess": "Backup route (through the CDN)",
+    "wg": "WireGuard (UDP)",
+    "wg-tcp": "WireGuard over TCP (wstunnel)",
 }
 # What each choice is for; the same texts as the portal page (a test keeps them equal).
 HELP = {
@@ -64,6 +68,10 @@ HELP = {
     "cdn-vmess": ("TCP 443 through Amazon CloudFront. You connect to Amazon, not to your server, so it still works "
                   "when the server's address is blocked. The slowest, and the free plan has a monthly allowance "
                   "(1 million requests, 100 GB); going over can make it slower, never costs money."),
+    "wg": ("UDP 51820. Plain WireGuard: simple, fast and light on the battery, but the easiest to recognise and "
+           "block. Picked by hand only, never by Automatic. Works in Full and Traffic like the others."),
+    "wg-tcp": ("WireGuard inside an HTTPS WebSocket on TCP 8080 (wstunnel), for networks that block UDP. "
+               "Windows only: Fortress starts wstunnel for it. Slower than plain WireGuard."),
 }
 CREATE_NO_WINDOW = 0x08000000
 
@@ -307,6 +315,8 @@ def main() -> None:
                 lines.append("  (the per-protocol test got no answer from sing-box's status API; try again in a moment)")
             elif st.get("mode") in ("full", "traffic") and secret:
                 names = [p for p in PROTOCOLS if p != "cdn-vmess" or st.get("backup_route")]
+                if st.get("protocol") in WIREGUARD:   # only the chosen WireGuard is in the profile
+                    names.append(str(st["protocol"]))
                 for name in names:
                     ms = delay_ms(st, secret, name)
                     lines.append(f"  {LABELS[name].removesuffix(' only')}: {f'{ms} ms' if ms else 'no answer'}")

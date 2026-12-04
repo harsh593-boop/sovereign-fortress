@@ -70,7 +70,7 @@ SECRETS_FILE = "secrets.json"
 CLIENT_KEYS = (
     "version", "server_ipv4", "domain", "reality_sni", "uuid", "reality_public_key",
     "reality_short_id", "hy2_password", "salamander_password", "tuic_password", "ss2022_password",
-    "wg_server_public_key", "wg_client_private_key", "wg_client_ip", "sub_token", "doh_token",
+    "wg_server_public_key", "wg_client_private_key", "wg_client_ip", "wg_preshared_key", "sub_token", "doh_token",
     "portal_port", "doh_port", "wstunnel_port", "wstunnel_path_prefix", "dns_vip",
     "dns_domain", "devices", "doh_on_443", "admin_access", "cdn_host", "cdn_path",
 )
@@ -302,6 +302,13 @@ def _wg_keypair() -> tuple[str, str]:
     return base64.b64encode(priv).decode("ascii"), base64.b64encode(pub).decode("ascii")
 
 
+def _wg_psk() -> str:
+    """A WireGuard pre-shared key (256 random bits, base64; the same as `wg genpsk`). WireGuard
+    mixes it into every handshake, so a recorded session stays secret even if X25519 is broken
+    one day (post-quantum protection, as the WireGuard paper recommends)."""
+    return base64.b64encode(secrets.token_bytes(32)).decode("ascii")
+
+
 def _free_wg_ip(used: set) -> str:
     for host in ipaddress.ip_network(WG_SUBNET).hosts():
         if str(host) != WG_SERVER_IP and str(host) not in used:
@@ -334,6 +341,9 @@ def ensure_device_logins(sec: dict) -> list[str]:
         used.add(ip)
         logins[name] = {**_new_login(), "wg_private_key": priv, "wg_public_key": pub, "wg_ip": ip, "sub_token": "ft_sec_" + secrets.token_hex(16), "traffic": _new_login()}
         added.append(name)
+    for login in logins.values():   # devices from before pre-shared keys get one now
+        if not login.get("wg_psk"):
+            login["wg_psk"] = _wg_psk()
     sec["device_logins"] = logins
     return added
 
@@ -351,6 +361,7 @@ def rotate_device_logins(sec: dict, group: str) -> None:
         for field in _DEVICE_ROTATION.get(group, ()):
             if field == "wg":
                 login["wg_private_key"], login["wg_public_key"] = _wg_keypair()
+                login["wg_psk"] = _wg_psk()
             elif field == "sub_token":
                 login["sub_token"] = "ft_sec_" + secrets.token_hex(16)
             else:
@@ -383,6 +394,7 @@ def device_params(sec: dict, name: str) -> dict:
     return {"device": name, "uuid": lg["uuid"], "hy2_password": lg["hy2_password"],
             "tuic_password": lg["tuic_password"], "ss2022_password": f"{psk}:{lg['ss2022_key']}",
             "wg_client_private_key": lg["wg_private_key"], "wg_client_ip": f"{lg['wg_ip']}/24",
+            "wg_preshared_key": lg.get("wg_psk", ""),
             "sub_token": lg["sub_token"],
             "traffic_login": {"uuid": tr["uuid"], "hy2_password": tr["hy2_password"],
                               "tuic_password": tr["tuic_password"], "ss2022_password": f"{psk}:{tr['ss2022_key']}"}}
@@ -1161,11 +1173,13 @@ def render_configs(sec: dict) -> None:
     # 3. wg0.conf
     lines = ["[Interface]", f"PrivateKey = {sec['wg_server_private_key']}", f"Address = {WG_SERVER_IP}/24",
              "ListenPort = 51820", "MTU = 1380", ""]
-    peers = [(n, lg["wg_public_key"], lg["wg_ip"]) for n, lg in sorted((sec.get("device_logins") or {}).items())]
+    peers = [(n, lg["wg_public_key"], lg["wg_ip"], lg.get("wg_psk", ""))
+             for n, lg in sorted((sec.get("device_logins") or {}).items())]
     if not peers:  # before P8: the one shared peer
-        peers = [("shared", sec["wg_client_public_key"], "10.8.0.2")]
-    for name, pub, ip in peers:  # P8: one peer per device, so devices can use WireGuard at once
-        lines += [f"# {name}", "[Peer]", f"PublicKey = {pub}", f"AllowedIPs = {ip}/32", ""]
+        peers = [("shared", sec["wg_client_public_key"], "10.8.0.2", "")]
+    for name, pub, ip, psk in peers:  # P8: one peer per device, so devices can use WireGuard at once
+        lines += [f"# {name}", "[Peer]", f"PublicKey = {pub}", *([f"PresharedKey = {psk}"] if psk else []),
+                  f"AllowedIPs = {ip}/32", ""]
     _write_placed(RAM_DIR / "wg" / "wg0.conf", "\n".join(lines))
 
     # 4. portal.json: client-side parameters only (S10), per device (P8)
