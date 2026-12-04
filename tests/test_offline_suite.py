@@ -3195,7 +3195,7 @@ class DocumentationTests(unittest.TestCase):
     def test_public_pages_carry_no_fix_plan_codes(self) -> None:
         # The owner's request: the fix plan's internal codes (S1, B8, P5, F3...) mean nothing to
         # readers, so the pages people read (and the example settings) leave them out.
-        for rel in ("README.md", "CHANGELOG.md", "client/mobile/README.md", "fortress.example.toml"):
+        for rel in ("README.md", "CHANGELOG.md", "client/mobile/README.md", "fortress.example.toml", "docs/ARCHITECTURE.md"):
             text = (ROOT / rel).read_text(encoding="utf-8")
             self.assertEqual(re.findall(r"\b[SBPF]\d{1,2}\b", text), [], rel)
         readme = (ROOT / "README.md").read_text(encoding="utf-8")

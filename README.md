@@ -21,6 +21,8 @@ A self-hosted VPN and private DNS on one small cloud server, built to keep worki
 9. [Troubleshooting](#troubleshooting)
 10. [Reference](#reference): modes, protocol choice, devices, Fortress DNS, backup route through a CDN, Reality target, DNS providers, Oracle ingress rules, keeping the address, IPv4 only, how it is built, verification
 
+For the complete design (every component, the rule order of the profiles, the threat model, the alternatives considered and why they were not chosen, failure handling and the verification strategy), read **[Architecture and design](docs/ARCHITECTURE.md)**.
+
 ## How it works
 
 ### The big picture
