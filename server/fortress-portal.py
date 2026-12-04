@@ -814,6 +814,10 @@ def make_tls_server(port: int, handler_cls, host: str = "0.0.0.0",
     # TLS 1.3 only: always forward secret, AEAD ciphers only (AES-GCM, ChaCha20-Poly1305), no RSA
     # key exchange. Every client of the portal (sing-box apps, browsers, Python) speaks it.
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    # No session tickets: every connection does a fresh key exchange. A ticket is sealed with a
+    # key that lives as long as the process, so a stolen ticket key would open every resumed
+    # session it covers; without tickets, forward secrecy holds per connection.
+    ctx.num_tickets = 0
     ctx.load_cert_chain(certfile=str(certfile or TLS_CERT), keyfile=str(keyfile or TLS_KEY))
     return HardenedTLSServer((host, port), handler_cls, ctx)
 

@@ -239,10 +239,25 @@ def _file_key(path: str):
         return paramiko.PKey.from_path(path, passphrase=getpass.getpass(f"Passphrase for {path}: ").encode())
 
 
+def enable_pq_ssh() -> bool:
+    """Offer the post-quantum mlkem768x25519-sha256 key exchange first (tools/ssh_pq_kex.py).
+    Servers without it (OpenSSH before 9.9) still agree on curve25519 as before."""
+    import importlib.util
+
+    mod = sys.modules.get("ssh_pq_kex")
+    if mod is None:
+        spec = importlib.util.spec_from_file_location("ssh_pq_kex", pathlib.Path(__file__).with_name("ssh_pq_kex.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        sys.modules["ssh_pq_kex"] = mod
+    return mod.enable()
+
+
 def open_ssh(ssh_cfg: dict):
     """Connect, verify the host key, then authenticate with agent/file key plus typed TOTP."""
     import paramiko
 
+    enable_pq_ssh()
     t = paramiko.Transport((ssh_cfg["host"], ssh_cfg["port"]))
     try:
         t.start_client(timeout=20)

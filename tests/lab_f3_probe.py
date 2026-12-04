@@ -207,7 +207,9 @@ def probe(ca: str, variant: str) -> int:
     print("== TLS: 1.2+ and forward secrecy only")
     for label, mx, ciphers in (("TLS 1.1", ssl.TLSVersion.TLSv1_1, "ALL:@SECLEVEL=0"),
                                ("TLS 1.2 without forward secrecy", ssl.TLSVersion.TLSv1_2,
-                                "AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA")):
+                                "AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA"),
+                               ("TLS 1.2 CBC (override_tls_ciphers)", ssl.TLSVersion.TLSv1_2,
+                                "ECDHE-ECDSA-AES128-SHA:ECDHE-ECDSA-AES256-SHA:ECDHE-ECDSA-AES128-SHA256")):
         for port in (8445, 853):
             c = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
             c.check_hostname, c.verify_mode = False, ssl.CERT_NONE
@@ -220,6 +222,18 @@ def probe(ca: str, variant: str) -> int:
             except (OSError, ssl.SSLError) as e:
                 got = f"refused ({type(e).__name__})"
             check(f"{label} refused on {port}", got.startswith("refused"), got)
+    for port in (8445, 853):  # what older devices use must still work
+        c = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        c.check_hostname, c.verify_mode = False, ssl.CERT_NONE
+        c.maximum_version = ssl.TLSVersion.TLSv1_2
+        c.set_ciphers("ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-CHACHA20-POLY1305")
+        try:
+            t = tls_sock(ca, VNIC, port, VNIC, D, c)
+            got = f"accepted {t.version()} {t.cipher()[0]}"
+            t.close()
+        except (OSError, ssl.SSLError) as e:
+            got = f"refused ({type(e).__name__})"
+        check(f"TLS 1.2 with ECDHE + AEAD still works on {port}", got.startswith("accepted"), got)
 
     print("== admin login")
     st, h, _ = http(ca, VNIC, 8445, VNIC, "GET", "/")

@@ -332,6 +332,17 @@ class PortalSlowClientTests(unittest.TestCase):
                 with ctx.wrap_socket(raw, server_hostname="localhost") as tls:
                     tls.recv(1)
 
+    def test_no_session_tickets(self) -> None:
+        """Forward secrecy per connection: the portal never issues a resumption ticket."""
+        _, port = self._start()
+        ctx = ssl.create_default_context(cafile=str(self.cert))
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
+            with ctx.wrap_socket(raw, server_hostname="localhost") as tls:
+                tls.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                while tls.recv(65536):
+                    pass
+                self.assertIsNone(tls.session if tls.session and tls.session.has_ticket else None)
+
     def test_fifty_idle_connections_do_not_block_a_request(self) -> None:
         _, port = self._start()
         idle = [socket.create_connection(("127.0.0.1", port), timeout=5) for _ in range(50)]
@@ -371,6 +382,81 @@ class PortalSlowClientTests(unittest.TestCase):
         self.assertFalse(hasattr(self.portal, "DohHandler"), "F3/S2: AdGuard serves DoH; the portal no longer does")
         src = (ROOT / "server" / "fortress-portal.py").read_text(encoding="utf-8")
         self.assertNotIn("srv.socket = ctx.wrap_socket", src, "listening socket must not be TLS-wrapped")
+
+
+class PostQuantumSshTests(unittest.TestCase):
+    """The SSH tools offer mlkem768x25519-sha256 first and still fall back to curve25519."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import paramiko
+
+        cls.paramiko = paramiko
+        cls.kex = _load_mod("ssh_pq_kex", ROOT / "tools" / "ssh_pq_kex.py")
+        if not cls.kex.available():
+            raise unittest.SkipTest("this cryptography build has no ML-KEM")
+        sys.modules["ssh_pq_kex"] = cls.kex
+        cls.saved = (paramiko.Transport._kex_info, paramiko.Transport._preferred_kex, paramiko.Transport._compute_key)
+        cls.kex._enabled = False
+        assert cls.kex.enable()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        T = cls.paramiko.Transport
+        T._kex_info, T._preferred_kex, T._compute_key = cls.saved
+        cls.kex._enabled = False
+        sys.modules.pop("ssh_pq_kex", None)
+
+    def _session(self, server_kex: tuple[str, ...] | None = None) -> tuple[str, str, bytes]:
+        import socket
+        import threading
+
+        paramiko = self.paramiko
+
+        class Srv(paramiko.ServerInterface):
+            def check_auth_none(self, username):
+                return paramiko.AUTH_SUCCESSFUL
+
+            def get_allowed_auths(self, username):
+                return "none"
+
+            def check_channel_request(self, kind, chanid):
+                return paramiko.OPEN_SUCCEEDED
+
+            def check_channel_exec_request(self, channel, command):
+                threading.Thread(target=lambda: (channel.sendall(b"echo:" + command), channel.send_exit_status(0),
+                                                 channel.close()), daemon=True).start()
+                return True
+
+        a, b = socket.socketpair()
+        server = paramiko.Transport(a)
+        if server_kex:
+            server.get_security_options().kex = server_kex
+        server.add_server_key(paramiko.ECDSAKey.generate())
+        server.start_server(event=threading.Event(), server=Srv())  # with an event: does not block
+        client = paramiko.Transport(b)
+        try:
+            client.start_client(timeout=15)
+            client.auth_none("u")
+            ch = client.open_session()
+            ch.exec_command("hi")
+            out = ch.makefile().read()
+            return getattr(client, "pq_kex", "classic"), getattr(server, "pq_kex", "classic"), out
+        finally:
+            client.close()
+            server.close()
+
+    def test_post_quantum_exchange_is_preferred_and_works(self) -> None:
+        self.assertEqual(self.paramiko.Transport._preferred_kex[0], "mlkem768x25519-sha256")
+        self.assertEqual(self._session(), ("mlkem768x25519-sha256", "mlkem768x25519-sha256", b"echo:hi"))
+
+    def test_server_without_it_still_gets_curve25519(self) -> None:
+        self.assertEqual(self._session(("curve25519-sha256@libssh.org",)), ("classic", "classic", b"echo:hi"))
+
+    def test_sync_tool_and_helper_turn_it_on(self) -> None:
+        src = (ROOT / "tools" / "fortress_sync.py").read_text(encoding="utf-8")
+        body = src[src.index("def open_ssh"):src.index("def build_remote_command")]
+        self.assertLess(body.index("enable_pq_ssh()"), body.index("paramiko.Transport("))
 
 
 class HostKeyVerificationTests(unittest.TestCase):
@@ -684,6 +770,17 @@ class AdGuardAdminTests(unittest.TestCase):
         self.assertNotIn("users: []", tmpl)
         self.assertIn('name: "__ADMIN_USER__"', tmpl)
         self.assertIn('password: "__ADMIN_BCRYPT__"', tmpl)
+
+    def test_tls_1_2_offers_only_forward_secret_aead_ciphers(self) -> None:
+        import yaml
+
+        tmpl = (ROOT / "server" / "AdGuardHome.template.yaml").read_text(encoding="utf-8")
+        tls = yaml.safe_load(re.sub(r"__[A-Z0-9_]+__", "x", tmpl))["tls"]
+        ciphers = tls["override_tls_ciphers"]
+        self.assertTrue(ciphers)
+        for c in ciphers:
+            self.assertRegex(c, r"^TLS_ECDHE_(ECDSA|RSA)_WITH_(AES_(128|256)_GCM_SHA(256|384)|CHACHA20_POLY1305_SHA256)$")
+        self.assertIn("TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256", ciphers, "the ECDSA certificate needs an ECDSA suite")
 
     def test_rendered_hash_verifies_and_is_cost_12(self) -> None:
         import bcrypt

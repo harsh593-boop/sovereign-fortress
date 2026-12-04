@@ -14,7 +14,7 @@ Checks:
      - Unauthenticated decoy response on /
      - Authenticated /sub/<token> endpoints (singbox full, singbox traffic, nekobox, wg, dns)
      - F3 Fortress DNS (when the server has dns_domain): DoT/DoQ 853 and DoH 8445/443/HTTP3 answer
-       only a registered ClientID; TLS 1.2+ with forward secrecy; login page; VLESS through
+       only a registered ClientID; TLS 1.2+ with forward secrecy and AEAD only; login page; VLESS through
        the 443 router; plain UDP 53 closed (run that one with the VPN off)
      - Raw port handshakes on TCP (443, 8443, 8080, 10443, and 8445 with F3)
   2. Client Live Egress & Leak Suite (--phase client --mode full|traffic|off):
@@ -612,6 +612,8 @@ def verify_public_dns(p: dict) -> list[str]:
         check(f"TLS 1.1 refused on {port}", tls_refused(ip, port, d, ssl.TLSVersion.TLSv1_1, "ALL:@SECLEVEL=0"))
         check(f"TLS 1.2 without forward secrecy refused on {port}",
               tls_refused(ip, port, d, ssl.TLSVersion.TLSv1_2, "AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA"))
+        check(f"TLS 1.2 CBC ciphers refused on {port} (AES-GCM / ChaCha20 only)",
+              tls_refused(ip, port, d, ssl.TLSVersion.TLSv1_2, "ECDHE-ECDSA-AES128-SHA:ECDHE-ECDSA-AES256-SHA:ECDHE-ECDSA-AES128-SHA256"))
     if ports and ports[0][0] == 8445:
         st = 0
         try:
