@@ -6,6 +6,7 @@ Sovereign Fortress is **source-available, not open source**. It is licensed unde
 - You may **use** the software for **noncommercial purposes only**: personal use, hobby, study, research, or use by a charity, school, public research or government institution.
 - You may **not** distribute, share or publish it, change it, or build other works on it.
 - **Commercial or corporate use, hosting it for others, redistribution and modified versions all need the copyright holder's prior written permission.** Ask the owner of this repository. All rights not expressly granted are reserved.
+- Do not remove or change the copyright lines, licence headers or [NOTICE](NOTICE). Forking on GitHub is possible only because GitHub's terms require it for public repositories, and it gives no other rights. Copies that break the licence may be taken down (for example through GitHub's DMCA process) — see [NOTICE](NOTICE).
 
 ## No warranty, no liability
 - The software is provided **"as is", without warranty of any kind**, express or implied, including fitness for a particular purpose, security, privacy, anonymity or availability.
