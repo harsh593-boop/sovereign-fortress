@@ -80,6 +80,12 @@ DEFAULT_DEVICES = ("pc", "phone")
 REALITY_TARGETS = ("external", "self")
 ADMIN_ACCESS = ("public", "vpn-only")
 WG_SUBNET = "10.8.0.0/24"
+# IPv6 inside the tunnels (setting ipv6 = auto): only while the server itself has a public IPv6
+# address and route. WireGuard peers get a private address here (the one a client already uses
+# for its IPv6 route), translated to the server's own address on the way out, like IPv4.
+WG_SUBNET6 = "fdfe:dcba:9876:8::/64"
+WG_SERVER_IP6 = "fdfe:dcba:9876:8::1"
+IPV6_MODES = ("auto", "off")
 NGINX_REALITY_PORT = 4443   # VLESS-Reality moves behind the SNI router when DoH is on 443
 # nginx connects to AdGuard from this loopback address. It is NOT in allowed_clients, so DoH
 # arriving through port 443 must carry a ClientID like any other public request.
@@ -513,10 +519,54 @@ OWNERSHIP_PLAN: dict[str, tuple[str, str, int]] = {
 }
 
 
+def validate_ipv6_mode(value: str) -> str:
+    v = str(value or "auto").strip().lower()
+    if v not in IPV6_MODES:
+        raise SystemExit(f"ipv6 must be one of {', '.join(IPV6_MODES)}")
+    return v
+
+
+def detect_server_ipv6() -> str:
+    """This server's public IPv6 address: a global address on the interface of an IPv6 default
+    route. Empty when there is none (or `ip` is missing), and then everything stays IPv4.
+    FORTRESS_SERVER_IPV6 (tests) replaces the lookup."""
+    if "FORTRESS_SERVER_IPV6" in os.environ:
+        return os.environ["FORTRESS_SERVER_IPV6"]
+
+    def ip_json(*args: str) -> list:
+        res = subprocess.run(["ip", "-j", "-6", *args], capture_output=True, text=True, check=True, timeout=10)
+        return json.loads(res.stdout or "[]")
+
+    try:
+        devs = [r.get("dev") for r in ip_json("route", "show", "default") if r.get("dev")]
+        for dev in devs:
+            for link in ip_json("addr", "show", "dev", dev, "scope", "global"):
+                for a in link.get("addr_info", []):
+                    ip = ipaddress.IPv6Address(a.get("local", "::"))
+                    if ip.is_global and not a.get("tentative") and not a.get("dadfailed") and not a.get("deprecated"):
+                        return str(ip)
+    except (OSError, subprocess.CalledProcessError, ValueError, json.JSONDecodeError):
+        pass
+    return ""
+
+
+def ipv6_active(sec: dict) -> bool:
+    """IPv6 through the tunnels: setting not off, and the server found its own IPv6 at render."""
+    return validate_ipv6_mode(sec.get("ipv6", "auto")) == "auto" and bool(sec.get("server_ipv6"))
+
+
+def wg_ipv6_for(ipv4: str) -> str:
+    """A WireGuard peer's private IPv6 address, derived from its IPv4 one (10.8.0.N -> ...:8::N,
+    the same address clients already carry for their IPv6 route)."""
+    return WG_SUBNET6.split("/")[0] + str(ipaddress.IPv4Address(ipv4)).rsplit(".", 1)[1]
+
+
 def client_params(sec: dict, device: str = "") -> dict:
     """One device's client parameters (P8; default: 'pc' or the first device). Other devices'
     ClientIDs are left out, so one device's page never shows another's."""
     p = {k: sec.get(k, "") for k in CLIENT_KEYS}
+    p["ipv6"] = ipv6_active(sec)   # clients route IPv6 through the tunnel instead of refusing it
+    p["server_ipv6"] = sec.get("server_ipv6", "") if p["ipv6"] else ""   # the expected IPv6 exit (checks)
     p["doh_on_443"] = doh_on_443_active(sec)
     p["admin_access"] = sec.get("admin_access", "public")
     # F6: the backup route reaches clients only while it is on (empty = no such profile).
@@ -1056,6 +1106,9 @@ def render_configs(sec: dict) -> None:
     captured = capture_adguard_user(RAM_DIR / AGH_RUNNING)
     if captured is not None:
         sec["adguard_user"] = captured
+    # IPv6 is a fact of the host, looked up afresh on every render (deploy, unlock).
+    sec["server_ipv6"] = detect_server_ipv6() if validate_ipv6_mode(sec.get("ipv6", "auto")) == "auto" else ""
+    v6 = ipv6_active(sec)
     # S10: the master copy of every secret is root-only; services get rendered subsets.
     _write_placed(RAM_DIR / SECRETS_FILE, json.dumps(sec, indent=2))
 
@@ -1077,6 +1130,17 @@ def render_configs(sec: dict) -> None:
     for k, v in replacements.items():
         sb_tmpl = sb_tmpl.replace(k, v)
     sb_cfg = json.loads(sb_tmpl)
+    if v6:
+        # Sites reached over IPv6 too. Own address: the same rules as the IPv4 one (S11), and the
+        # server's own /64 (Oracle's network around it) is never a tunnel destination.
+        own6 = sec["server_ipv6"]
+        sb_cfg["dns"]["strategy"] = "prefer_ipv4"
+        for rule in sb_cfg["route"]["rules"]:
+            cidrs = rule.get("ip_cidr") or []
+            if f"{sec['server_ipv4']}/32" in cidrs:
+                cidrs.append(f"{own6}/128")
+                if rule.get("action") == "reject":
+                    cidrs.append(str(ipaddress.IPv6Network(f"{own6}/64", strict=False)))
     users = vpn_users(sec)
     if users:  # P8: one user per device (and its -traffic twin) on every inbound
         for inbound in sb_cfg["inbounds"]:
@@ -1137,6 +1201,8 @@ def render_configs(sec: dict) -> None:
         "__AGH_TLS_DIR__": agh["tls_dir"],
         "__ADMIN_USER__": sec["adguard_admin_user"],
         "__ADMIN_BCRYPT__": sec["adguard_admin_bcrypt"],
+        # IPv6 addresses (AAAA) only while the tunnels carry IPv6.
+        "__AAAA_DISABLED__": "false" if v6 else "true",
     }.items():
         agh_tmpl = agh_tmpl.replace(k, v)
     # Privacy: load_balance sends each lookup to ONE upstream, so no single DNS service sees all
@@ -1171,7 +1237,8 @@ def render_configs(sec: dict) -> None:
         _write_placed(RAM_DIR / NGINX_CONF, nginx)
 
     # 3. wg0.conf
-    lines = ["[Interface]", f"PrivateKey = {sec['wg_server_private_key']}", f"Address = {WG_SERVER_IP}/24",
+    address = f"{WG_SERVER_IP}/24" + (f", {WG_SERVER_IP6}/64" if v6 else "")
+    lines = ["[Interface]", f"PrivateKey = {sec['wg_server_private_key']}", f"Address = {address}",
              "ListenPort = 51820", "MTU = 1380", ""]
     peers = [(n, lg["wg_public_key"], lg["wg_ip"], lg.get("wg_psk", ""))
              for n, lg in sorted((sec.get("device_logins") or {}).items())]
@@ -1179,7 +1246,7 @@ def render_configs(sec: dict) -> None:
         peers = [("shared", sec["wg_client_public_key"], "10.8.0.2", "")]
     for name, pub, ip, psk in peers:  # P8: one peer per device, so devices can use WireGuard at once
         lines += [f"# {name}", "[Peer]", f"PublicKey = {pub}", *([f"PresharedKey = {psk}"] if psk else []),
-                  f"AllowedIPs = {ip}/32", ""]
+                  f"AllowedIPs = {ip}/32" + (f", {wg_ipv6_for(ip)}/128" if v6 else ""), ""]
     _write_placed(RAM_DIR / "wg" / "wg0.conf", "\n".join(lines))
 
     # 4. portal.json: client-side parameters only (S10), per device (P8)
@@ -1333,6 +1400,8 @@ def _feature_settings(args: argparse.Namespace) -> dict:
         out["dns_provider"] = validate_dns_provider(args.dns_provider)
     if getattr(args, "dns_resolver", ""):
         out["dns_resolver"] = validate_dns_resolver(args.dns_resolver)
+    if getattr(args, "ipv6", ""):
+        out["ipv6"] = validate_ipv6_mode(args.ipv6)
     if getattr(args, "cdn_host", ""):  # F6; "off" switches the backup route off again
         out["cdn_host"] = "" if args.cdn_host == "off" else validate_cdn_host(args.cdn_host, {"domain": args.domain})
     validate_feature_settings(out)
@@ -1566,6 +1635,7 @@ def cmd_features(args: argparse.Namespace) -> None:
     print(f"dns_recursive={int(validate_dns_resolver(sec.get('dns_resolver', 'spread')) == 'recursive')}")
     print(f"cdn={int(cdn_active(sec))}")         # F6 backup route
     print(f"nginx={int(nginx_wanted(sec))}")     # the SNI router owns TCP 443 (F3 and/or F6)
+    print(f"ipv6={int(ipv6_active(sec))}")       # IPv6 through the tunnels (forwarding, NAT for WireGuard)
 
 
 def _print_device(sec: dict, name: str) -> None:
@@ -1681,6 +1751,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help="lego DNS provider for the certificates (P5; default duckdns)")
         p.add_argument("--dns-resolver", dest="dns_resolver", default="", choices=["", *DNS_RESOLVERS],
                        help="spread = each lookup to one of the upstreams (default); recursive = own Unbound")
+        p.add_argument("--ipv6", default="", choices=["", *IPV6_MODES],
+                       help="auto (default): IPv6 through the tunnels when this server has an IPv6 address; off")
         p.add_argument("--acme-email", dest="acme_email", default="",
                        help="Let's Encrypt contact (P14); empty keeps the stored one, 'none' registers without one")
         p.add_argument("--cdn-host", dest="cdn_host", default="",

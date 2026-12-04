@@ -40,6 +40,8 @@
 #   FORTRESS_CDN_HOST          F6 backup route for a blocked server address: the CDN name clients
 #                              dial (a CloudFront distribution's <id>.cloudfront.net, see README);
 #                              empty keeps the stored one, off disables
+#   FORTRESS_IPV6              auto (default): IPv6 sites through every tunnel when this VPS has a
+#                              public IPv6 address | off (empty = keep)
 #   FORTRESS_SKIP_REALITY_CHECK=1
 set -euo pipefail
 
@@ -136,7 +138,7 @@ SETTING_ARGS=(--domain "$DOMAIN" --ipv4 "$SERVER_IPV4" --sni "$REALITY_SNI" --ne
               --admin-access "${FORTRESS_ADMIN_ACCESS:-}" --reality-target "${FORTRESS_REALITY_TARGET:-}"
               --dnscrypt "${FORTRESS_DNSCRYPT:-}" --devices "${FORTRESS_DEVICES:-}"
               --duckdns-follow-ip "${FORTRESS_DUCKDNS_FOLLOW_IP:-}" --dns-provider "$DNS_PROVIDER"
-              --dns-resolver "${FORTRESS_DNS_RESOLVER:-}"
+              --dns-resolver "${FORTRESS_DNS_RESOLVER:-}" --ipv6 "${FORTRESS_IPV6:-}"
               --acme-email "${FORTRESS_ACME_EMAIL:-}" --cdn-host "${FORTRESS_CDN_HOST:-}" "${APPLY_FLAG[@]}")
 
 # B3: on an existing deployment, prove the passphrase opens the vault and the settings match
@@ -239,6 +241,7 @@ feature doh_on_443 && DOH_443=1
 feature nginx && NGINX_WANTED=1
 feature cdn && CDN_ON=1
 feature dns_recursive && UNBOUND_WANTED=1
+IPV6_ON=0; feature ipv6 && IPV6_ON=1
 UNBOUND_CONF="${RAM_DIR}/unbound/unbound.conf"
 NGINX_CONF="${RAM_DIR}/nginx/nginx.conf"
 NGINX_PID_ARG="pid /run/fortress-nginx/nginx.pid;"
@@ -689,7 +692,7 @@ EOF
 
 echo "[7/7] Configuring firewall and starting all Sovereign Fortress services..."
 # B13: own chains, applied before any service starts listening.
-FORTRESS_DNS_VIP="$DNS_VIP" FORTRESS_PUBLIC_DNS="$PUBLIC_DNS" FORTRESS_PUBLIC_DOH="$PUBLIC_DOH" \
+FORTRESS_DNS_VIP="$DNS_VIP" FORTRESS_PUBLIC_DNS="$PUBLIC_DNS" FORTRESS_PUBLIC_DOH="$PUBLIC_DOH" FORTRESS_IPV6="$IPV6_ON" \
   "${APP_DIR}/configure-firewall.sh"
 systemctl daemon-reload
 systemctl enable fortress-dns-vip.service

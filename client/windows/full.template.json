@@ -31,7 +31,7 @@
       }
     ],
     "final": "fortress",
-    "strategy": "ipv4_only"
+    "strategy": "__DNS_STRATEGY__"
   },
   "inbounds": [
     {
@@ -219,23 +219,7 @@
       }
     ],
     "rules": [
-      {
-        "type": "logical",
-        "mode": "and",
-        "rules": [
-          {
-            "ip_version": 6
-          },
-          {
-            "port": [
-              53,
-              853
-            ],
-            "invert": true
-          }
-        ],
-        "action": "reject"
-      },
+      "__IPV6_REFUSE_RULE__",
       {
         "port": [
           443
@@ -287,10 +271,7 @@
         ],
         "action": "reject"
       },
-      {
-        "ip_version": 6,
-        "action": "reject"
-      },
+      "__IPV6_REJECT_RULE__",
       {
         "ip_is_private": true,
         "outbound": "direct"

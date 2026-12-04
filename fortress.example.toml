@@ -79,6 +79,17 @@ duckdns_follow_ip = true
 # the vault. You keep the A records yourself: both names, and *.<dns name> for DoT ClientIDs.
 dns_provider = "duckdns"
 
+# IPv6 inside the tunnels:
+#   "auto" (default) once the VPS has its own public IPv6 address (at Oracle: an IPv6 range on
+#          the VCN and subnet, an IPv6 route and security rules, an address on the instance),
+#          IPv6 sites work through every protocol, WireGuard included, and leave from that
+#          address. Without one, every profile refuses IPv6 at once, so apps use IPv4 and
+#          nothing goes around the tunnel.
+#   "off"  IPv4 only, even when the VPS has IPv6.
+# Clients still reach the server over IPv4. deploy.sh reads FORTRESS_IPV6; unset keeps the
+# stored choice. Re-sync every client afterwards.
+ipv6 = "auto"
+
 # ---- Fortress DNS on its own name, usable with or without the VPN --------------------
 # A name for AdGuard: DoH (HTTP/2 and HTTP/3), DoT and DoQ for registered devices, plus the
 # AdGuard login page. Either one label under the main name, e.g. "dns.example.duckdns.org"

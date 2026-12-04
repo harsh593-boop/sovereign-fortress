@@ -33,6 +33,8 @@ import time
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+# The test host's own IPv6 must not decide what is rendered: no IPv6 unless a test says so.
+os.environ.setdefault("FORTRESS_SERVER_IPV6", "")
 
 
 def _load_mod(name: str, path: pathlib.Path):
@@ -598,6 +600,7 @@ class CredentialHandlingTests(unittest.TestCase):
                                   "dns_vip": "10.255.255.53", "unlock_mode": "manual", "acme_email": "",
                                   "duckdns_follow_ip": True,   # B11
                                   "dns_provider": "duckdns",   # P5
+                                  "ipv6": "auto",   # IPv6 in the tunnels once the VPS has it
                                   # F3: public DNS off until a second name is set
                                   "dns_domain": "", "doh_on_443": True, "admin_access": "public",
                                   "reality_target": "external", "dnscrypt_enabled": False,
@@ -899,7 +902,7 @@ class PerServiceIsolationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             vault, ram, sec = self._render(td, "fortress_vault_s10a")
             portal = json.loads((ram / "portal.json").read_text(encoding="utf-8"))
-            self.assertEqual(set(portal) - {"device", "traffic_login", "device_params"}, set(vault.CLIENT_KEYS))  # P8
+            self.assertEqual(set(portal) - {"device", "traffic_login", "device_params"}, {*vault.CLIENT_KEYS, "ipv6", "server_ipv6"})  # P8
             for k in self.SERVER_ONLY:
                 self.assertNotIn(k, portal)
             master = json.loads((ram / "secrets.json").read_text(encoding="utf-8"))
@@ -944,7 +947,8 @@ class PerServiceIsolationTests(unittest.TestCase):
             self.assertEqual(vault._load_runtime_secrets(), legacy)
             vault.render_configs(vault._load_runtime_secrets())
             self.assertNotIn("reality_private_key", json.loads((ram / "portal.json").read_text(encoding="utf-8")))
-            self.assertEqual(vault._load_runtime_secrets(), legacy)
+            # The render adds only the host fact server_ipv6 (none on this test host).
+            self.assertEqual(vault._load_runtime_secrets(), {**legacy, "server_ipv6": ""})
 
     def test_restore_ignores_paths_outside_tls_and_lego(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1120,6 +1124,157 @@ class Ipv6RefusedAtOnceTests(unittest.TestCase):
             for m in ("full", "traffic"):
                 txt = (pathlib.Path(td) / f"{m}.json").read_text(encoding="utf-8").replace('"__DNS_PROCESSES__"', '"x.exe"')
                 self._check(json.loads(re.sub(r',\s*"__DNS_SERVER_ROUTES__"', "", txt)), f"windows {m}")
+
+
+class Ipv6ThroughTunnelTests(unittest.TestCase):
+    """IPv6 inside every tunnel, only while the server has its own IPv6 address (ipv6 = auto):
+    the server routes it (WireGuard peers get private addresses, translated on the way out), the
+    profiles stop refusing it, and everything stays IPv4-only without it or with ipv6 = off."""
+
+    V6 = "2001:db8:1:2::5"   # documentation address
+
+    def _render(self, name: str, v6: str, extra: dict | None = None):
+        old = os.environ.get("FORTRESS_SERVER_IPV6")
+        os.environ["FORTRESS_SERVER_IPV6"] = v6
+        try:
+            td = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, td, True)
+            vault, ram, cfg = _render_server(td, name, {**MOCK_PARAMS, **(extra or {})})
+            sec = json.loads((ram / "secrets.json").read_text(encoding="utf-8"))
+            return vault, ram, cfg, sec
+        finally:
+            os.environ["FORTRESS_SERVER_IPV6"] = old if old is not None else ""
+
+    def test_server_with_ipv6(self) -> None:
+        vault, ram, cfg, sec = self._render("fortress_vault_v6a", self.V6)
+        self.assertTrue(vault.ipv6_active(sec))
+        self.assertEqual(cfg["dns"]["strategy"], "prefer_ipv4")
+        rules = cfg["route"]["rules"]
+        for r in (r for r in rules if r.get("override_address") == "127.0.0.1"):
+            self.assertIn(f"{self.V6}/128", r["ip_cidr"], "own IPv6: portal/DNS ports via loopback, like IPv4")
+        reject = next(r for r in rules if r.get("action") == "reject" and "ip_cidr" in r)
+        self.assertIn(f"{self.V6}/128", reject["ip_cidr"])
+        self.assertIn("2001:db8:1:2::/64", reject["ip_cidr"], "the server's own network is never a destination")
+        wg = (ram / "wg" / "wg0.conf").read_text(encoding="utf-8")
+        self.assertIn("Address = 10.8.0.1/24, fdfe:dcba:9876:8::1/64", wg)
+        peers = re.findall(r"AllowedIPs = (\S+), (\S+)", wg)
+        self.assertTrue(peers)
+        for v4, v6 in peers:
+            self.assertEqual(v6, f"fdfe:dcba:9876:8::{v4.split('/')[0].rsplit('.', 1)[1]}/128")
+        agh = (ram / "adguard" / "AdGuardHome.yaml").read_text(encoding="utf-8")
+        self.assertRegex(agh, r"(?m)^\s+aaaa_disabled: false$")
+        cp = vault.client_params(sec)
+        self.assertIs(cp["ipv6"], True)
+        self.assertEqual(cp["server_ipv6"], self.V6)
+
+    def test_server_without_ipv6_or_switched_off(self) -> None:
+        for name, v6, extra in (("fortress_vault_v6b", "", None), ("fortress_vault_v6c", self.V6, {"ipv6": "off"})):
+            with self.subTest(v6=v6, extra=extra):
+                vault, ram, cfg, sec = self._render(name, v6, extra)
+                self.assertFalse(vault.ipv6_active(sec))
+                self.assertEqual(cfg["dns"]["strategy"], "ipv4_only")
+                self.assertNotIn(":", json.dumps([r.get("ip_cidr") for r in cfg["route"]["rules"]
+                                                  if r.get("override_address")]))
+                wg = (ram / "wg" / "wg0.conf").read_text(encoding="utf-8")
+                self.assertNotIn("fdfe", wg)
+                agh = (ram / "adguard" / "AdGuardHome.yaml").read_text(encoding="utf-8")
+                self.assertRegex(agh, r"(?m)^\s+aaaa_disabled: true$")
+                self.assertIs(vault.client_params(sec)["ipv6"], False)
+
+    def test_setting(self) -> None:
+        vault = _load_mod("fortress_vault_v6d", ROOT / "server" / "fortress-vault.py")
+        self.assertEqual(vault.validate_ipv6_mode(""), "auto")
+        with self.assertRaises(SystemExit):
+            vault.validate_ipv6_mode("on")
+        deploy = (ROOT / "server" / "deploy.sh").read_text(encoding="utf-8")
+        self.assertIn('--ipv6 "${FORTRESS_IPV6:-}"', deploy)
+        self.assertIn("IPV6_ON=0; feature ipv6 && IPV6_ON=1", deploy)
+        self.assertIn('FORTRESS_IPV6="$IPV6_ON"', deploy)
+
+    def _profile_ok(self, cfg: dict, v6: bool, label: str) -> None:
+        rules = cfg["route"]["rules"]
+        has_refuse = IPV6_REFUSED_AT_ONCE in rules
+        has_reject = {"ip_version": 6, "action": "reject"} in rules
+        self.assertEqual((has_refuse, has_reject), (not v6, not v6), label)
+        self.assertEqual(cfg["dns"]["strategy"], "prefer_ipv4" if v6 else "ipv4_only", label)
+        self.assertIn("::/1", cfg["inbounds"][0]["route_address"], f"{label}: IPv6 always enters the tunnel")
+        self.assertEqual(cfg["route"]["final"], "proxy", label)
+
+    def test_profiles(self) -> None:
+        portal = _load_mod("fortress_portal_v6t", ROOT / "server" / "fortress-portal.py")
+        sync = _load_mod("fortress_sync_v6t", ROOT / "tools" / "fortress_sync.py")
+        for v6 in (False, True):
+            p = {**MOCK_PARAMS, "ipv6": v6}
+            for m in ("full", "traffic"):
+                self._profile_ok(portal.build_singbox_client_config(p, m), v6, f"portal {m} ipv6={v6}")
+            with tempfile.TemporaryDirectory() as td:
+                sync.render_configs_local(p, pathlib.Path(td))
+                for m in ("full", "traffic"):
+                    txt = (pathlib.Path(td) / f"{m}.json").read_text(encoding="utf-8")
+                    self.assertNotIn("__IPV6_", txt)
+                    self.assertNotIn("__DNS_STRATEGY__", txt)
+                    cfg = json.loads(re.sub(r',\s*"__DNS_SERVER_ROUTES__"', "", txt.replace('"__DNS_PROCESSES__"', '"x.exe"')))
+                    self._profile_ok(cfg, v6, f"windows {m} ipv6={v6}")
+
+    def test_wireguard(self) -> None:
+        portal = _load_mod("fortress_portal_v6w", ROOT / "server" / "fortress-portal.py")
+        sync = _load_mod("fortress_sync_v6w", ROOT / "tools" / "fortress_sync.py")
+        ip = MOCK_PARAMS["wg_client_ip"].split("/")[0]
+        mine = f"fdfe:dcba:9876:8::{ip.rsplit('.', 1)[1]}"
+        for v6 in (False, True):
+            p = {**MOCK_PARAMS, "ipv6": v6}
+            for label, ep in (("portal", portal.wireguard_endpoint(p)), ("windows", sync.wireguard_endpoint(p, "wg"))):
+                self.assertEqual(f"{mine}/128" in ep["address"], v6, label)
+                self.assertEqual("::/0" in ep["peers"][0]["allowed_ips"], v6, label)
+            conf = portal.build_wireguard_conf(p)
+            # The app file always takes IPv6 into the tunnel (no leak around it), with this address.
+            self.assertIn(f"Address = {MOCK_PARAMS['wg_client_ip']}, {mine}/128", conf)
+            self.assertIn(", ::/0", conf)
+
+    def test_singbox_accepts_every_ipv6_profile(self) -> None:
+        sb = _find_singbox()
+        if not sb:
+            _skip_unless_ci(self, "sing-box binary not found locally for schema check")
+        portal = _load_mod("fortress_portal_v6s", ROOT / "server" / "fortress-portal.py")
+        sync = _load_mod("fortress_sync_v6s", ROOT / "tools" / "fortress_sync.py")
+        _, ram, _, _ = self._render("fortress_vault_v6s", self.V6)
+        td = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, td, True)
+        files = {"server": ram / "sing-box.json"}
+        p = {**CDN_PARAMS, "ipv6": True}
+        for mode in ("full", "traffic"):
+            for choice in ("auto", "wg"):
+                f = td / f"portal-{mode}-{choice}.json"
+                f.write_text(json.dumps(portal.build_singbox_client_config(p, mode, "direct", choice)), encoding="utf-8")
+                files[f.stem] = f
+        for choice in ("auto", "wg", "wg-tcp"):
+            out = td / f"win-{choice}"
+            sync.render_configs_local(p, out, protocol=choice)
+            for mode in ("full", "traffic"):
+                f = out / f"{mode}.json"
+                f.write_text(re.sub(r',\s*"__DNS_SERVER_ROUTES__"', "", f.read_text(encoding="utf-8")
+                                    .replace('"__DNS_PROCESSES__"', '"x.exe"')), encoding="utf-8")
+                files[f"win-{mode}-{choice}"] = f
+        for label, f in files.items():
+            res = subprocess.run([sb, "check", "-c", str(f)], capture_output=True, text=True, timeout=60)
+            self.assertEqual(res.returncode, 0, f"{label}: {res.stderr}")
+
+    def test_firewall(self) -> None:
+        fw = (ROOT / "server" / "configure-firewall.sh").read_text(encoding="utf-8")
+        body = fw[fw.index('if [[ "$IPV6" == "1" ]]; then\n  ip6tables'):]
+        body = body[:body.index("\nfi\n")]
+        self.assertIn('-s "$WG6" -d fc00::/7,fe80::/10,ff00::/8,::ffff:0:0/96,64:ff9b::/96 -j REJECT', body)
+        self.assertIn('-s "$WG6" -d "$OWN6_NET" -j REJECT', body)
+        self.assertLess(body.index("-j REJECT"), body.index('-s "$WG6" -j ACCEPT'), "refusals before the accept")
+        self.assertIn('ip6tables -t nat -A FORTRESS-NAT6 -s "$WG6" -o "$WAN_IF" -j MASQUERADE', body)
+        self.assertIn('WG6="fdfe:dcba:9876:8::/64"', fw)
+        vault = _load_mod("fortress_vault_v6f", ROOT / "server" / "fortress-vault.py")
+        self.assertEqual(vault.WG_SUBNET6, "fdfe:dcba:9876:8::/64")
+        # Inbound IPv6 stays closed except SSH and ICMPv6: the VPN is reached over IPv4 only.
+        in6 = fw[fw.index("own_chain ip6tables filter FORTRESS-IN6 INPUT"):fw.index("ip6tables -A FORTRESS-IN6 -j RETURN")]
+        self.assertEqual(re.findall(r"--dport (\d+)", in6), ["546", "22"])
+        self.assertIn("net.ipv6.conf.all.forwarding = 1", fw)
+        self.assertIn('echo "net.ipv6.conf.${WAN_IF}.accept_ra = 2"', fw)
 
 
 class OwnServerDirectTests(unittest.TestCase):
@@ -2407,7 +2562,7 @@ class PublicDnsStateTests(_VaultStateCase):
             self.vault.cmd_features(self.vault.build_parser().parse_args(["features"]))
         self.assertEqual(buf.getvalue().split(), ["public_dns=1", "public_doh=1", "doh_on_443=1",
                                                   "dns_domain=example-dns.duckdns.org", "dns_recursive=0",
-                                                  "cdn=0", "nginx=1"])
+                                                  "cdn=0", "nginx=1", "ipv6=0"])
 
 
 class PublicDnsDeployTests(unittest.TestCase):
@@ -4749,10 +4904,10 @@ class WireGuardChoiceTests(unittest.TestCase):
         sync = _load_mod("fortress_sync_wg5", ROOT / "tools" / "fortress_sync.py")
         base = {k: MOCK_PARAMS[k] for k in ("server_ipv4", "wg_client_private_key", "wg_server_public_key", "wg_client_ip")}
         pre = "function Get-LoopbackInterfaceName { 'Loopback Pseudo-Interface 1' }"
-        for params in (base, {**base, "wg_preshared_key": "F" * 43 + "="}):
+        for params in (base, {**base, "wg_preshared_key": "F" * 43 + "="}, {**base, "ipv6": True}):
             p = json.dumps(params)
             for tag in ("wg", "wg-tcp", "x"):
-                with self.subTest(tag=tag, psk="wg_preshared_key" in params):
+                with self.subTest(tag=tag, psk="wg_preshared_key" in params, ipv6="ipv6" in params):
                     res = _run_ps_functions(self.PS1, ["Format-WgEndpoint", "Test-WgParams"],
                                             f"Format-WgEndpoint (ConvertFrom-Json '{p}') '{tag}'", pre)
                     self.assertEqual(res.returncode, 0, res.stderr)
@@ -4925,10 +5080,10 @@ class CdnFallbackStateTests(_VaultStateCase):
         self.init()
         self.assertEqual(self.secrets().get("cdn_host", ""), "")
         path = self.secrets()["cdn_path"]
-        self.assertEqual(self.features()[-2:], ["cdn=0", "nginx=0"])
+        self.assertEqual(self.features()[-3:-1], ["cdn=0", "nginx=0"])
         self.init("--cdn-host", CDN_HOST)   # no --apply-settings: nothing that works stops working
         self.assertEqual((self.secrets()["cdn_host"], self.secrets()["cdn_path"]), (CDN_HOST, path))
-        self.assertEqual(self.features()[-2:], ["cdn=1", "nginx=1"])
+        self.assertEqual(self.features()[-3:-1], ["cdn=1", "nginx=1"])
         self.assertIn("example.duckdns.org 127.0.0.1:4444;", (self.ram / "nginx" / "nginx.conf").read_text(encoding="utf-8"))
         self.init()   # a later deploy without the variable keeps it
         self.assertEqual(self.secrets()["cdn_host"], CDN_HOST)
@@ -4937,7 +5092,7 @@ class CdnFallbackStateTests(_VaultStateCase):
         self.init("--cdn-host", "off")
         self.assertEqual(self.secrets()["cdn_host"], "")
         self.assertFalse((self.ram / "nginx" / "nginx.conf").exists())
-        self.assertEqual(self.features()[-2:], ["cdn=0", "nginx=0"])
+        self.assertEqual(self.features()[-3:-1], ["cdn=0", "nginx=0"])
 
     def test_bad_hosts_stop_before_any_change(self) -> None:
         self.init()

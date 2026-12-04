@@ -12,6 +12,7 @@
 #   FORTRESS_DNS_VIP=10.255.255.53  DNS address of every tunnel (F1)
 #   FORTRESS_PUBLIC_DNS=1           DoT (TCP 853) and DoQ (UDP 853) on the VPS address (F3)
 #   FORTRESS_PUBLIC_DOH=1           AdGuard HTTPS: DoH over HTTP/2 + HTTP/3, login page (8445)
+#   FORTRESS_IPV6=1                 IPv6 through WireGuard: forwarding + translation (NAT)
 #   FORTRESS_FW_NO_SAVE=1           do not persist (tests)
 # Plain DNS (53) and AdGuard's plain HTTP port (3001) are never opened.
 set -euo pipefail
@@ -29,6 +30,16 @@ if [[ ! "$DNS_VIP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
 fi
 PUBLIC_DNS="${FORTRESS_PUBLIC_DNS:-0}"
 PUBLIC_DOH="${FORTRESS_PUBLIC_DOH:-0}"
+IPV6="${FORTRESS_IPV6:-0}"
+WG6="fdfe:dcba:9876:8::/64"   # WireGuard peers' IPv6 (fortress-vault.py WG_SUBNET6)
+# This server's own IPv6 /64 (other hosts in its cloud network): never a WireGuard destination.
+OWN6_NET=""
+if [[ "$IPV6" == "1" ]]; then
+  OWN6_NET="$(ip -6 -o addr show dev "$WAN_IF" scope global 2>/dev/null | awk '{print $4}' | sed -n 1p)"
+  if [[ -n "$OWN6_NET" ]]; then
+    OWN6_NET="$(python3 -c 'import ipaddress,sys; print(ipaddress.ip_interface(sys.argv[1].split("/")[0] + "/64").network)' "$OWN6_NET")"
+  fi
+fi
 # TCP 443 also carries the F6 backup route (the CDN relay arrives there through the SNI router),
 # so it needs no port of its own.
 TCP_PORTS=(443 8443 8080 10443)            # VLESS-Reality / SNI router, portal, wstunnel, SS2022
@@ -112,7 +123,20 @@ ip6tables -A FORTRESS-IN6 -p ipv6-icmp -j ACCEPT
 ip6tables -A FORTRESS-IN6 -p udp --sport 547 --dport 546 -j ACCEPT
 ip6tables -A FORTRESS-IN6 -p tcp --dport 22 -j ACCEPT
 ip6tables -A FORTRESS-IN6 -j RETURN
+# IPv6 through WireGuard (FORTRESS_IPV6=1): peers' private IPv6 addresses reach the internet,
+# translated to this server's own address, like IPv4; never private, link-local or multicast
+# destinations, nor this server's own network.
 own_chain ip6tables filter FORTRESS-FWD6 FORWARD
+own_chain ip6tables nat FORTRESS-NAT6 POSTROUTING
+if [[ "$IPV6" == "1" ]]; then
+  ip6tables -A FORTRESS-FWD6 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+  ip6tables -A FORTRESS-FWD6 -i wg0 -o "$WAN_IF" -s "$WG6" -d fc00::/7,fe80::/10,ff00::/8,::ffff:0:0/96,64:ff9b::/96 -j REJECT
+  if [[ -n "$OWN6_NET" ]]; then
+    ip6tables -A FORTRESS-FWD6 -i wg0 -o "$WAN_IF" -s "$WG6" -d "$OWN6_NET" -j REJECT
+  fi
+  ip6tables -A FORTRESS-FWD6 -i wg0 -o "$WAN_IF" -s "$WG6" -j ACCEPT
+  ip6tables -t nat -A FORTRESS-NAT6 -s "$WG6" -o "$WAN_IF" -j MASQUERADE
+fi
 ip6tables -A FORTRESS-FWD6 -j RETURN
 if (( FIRST_RUN6 )); then
   migrate_builtin ip6tables filter INPUT FORTRESS-IN6
@@ -121,6 +145,25 @@ fi
 ip6tables -P INPUT DROP
 ip6tables -P FORWARD DROP
 ip6tables -P OUTPUT ACCEPT
+# Forwarding on, but this server keeps its own IPv6 route: where the kernel itself handles the
+# router's announcements (accept_ra 1), a forwarding host would ignore them, so it is told to
+# keep accepting them (2). systemd-networkd handles them itself (accept_ra 0) and needs nothing.
+SYSCTL6=/etc/sysctl.d/98-fortress-ipv6.conf
+if [[ "$IPV6" == "1" ]]; then
+  {
+    if [[ "$(cat "/proc/sys/net/ipv6/conf/${WAN_IF}/accept_ra" 2>/dev/null)" == "1" ]]; then
+      echo "net.ipv6.conf.${WAN_IF}.accept_ra = 2"
+    fi
+    echo "net.ipv6.conf.all.forwarding = 1"
+  } >"$SYSCTL6"
+  sysctl -q -p "$SYSCTL6" >/dev/null
+  echo "  IPv6 through WireGuard: ${WG6} -> ${WAN_IF} (forwarding on)"
+else
+  if [[ -f "$SYSCTL6" ]]; then
+    rm -f "$SYSCTL6"
+    sysctl -q -w net.ipv6.conf.all.forwarding=0 >/dev/null
+  fi
+fi
 
 echo "[3/3] Persisting firewall rules..."
 if [[ "${FORTRESS_FW_NO_SAVE:-0}" == "1" ]]; then

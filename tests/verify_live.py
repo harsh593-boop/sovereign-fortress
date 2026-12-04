@@ -22,7 +22,7 @@ Checks:
   2. Client Live Egress & Leak Suite (--phase client --mode full|traffic|off):
      - sing-box.exe process + fortress0 adapter + Windows Firewall state
      - Public IPv4 egress check
-     - IPv6 fail-closed anti-leak check
+     - IPv6: refused inside the tunnel, or (server with IPv6) leaving only from the server's IPv6
      - Raw UDP WebRTC STUN Binding Request leak test (stun.l.google.com:19302 & stun.cloudflare.com:3478)
      - Mode-specific DNS verification:
        * Mode A (full): AdGuard adblock sinkhole (0.0.0.0) + NextDNS NOT active
@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import ipaddress
 import json
 import os
 import pathlib
@@ -85,6 +86,46 @@ def stun_mapped_ipv4(stun_host: str, stun_port: int = 3478, timeout: float = 4.0
             return socket.inet_ntoa(val[4:8])
         pos += 4 + ((attr_len + 3) & ~3)
     raise RuntimeError("No IPv4 mapped address attribute in STUN response")
+
+
+def stun_mapped_ipv6(stun_ip6: str, stun_port: int = 3478, timeout: float = 4.0) -> str:
+    """The same STUN Binding Request over IPv6 UDP: the IPv6 address the far end sees (WebRTC)."""
+    tx_id = os.urandom(12)
+    magic = 0x2112A442
+    with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as s:
+        s.settimeout(timeout)
+        s.sendto(struct.pack("!HHI12s", 0x0001, 0, magic, tx_id), (stun_ip6, stun_port))
+        data, _ = s.recvfrom(1024)
+    if len(data) < 20 or data[8:20] != tx_id:
+        raise RuntimeError("bad STUN response")
+    pos, end = 20, min(len(data), 20 + struct.unpack("!H", data[2:4])[0])
+    while pos + 4 <= end:
+        attr_type, attr_len = struct.unpack("!HH", data[pos:pos + 4])
+        val = data[pos + 4:pos + 4 + attr_len]
+        if attr_type == 0x0020 and len(val) >= 20 and val[1] == 0x02:  # XOR-MAPPED-ADDRESS IPv6
+            key = struct.pack("!I", magic) + tx_id
+            return str(ipaddress.IPv6Address(bytes(a ^ b for a, b in zip(val[4:20], key))))
+        if attr_type == 0x0001 and len(val) >= 20 and val[1] == 0x02:  # MAPPED-ADDRESS IPv6
+            return str(ipaddress.IPv6Address(val[4:20]))
+        pos += 4 + ((attr_len + 3) & ~3)
+    raise RuntimeError("No IPv6 mapped address attribute in STUN response")
+
+
+def ipv6_trace(timeout: float = 6.0) -> str:
+    """The IPv6 address Cloudflare sees for a TLS connection to its IPv6 address ("" = no IPv6)."""
+    with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s6:
+        s6.settimeout(timeout)
+        s6.connect(("2606:4700:4700::1111", 443))
+        with _tls_context().wrap_socket(s6, server_hostname="cloudflare.com") as ts6:
+            ts6.sendall(b"GET /cdn-cgi/trace HTTP/1.1\r\nHost: cloudflare.com\r\nConnection: close\r\n\r\n")
+            body = b""
+            while b"\nip=" not in body or not body.split(b"\nip=", 1)[1].count(b"\n"):
+                chunk = ts6.recv(4096)
+                if not chunk:
+                    break
+                body += chunk
+    m = re.search(rb"\nip=([0-9a-fA-F:]+)\r?\n", body)
+    return m.group(1).decode() if m else ""
 
 
 def build_dns_query(qname: str, qtype: int = 1, qclass: int = 1) -> bytes:
@@ -985,22 +1026,37 @@ def verify_client_mode(p: dict, mode: str, baseline: dict | None = None) -> list
             except Exception as e:
                 print(f"  [WARN] STUN {stun_host}:{stun_port} probe note: {e}")
 
-        # 3. IPv6 leak check (must fail TLS/egress inside TUN rather than leaking native IPv6)
-        v6_leaked = False
+        # 3. IPv6. A server without IPv6: every IPv6 connection must fail inside the tunnel. A
+        # server with it: IPv6 must work and leave from the server's own IPv6 address only, for
+        # TCP (HTTPS) and UDP (STUN, as WebRTC uses it), never from this PC's own.
+        server_v6 = str(p.get("server_ipv6") or "") if p.get("ipv6") is True else ""
         try:
-            with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s6:
-                s6.settimeout(4)
-                s6.connect(("2606:4700:4700::1111", 443))
-                ctx = _tls_context()
-                with ctx.wrap_socket(s6, server_hostname="cloudflare.com") as ts6:
-                    ts6.sendall(b"GET /cdn-cgi/trace HTTP/1.1\r\nHost: cloudflare.com\r\nConnection: close\r\n\r\n")
-                    if b"ip=" in ts6.recv(1024):
-                        v6_leaked = True
+            seen6 = ipv6_trace()
         except Exception:
-            v6_leaked = False
-        print(f"  [{'PASS' if not v6_leaked else 'FAIL'}] IPv6 direct bypass check (blocked={not v6_leaked})")
-        if v6_leaked:
-            failures.append("IPv6 connectivity leaked outside tunnel!")
+            seen6 = ""
+        if not server_v6:
+            ok6 = not seen6
+            print(f"  [{'PASS' if ok6 else 'FAIL'}] IPv6 refused inside the tunnel (server has no IPv6): "
+                  f"{'blocked' if ok6 else 'got through as ' + seen6}")
+            if not ok6:
+                failures.append("IPv6 connectivity leaked outside tunnel!")
+        else:
+            ok6 = seen6 == server_v6
+            print(f"  [{'PASS' if ok6 else 'FAIL'}] IPv6 through the tunnel (HTTPS): leaves as "
+                  f"{'the server' if ok6 else (seen6 or 'nothing (no IPv6)')}")
+            if not ok6:
+                failures.append(f"IPv6 egress is {seen6 or 'missing'}, expected the server's IPv6")
+            try:
+                stun6 = socket.getaddrinfo("stun.l.google.com", 19302, socket.AF_INET6, socket.SOCK_DGRAM)[0][4][0]
+                mapped6 = stun_mapped_ipv6(stun6, 19302)
+                ok_s6 = mapped6 == server_v6
+                print(f"  [{'PASS' if ok_s6 else 'FAIL'}] IPv6 UDP STUN (WebRTC) mapped address: "
+                      f"{'the server' if ok_s6 else mapped6}")
+                if not ok_s6:
+                    failures.append(f"IPv6 WebRTC/UDP leak: STUN saw {mapped6}")
+            except Exception as e:
+                print(f"  [FAIL] IPv6 UDP STUN probe: {type(e).__name__}")
+                failures.append("IPv6 UDP STUN probe failed")
 
     # 4. Mode-specific DNS behavior
     import secrets

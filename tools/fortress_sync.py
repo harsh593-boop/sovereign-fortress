@@ -520,6 +520,20 @@ def effective_protocol(choice: str, params: dict) -> str:
 
 WG_KEY_RE = re.compile(r"[A-Za-z0-9+/]{43}=")
 LOOPBACK_IF = "Loopback Pseudo-Interface 1"   # fortress.ps1 asks Windows for the real name
+WG_V6_PREFIX = "fdfe:dcba:9876:8::"   # WireGuard peers' private IPv6 (server WG_SUBNET6)
+# A server without IPv6 (or ipv6 = off): IPv6 is refused at once, above the sniff rules, so apps
+# move on to IPv4 (fortress-portal.py IPV6_REFUSED_AT_ONCE). With it, IPv6 goes through the tunnel.
+IPV6_REFUSE_RULE = {"type": "logical", "mode": "and", "rules": [{"ip_version": 6}, {"port": [53, 853], "invert": True}],
+                    "action": "reject"}
+IPV6_REJECT_RULE = {"ip_version": 6, "action": "reject"}
+
+
+def expand_ipv6_placeholders(txt: str, params: dict) -> str:
+    """Same as fortress.ps1's Expand-Ipv6Rules."""
+    if params.get("ipv6") is True:
+        return re.sub(r',\s*"__IPV6_REJECT_RULE__"', "", re.sub(r'"__IPV6_REFUSE_RULE__",\s*', "", txt))
+    return txt.replace('"__IPV6_REFUSE_RULE__"', json.dumps(IPV6_REFUSE_RULE)).replace(
+        '"__IPV6_REJECT_RULE__"', json.dumps(IPV6_REJECT_RULE))
 
 
 def wireguard_endpoint(params: dict, tag: str, loopback_if: str = LOOPBACK_IF) -> dict | None:
@@ -533,9 +547,11 @@ def wireguard_endpoint(params: dict, tag: str, loopback_if: str = LOOPBACK_IF) -
             or not re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", ip):
         return None
     tcp = tag == "wg-tcp"
-    ep = {"type": "wireguard", "tag": tag, "mtu": 1380, "address": [f"{ip}/32"], "private_key": priv,
+    v6 = params.get("ipv6") is True   # the server carries IPv6: this peer's own private IPv6 too
+    address = [f"{ip}/32", *([f"{WG_V6_PREFIX}{ip.rsplit('.', 1)[1]}/128"] if v6 else [])]
+    ep = {"type": "wireguard", "tag": tag, "mtu": 1380, "address": address, "private_key": priv,
           "peers": [{"address": "127.0.0.1" if tcp else params["server_ipv4"], "port": 51820, "public_key": pub,
-                     "allowed_ips": ["0.0.0.0/0"], "persistent_keepalive_interval": 25}]}
+                     "allowed_ips": ["0.0.0.0/0", *(["::/0"] if v6 else [])], "persistent_keepalive_interval": 25}]}
     psk = str(params.get("wg_preshared_key") or "")
     if WG_KEY_RE.fullmatch(psk):
         ep["peers"][0]["pre_shared_key"] = psk   # post-quantum protection of the handshake
@@ -748,12 +764,14 @@ def render_configs_local(params: dict, out_dir: pathlib.Path, dns_path: str = "d
         txt = expand_list_placeholders(txt, doh)
         txt = expand_cdn_placeholders(txt, p)   # with the -traffic login's UUID in tunnel mode
         txt = expand_wg_placeholders(txt, p, protocol)
+        txt = expand_ipv6_placeholders(txt, p)
         (out_dir / f"{mode}.json").write_text(txt, encoding="utf-8")
 
 
 def _profile_replacements(params: dict, dns_outbound: str) -> dict:
     return {
         "__DNS_OUTBOUND__": dns_outbound,
+        "__DNS_STRATEGY__": "prefer_ipv4" if params.get("ipv6") is True else "ipv4_only",
         "__SERVER_IPV4__": params["server_ipv4"],
         "__DOMAIN__": params["domain"],
         "__REALITY_SNI__": params["reality_sni"],

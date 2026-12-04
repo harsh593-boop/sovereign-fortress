@@ -525,9 +525,14 @@ function Format-WgEndpoint($p, [string]$Tag) {
     if ($Tag -cnotin @('wg', 'wg-tcp') -or -not (Test-WgParams $p)) { return '' }
     $tcp = $Tag -eq 'wg-tcp'
     $peer = if ($tcp) { '127.0.0.1' } else { [string]$p.server_ipv4 }
-    $ep = '{"type": "wireguard", "tag": "' + $Tag + '", "mtu": 1380, "address": ["' + ([string]$p.wg_client_ip -split '/')[0] +
-          '/32"], "private_key": "' + $p.wg_client_private_key + '", "peers": [{"address": "' + $peer +
-          '", "port": 51820, "public_key": "' + $p.wg_server_public_key + '", "allowed_ips": ["0.0.0.0/0"], "persistent_keepalive_interval": 25'
+    $ip = ([string]$p.wg_client_ip -split '/')[0]
+    # A server with IPv6 gives this peer a private IPv6 address too, and carries IPv6 (::/0).
+    $v6 = $p.ipv6 -eq $true
+    $addr = '"' + $ip + '/32"' + $(if ($v6) { ', "fdfe:dcba:9876:8::' + ($ip -split '\.')[3] + '/128"' } else { '' })
+    $allowed = '"0.0.0.0/0"' + $(if ($v6) { ', "::/0"' } else { '' })
+    $ep = '{"type": "wireguard", "tag": "' + $Tag + '", "mtu": 1380, "address": [' + $addr +
+          '], "private_key": "' + $p.wg_client_private_key + '", "peers": [{"address": "' + $peer +
+          '", "port": 51820, "public_key": "' + $p.wg_server_public_key + '", "allowed_ips": [' + $allowed + '], "persistent_keepalive_interval": 25'
     # Post-quantum protection of the handshake (a server from before has no pre-shared key).
     if ([string]$p.wg_preshared_key -cmatch '^[A-Za-z0-9+/]{43}=$') { $ep += ', "pre_shared_key": "' + $p.wg_preshared_key + '"' }
     $ep += '}]'
@@ -584,6 +589,16 @@ function Get-LocalDnsServerRoutes([string]$ServerIp) {
     return @($out)
 }
 
+function Expand-Ipv6Rules([string]$Raw, [bool]$Ipv6) {
+    # Same as tools/fortress_sync.py's expand_ipv6_placeholders. Without server IPv6, IPv6 is
+    # refused at once (above the sniff rules) so apps move on to IPv4; with it, both rules go.
+    if ($Ipv6) {
+        return [regex]::Replace([regex]::Replace($Raw, '"__IPV6_REFUSE_RULE__",\s*', ''), ',\s*"__IPV6_REJECT_RULE__"', '')
+    }
+    return $Raw.Replace('"__IPV6_REFUSE_RULE__"', '{"type": "logical", "mode": "and", "rules": [{"ip_version": 6}, {"port": [53, 853], "invert": true}], "action": "reject"}').Replace(
+        '"__IPV6_REJECT_RULE__"', '{"ip_version": 6, "action": "reject"}')
+}
+
 function Resolve-Protocol([string]$Choice, [bool]$HasCdn, [bool]$HasWg = $true) {
     # F7: a choice the profile really has, else auto (sing-box refuses an unknown default).
     if ($Choice -cnotin $ProtocolChoices -or ($Choice -eq 'cdn-vmess' -and -not $HasCdn) -or
@@ -615,6 +630,8 @@ function Render-Config([string]$Mode, [string]$OutPath = $ActiveConfig, [bool]$S
     }
     $map = @{
         '__DNS_OUTBOUND__'        = $dnsOutbound
+        # IPv6 through the tunnel when the server has it; otherwise refused at once (IPv4 only).
+        '__DNS_STRATEGY__'        = $(if ($p.ipv6 -eq $true) { 'prefer_ipv4' } else { 'ipv4_only' })
         '__SERVER_IPV4__'         = $p.server_ipv4
         '__DOMAIN__'              = $p.domain
         '__REALITY_SNI__'         = $p.reality_sni
@@ -650,6 +667,7 @@ function Render-Config([string]$Mode, [string]$OutPath = $ActiveConfig, [bool]$S
     } else {
         $raw = [regex]::Replace($raw, ',\s*"__WG_MEMBER__"', '').Replace('"__WG_ENDPOINT__"', '')
     }
+    $raw = Expand-Ipv6Rules $raw ($p.ipv6 -eq $true)
     if ($Mode -eq 'traffic') {
         $extra = (Get-LocalDnsServerRoutes ([string]$p.server_ipv4) | ForEach-Object { ', "' + $_ + '"' }) -join ''
         $raw = [regex]::Replace($raw, ',\s*"__DNS_SERVER_ROUTES__"', $extra)

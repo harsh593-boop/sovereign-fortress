@@ -63,9 +63,10 @@ SNIFF_RULES = (
     {"port": [443], "action": "sniff", "timeout": "1s"},
     {"port": [443], "invert": True, "action": "sniff"},
 )
-# The server is IPv4-only, so every profile refuses IPv6 (the tunnel still takes the IPv6 routes,
-# so nothing leaks). Refused here, above the sniff rules, sing-box answers while the connection is
-# being set up (TCP reset, ICMP unreachable: its "pre-match"), and apps move on to IPv4 at once.
+# A server without IPv6 (or ipv6 = off): every profile refuses IPv6 (the tunnel still takes the
+# IPv6 routes, so nothing leaks). Refused here, above the sniff rules, sing-box answers while the
+# connection is being set up (TCP reset, ICMP unreachable: its "pre-match"), and apps move on to
+# IPv4 at once.
 # Below a sniff rule the connection is accepted first and then closed, which apps take as a broken
 # site: live in Traffic mode, Chrome's own DNS client got a page's IPv6 address and failed with
 # ERR_CONNECTION_CLOSED instead of using IPv4. DNS (53, 853) is left to the rules further down.
@@ -281,7 +282,7 @@ WG_KEY_RE = re.compile(r"[A-Za-z0-9+/]{43}=")
 def wireguard_endpoint(p: dict) -> dict | None:
     """WireGuard (UDP 51820) as a sing-box endpoint with this device's WireGuard key, or None
     without one. No keepalive: while another protocol is picked it sends nothing at all, so the
-    network never sees WireGuard unless it is really in use. IPv4 only, like the profiles."""
+    network never sees WireGuard unless it is really in use. IPv6 too while the server has it."""
     priv, pub = str(p.get("wg_client_private_key") or ""), str(p.get("wg_server_public_key") or "")
     ip = str(p.get("wg_client_ip") or "").split("/")[0]
     if not (WG_KEY_RE.fullmatch(priv) and WG_KEY_RE.fullmatch(pub)):
@@ -290,12 +291,32 @@ def wireguard_endpoint(p: dict) -> dict | None:
         addr = ipaddress.IPv4Address(ip)
     except ValueError:
         return None
-    peer = {"address": p["server_ipv4"], "port": 51820, "public_key": pub, "allowed_ips": ["0.0.0.0/0"]}
+    v6 = ipv6_on(p)
+    peer = {"address": p["server_ipv4"], "port": 51820, "public_key": pub,
+            "allowed_ips": ["0.0.0.0/0", *(["::/0"] if v6 else [])]}
     psk = str(p.get("wg_preshared_key") or "")
     if WG_KEY_RE.fullmatch(psk):
         peer["pre_shared_key"] = psk   # post-quantum protection of the handshake
-    return {"type": "wireguard", "tag": WG_TAG, "mtu": 1380, "address": [f"{addr}/32"], "private_key": priv,
+    address = [f"{addr}/32", *([f"{wg_ipv6(str(addr))}/128"] if v6 else [])]
+    return {"type": "wireguard", "tag": WG_TAG, "mtu": 1380, "address": address, "private_key": priv,
             "peers": [peer]}
+
+
+def ipv6_on(p: dict) -> bool:
+    """The server carries IPv6 through the tunnels (it has its own IPv6 address, ipv6 = auto)."""
+    return p.get("ipv6") is True
+
+
+def ipv6_rules(p: dict, rules: list) -> list:
+    """Without server IPv6 the rules refuse IPv6 at once; with it, IPv6 goes through the tunnel
+    like IPv4 (the refusals are left out)."""
+    if not ipv6_on(p):
+        return rules
+    return [r for r in rules if r is not IPV6_REFUSED_AT_ONCE and r != {"ip_version": 6, "action": "reject"}]
+
+
+def dns_strategy(p: dict) -> str:
+    return "prefer_ipv4" if ipv6_on(p) else "ipv4_only"
 
 
 def build_singbox_client_config(p: dict, mode: str, dns_path: str = "direct", protocol: str = "auto") -> dict:
@@ -419,7 +440,7 @@ def build_singbox_client_config(p: dict, mode: str, dns_path: str = "direct", pr
                 # cannot start (the TLS-name block below can miss a connection now and then).
                 "rules": [{"rule_set": ["doh-providers"], "action": "predefined", "rcode": "NXDOMAIN"}],
                 "final": "fortress",
-                "strategy": "ipv4_only",
+                "strategy": dns_strategy(p),
             },
             "inbounds": [{**tun_common, "dns_mode": "hijack"}],
             **endpoints,
@@ -427,7 +448,7 @@ def build_singbox_client_config(p: dict, mode: str, dns_path: str = "direct", pr
             "route": {
                 "rule_set": [{"tag": "doh-providers", "type": "inline",
                               "rules": [{"domain_suffix": doh["domains"]}]}],
-                "rules": [
+                "rules": ipv6_rules(p, [
                     IPV6_REFUSED_AT_ONCE,
                     *SNIFF_RULES,
                     # Plain DNS to any address (8.8.8.8, the campus resolver...) is answered by AdGuard.
@@ -443,7 +464,7 @@ def build_singbox_client_config(p: dict, mode: str, dns_path: str = "direct", pr
                     {"ip_cidr": doh["ipv4"], "port": [443], "action": "reject"},
                     {"ip_version": 6, "action": "reject"},
                     {"ip_is_private": True, "outbound": "direct"},
-                ],
+                ]),
                 "final": "proxy",
                 "default_domain_resolver": "local-dns",
                 "auto_detect_interface": True,
@@ -462,14 +483,14 @@ def build_singbox_client_config(p: dict, mode: str, dns_path: str = "direct", pr
     vip = p.get("dns_vip") or "10.255.255.53"
     return {
         "log": {"level": "warn", "timestamp": True},
-        "dns": {"servers": [{"tag": "local", "type": "local"}], "final": "local", "strategy": "ipv4_only"},
+        "dns": {"servers": [{"tag": "local", "type": "local"}], "final": "local", "strategy": dns_strategy(p)},
         "inbounds": [{**tun_common, "dns_mode": "disabled"}],
         **endpoints,
         "outbounds": outbounds,
         "route": {
             "rule_set": [{"tag": "doh-providers", "type": "inline",
                           "rules": [{"domain_suffix": doh["domains"]}]}],
-            "rules": [
+            "rules": ipv6_rules(p, [
                 IPV6_REFUSED_AT_ONCE,
                 *SNIFF_RULES,
                 {"ip_cidr": [f"{ipv4}/32"], "outbound": "direct"},  # own server outside the tunnel
@@ -483,7 +504,7 @@ def build_singbox_client_config(p: dict, mode: str, dns_path: str = "direct", pr
                 {"domain_suffix": [dns_tls_name(p)], "outbound": dns_out},
                 {"ip_version": 6, "action": "reject"},
                 {"ip_is_private": True, "outbound": "direct"},
-            ],
+            ]),
             "final": "proxy",
             "default_domain_resolver": "local",
             "auto_detect_interface": True,
@@ -546,18 +567,23 @@ def allowed_ips_excluding(host_ipv4: str) -> str:
     return ", ".join(str(n) for n in sorted(whole.address_exclude(host)))
 
 
-WG_BLACKHOLE_V6 = "fdfe:dcba:9876:8::"   # private IPv6 the server never routes
+WG_V6_PREFIX = "fdfe:dcba:9876:8::"   # peers' private IPv6 (fortress-vault.py WG_SUBNET6)
+
+
+def wg_ipv6(ipv4: str) -> str:
+    """10.8.0.N -> fdfe:dcba:9876:8::N, as the server gives each WireGuard peer."""
+    return f"{WG_V6_PREFIX}{ipv4.split('/')[0].rsplit('.', 1)[1]}"
 
 
 def build_wireguard_conf(p: dict, wstunnel: bool = False) -> str:
     endpoint = "127.0.0.1:51820" if wstunnel else f"{p['server_ipv4']}:51820"
     # Direct UDP: WireGuard already routes its own endpoint outside the tunnel.
     allowed = allowed_ips_excluding(p["server_ipv4"]) if wstunnel else "0.0.0.0/0"
-    # IPv4 only: all IPv6 goes INTO the tunnel too (::/0), where the server drops it, so on a
-    # dual-stack network nothing leaves around WireGuard over IPv6. The private address (ranked
-    # below IPv4 for public destinations) makes apps pick IPv4 at once.
+    # All IPv6 goes INTO the tunnel too (::/0), so on a dual-stack network nothing leaves around
+    # WireGuard. A server with IPv6 carries it to the internet; one without drops it. Either way
+    # the private address (ranked below IPv4 for sites that have both) makes apps use IPv4 first.
     v4 = str(p["wg_client_ip"])
-    v6 = f"{WG_BLACKHOLE_V6}{v4.split('/')[0].rsplit('.', 1)[1]}/128"
+    v6 = f"{wg_ipv6(v4)}/128"
     psk = str(p.get("wg_preshared_key") or "")
     if psk and not WG_KEY_RE.fullmatch(psk):
         raise ValueError("wg_preshared_key is malformed")
