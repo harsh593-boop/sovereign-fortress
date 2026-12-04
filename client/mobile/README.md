@@ -24,7 +24,7 @@ The sing-box Full profile sends DNS to AdGuard over DoT inside the tunnel, answe
 
 **NekoBox** ignores the profiles' DNS settings: set its **Remote DNS** to the DoH address the portal page shows for this device (`https://<dns name>/dns-query/<device id>`). Without Fortress DNS (no DNS name on the server), use the sing-box or WireGuard profile instead.
 
-**WireGuard app:** the profile already sets `DNS = 10.255.255.53`, which is Fortress AdGuard inside the tunnel.
+**WireGuard app:** the profile already sets `DNS = 10.255.255.53`, which is Fortress AdGuard inside the tunnel. The app has no Full/Traffic choice: it sends all traffic and DNS through the server, like Full mode, but without sing-box's capture of other DNS services or its automatic fallback to other protocols. The `&wstunnel=1` profile points at `127.0.0.1:51820`, so it works only while a wstunnel client runs on the phone itself (for example in Termux); otherwise use sing-box with VLESS-Reality where UDP is blocked. Each device's WireGuard profile includes a pre-shared key: re-import it (and the sing-box profiles) after a server update that added one or after `fortressctl rotate`.
 
 ## Kill switch and reconnecting (Android)
 Settings → Network & internet → VPN → the gear next to **sing-box** → turn on **Always-on VPN** and **Block connections without VPN**. Android then starts the VPN at boot, reconnects it by itself, and lets nothing out while it is down. While the server is down or still locked after a reboot, the phone has no internet until you turn that off.
