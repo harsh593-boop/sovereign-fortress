@@ -43,7 +43,11 @@ Run `deploy.sh` again with the same arguments: every key is kept. Afterwards:
 - AdGuard uses encrypted upstreams only; the upstreams are a setting, with named presets (Quad9, Mullvad, Cloudflare, Control D by default; also Google, AdGuard, NextDNS, DNS4EU). Each lookup goes to one service only (`dns_resolver = "spread"`), so no DNS service sees all of them; `dns_resolver = "recursive"` runs an own Unbound resolver instead, with no DNS service at all.
 - Changes made in AdGuard's dashboard (block lists, rules, blocked services...) are kept in the vault and survive deploys and reboots.
 - Hysteria uses BBR instead of fixed rates; failover covers all five transports every minute; the SS-2022 share link is SIP002.
-- README rewritten from the real configuration and checked by a test.
+- README rewritten from the real configuration and checked by a test, with a "How it works" part: the big picture, a page visit step by step, DNS in each mode, leak protection, the kill switch, the vault, why each part was chosen, what it protects against and what it does not.
+- Full mode does not resolve the public DoH services in `doh-providers.json` (Windows and phone profiles), so a browser's own "secure DNS" cannot start; before, a connection now and then slipped past the TLS-name check.
+- The Windows tunnel core restarts 2 seconds after every crash, the third in a row too, so it is back within about 3 seconds each time.
+- Windows starts a mode in seconds instead of minutes: DNS checks with a short overall limit, checks every 10 seconds, a failed start retried after 10 seconds and then up to every minute, and no tunnel-down warning in the first minutes after boot.
+- A NextDNS ID once stored on the server is no longer handed to clients; `--nextdns-id none` forgets it.
 
 ### Portability
 - PC-specific helpers are the owner's own opt-in hook files, kept outside the project; another VPN adapter is detected and reported instead of killed.

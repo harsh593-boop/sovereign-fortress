@@ -10,15 +10,128 @@ A self-hosted VPN and private DNS on one small cloud server, built to keep worki
 **Licence:** source-available under the PolyForm Strict License 1.0.0 ([LICENSE](LICENSE), [NOTICE](NOTICE)): noncommercial use only; commercial or corporate use, redistribution and modified versions need the copyright holder's written permission. Provided as is, without warranty or liability, at your own risk; use it only where and how it is lawful for you. Read the [legal notice](DISCLAIMER.md) before you use it. Large parts of the code were written with an AI assistant and then reviewed and tested by the maintainer ([AI-assisted work](DISCLAIMER.md#ai-assisted-work)). Copyright (c) 2026 the owner of this repository; all rights reserved except those the licence grants. Changes: see [CHANGELOG.md](CHANGELOG.md).
 
 ## Contents
-1. [What you need](#what-you-need)
-2. [Install the server](#install-the-server)
-3. [Set up Windows](#set-up-windows)
-4. [Phones and other devices](#phones-and-other-devices)
-5. [After a server reboot](#after-a-server-reboot)
-6. [Upgrade](#upgrade)
-7. [Uninstall](#uninstall)
-8. [Troubleshooting](#troubleshooting)
-9. [Reference](#reference): modes, protocol choice, devices, Fortress DNS, backup route through a CDN, Reality target, DNS providers, Oracle ingress rules, keeping the address, IPv4 only, how it is built, verification
+1. [How it works](#how-it-works): the big picture, a page visit step by step, DNS in each mode, leak protection, the kill switch, secrets and the vault, why these parts, what it protects against and what it does not, speed
+2. [What you need](#what-you-need)
+3. [Install the server](#install-the-server)
+4. [Set up Windows](#set-up-windows)
+5. [Phones and other devices](#phones-and-other-devices)
+6. [After a server reboot](#after-a-server-reboot)
+7. [Upgrade](#upgrade)
+8. [Uninstall](#uninstall)
+9. [Troubleshooting](#troubleshooting)
+10. [Reference](#reference): modes, protocol choice, devices, Fortress DNS, backup route through a CDN, Reality target, DNS providers, Oracle ingress rules, keeping the address, IPv4 only, how it is built, verification
+
+## How it works
+
+### The big picture
+You rent one small cloud server and Fortress turns it into two things: a VPN server that your devices connect to, and a private DNS server that answers their "what is the address of this website?" questions while blocking ads, trackers and malware.
+
+```mermaid
+flowchart LR
+    subgraph dev["Your device"]
+        app["Browser and apps"] --> tun["sing-box<br/>(TUN adapter: catches all traffic)"]
+    end
+    tun -- "encrypted tunnel<br/>(one of six protocols)" --> sni
+    tun -. "backup route when the<br/>server's address is blocked" .-> cdn["Amazon CloudFront"] -.-> sni
+    subgraph srv["Your cloud server"]
+        sni["nginx on TCP 443<br/>(reads only the TLS name)"] --> sb["sing-box<br/>(VPN server)"]
+        sb -- "DNS questions<br/>10.255.255.53" --> agh["AdGuard Home<br/>(block lists, cache, DNSSEC)"]
+        vault[("encrypted vault<br/>+ secrets in RAM only")]
+    end
+    sb --> web["Websites<br/>(see the server's address)"]
+    agh -- "encrypted DNS,<br/>one service per lookup" --> up["Quad9 / Cloudflare /<br/>Control D ..."]
+```
+
+Who sees what:
+
+| Who | Sees | Does not see |
+| --- | --- | --- |
+| Your local network, ISP or campus | An encrypted connection to your server (or to Amazon on the backup route). With VLESS-Reality it looks like a visit to the borrowed website. | Which sites you visit, your DNS questions, the content |
+| The websites you visit | The server's address | Your real address or location |
+| The DNS services AdGuard asks | The website name and the *server's* address | Your device or its address (no client subnet is sent) |
+| The cloud provider | That the server sends and receives traffic, as for any server | The keys (they exist only in RAM, unlocked by your passphrase) |
+
+### A page visit, step by step
+This is what happens in **Full** mode when you open `example.com`:
+
+1. **The name.** The browser asks Windows for `example.com`'s address. The question goes into the `fortress0` adapter like all other traffic. sing-box sees it is DNS (on any port 53, to any address, even a hard-coded `8.8.8.8`) and answers it itself by asking the server.
+2. **The DNS answer.** That question travels inside the tunnel, as DNS over TLS, to `10.255.255.53` on the server, where AdGuard Home checks it:
+   - on a block list (ads, trackers, malware, scam domains)? It answers `0.0.0.0` and the page element never loads;
+   - in its cache? It answers at once;
+   - otherwise it asks **one** of its encrypted upstream DNS services, checks the DNSSEC signature (a forged answer is refused with `SERVFAIL`) and answers.
+3. **The connection.** The browser connects to the address. The packets enter `fortress0`, sing-box wraps them in the chosen protocol (VLESS-Reality, Hysteria 2 ...) and sends them to the server. sing-box on the server unwraps them and opens the real connection to `example.com`.
+4. **The way back.** The site answers the server; the server sends the answer back through the tunnel; sing-box hands it to the browser.
+
+Every new connection takes the same path. If the protocol in use stops working, the automatic choice moves to the next one that works (it tests all of them every minute), and the kill switch, when on, makes sure nothing goes out unprotected meanwhile.
+
+### DNS in each mode
+| Mode | Traffic | DNS questions answered by | Encrypted? | Changes this PC's DNS settings? |
+| --- | --- | --- | --- | --- |
+| **Full** | through the VPN | Fortress AdGuard, always (captured inside the tunnel) | Yes, all the way | Yes, while on; put back exactly on Off |
+| **Traffic** | through the VPN | whatever this device already uses (router, your own DNS service, a DNS app) | as your own setup | No, never |
+| **DNS-only** | your normal connection, no VPN | Fortress AdGuard, through Windows' own encrypted DNS (DoH) with this device's ID | Yes | Yes, while on; put back exactly on Off |
+| **Off** | your normal connection | whatever this device already uses | as your own setup | Puts back the state from before the first mode |
+
+**Traffic** mode is for people who already have a DNS setup they like: the VPN hides your traffic, and your DNS keeps working exactly as before, from your own connection. **Full** mode is the one that hides everything, DNS included. **DNS-only** gives ad blocking and private DNS without the VPN, for example on a network where speed matters more.
+
+### Leak protection
+A "leak" is anything that goes around the tunnel and shows your real address or what you look up. In Full mode:
+
+- **Plain DNS** to any address is answered by Fortress AdGuard, so an app with a hard-coded resolver cannot ask elsewhere.
+- **Other encrypted DNS** cannot get around it either: DNS over TLS/QUIC (port 853) is refused; for DNS over HTTPS, the well-known public services in `client/common/doh-providers.json` are refused three ways: their names are not even resolved (so a browser's own "secure DNS" cannot start), connections that show their name are refused, and their fixed addresses are refused on port 443. The browser then falls back to normal DNS, which AdGuard answers. Browsers' DoH policies are set as well, and put back on Off.
+- **IPv6** is refused inside the tunnel, at once, so a site's IPv6 address can neither leak nor hang; the browser moves on to IPv4. See [IPv4 only](#ipv4-only).
+- **WebRTC and other UDP** (video calls, QUIC/HTTP3, STUN) go through the tunnel like everything else, so a website's WebRTC check sees the server's address.
+- **`strict_route`** adds Windows Firewall rules so programs cannot pick another network adapter on their own.
+- **The kill switch** (below) covers the moments when the tunnel itself is down.
+
+In Traffic mode, DNS deliberately leaves from your own connection (that is the point of the mode); every other kind of traffic is protected the same way.
+
+### The kill switch
+`fortress.ps1 killswitch on` arms it; it is active only while Full or Traffic mode is on. It sets Windows Firewall's default for outgoing traffic to **block**, then allows only:
+- the tunnel programs (`sing-box.exe`, `wstunnel.exe`) and the tunnel adapter `fortress0`;
+- the local network (printers, file shares, the router) and DHCP, so the PC keeps its address.
+
+So when the tunnel core crashes or restarts, other programs simply have no way out until it is back; nothing leaves "around" the VPN. The core runs as a Windows service that restarts 2 seconds after every crash (back within about 3 seconds, even after several crashes in a row). When the rules change, new ones are added before old ones are removed, so there is never a gap. **Off** puts the firewall back exactly as it was.
+
+### Secrets and the vault
+Everything secret (VPN keys, passwords, device logins, TLS private keys, the AdGuard login) exists on the server **only in RAM**, in a small `tmpfs`. On disk there is only one encrypted file, the vault (AES-256-GCM, with a key made from your passphrase). Swap to disk and crash dumps are off, so RAM never spills onto the disk.
+
+Why: a copy of the server's disk (a backup, a snapshot, a disk the provider re-uses, someone who gets the disk) contains nothing useful without your passphrase. The price is that after the server restarts, the VPN waits until you unlock the vault ([After a server reboot](#after-a-server-reboot)); `tpm` and `keyfile` unlock modes trade some of that protection for automatic starts.
+
+### Why these parts
+| Part | Why it was chosen |
+| --- | --- |
+| **sing-box** (client and server) | One small program that speaks every protocol used here, runs the same configuration on Windows, Android and iOS, and has a TUN mode that captures all of a device's traffic, DNS included. |
+| **VLESS + Reality** | Needs no certificate of its own: it borrows the TLS handshake of a real, popular website, so to a network it looks like a visit to that site. A prober who connects without the key gets the real site. The hardest protocol to recognise, so it is the first choice. |
+| **Hysteria 2 and TUIC** | Built on QUIC (UDP) with BBR congestion control: much faster than TCP protocols on lossy, far-away or mobile connections. |
+| **Shadowsocks-2022** | Very light and simple, a good spare on networks that only block known VPN apps. |
+| **WireGuard** | The standard VPN app on every platform, for devices where sing-box is not wanted; over TCP through wstunnel where UDP is blocked. |
+| **AdGuard Home** | Ad, tracker and malware blocking for every device, DNSSEC checks, encrypted upstreams, and per-device IDs, so only your devices get answers. |
+| **nginx (stream SNI router)** | Lets VLESS-Reality, DNS over HTTPS and the backup route share TCP 443. It reads only the TLS server name and holds no certificate. |
+| **Let's Encrypt through lego, DuckDNS** | Free trusted certificates, proven through DNS records (DNS-01), so no web server or port 80 is needed; DuckDNS gives a free name. |
+| **Amazon CloudFront** (optional) | A CDN whose free plan and terms allow this use; the censor sees a connection to Amazon, so blocking the server's address does not cut you off. (Cloudflare's terms forbid VPN use.) |
+| **Oracle Cloud Always Free** (reference) | A server that costs nothing. Any VPS with a supported OS works. |
+| **PowerShell, scheduled tasks, a Windows service** | The PC needs one administrator install; after that every mode switch runs as a fixed `SYSTEM` task, so there is never a UAC prompt, and the service restarts the tunnel by itself. |
+| **Python for the tools** | Keeps working where local security tools block `powershell.exe` or `curl.exe` from the network, and runs the same on Windows and Linux. |
+
+### What it protects against, and what it does not
+It is built to protect against:
+- a local network, ISP or campus that watches, logs or filters what you visit, or blocks known VPNs;
+- DNS snooping, DNS-based blocking and forged DNS answers;
+- ads, trackers, malware and scam domains, on every device;
+- leaks around the tunnel (DNS, IPv6, WebRTC, a crashed tunnel);
+- someone who gets a copy of the server's disk.
+
+It does **not** make you anonymous:
+- The server is yours alone, so websites see the same address every time you visit, and anyone who learns that address is yours can link your visits. A big commercial VPN hides you in a crowd; Tor hides you better still. Fortress gives you privacy from the network you are on, not anonymity.
+- Accounts, cookies and browser fingerprints still identify you to the sites you log in to.
+- The cloud provider could, like any provider, be ordered to watch the server's traffic as it leaves to the internet; sites without HTTPS can be read there.
+- It cannot protect a device that is itself compromised.
+
+Use it only where, and in ways that, are lawful for you ([legal notice](DISCLAIMER.md)).
+
+### Speed
+The tunnel adds little: in testing on a 25 Mbps line, Full mode kept about 90 % of the plain connection's speed. The limit is usually the server's own network share (an Always Free micro VM has roughly 50 Mbps), not the encryption. Reality contacts its borrowed website for every new connection, so pick a target that is only a few milliseconds from the server ([Choosing a Reality target](#choosing-a-reality-target)). `auto` always uses the fastest protocol that works on the current network.
 
 ## What you need
 - A VPS with a public IPv4 address, 1 GB RAM or more, and a supported OS (above). `deploy.sh` stops on anything else (`FORTRESS_ALLOW_UNSUPPORTED_OS=1` tries anyway).
@@ -114,7 +227,7 @@ While the server is locked, a PC in Full mode with the kill switch on has no int
 ### Modes
 | Mode | Traffic goes | DNS answered by | Changes DNS settings? |
 | --- | --- | --- | --- |
-| `full` | VPN | Fortress AdGuard, forced (`dns_mode: hijack`; YogaDNS paused, browser DoH policies off) | Yes; restored on `off` |
+| `full` | VPN | Fortress AdGuard, forced (`dns_mode: hijack`; public DoH services not resolved and refused; YogaDNS paused, browser DoH policies off) | Yes; restored on `off` |
 | `traffic` | VPN | Whatever this PC already uses (`dns_mode: disabled`) | No |
 | `dns-only` | Direct, no VPN | Fortress AdGuard over Windows' own DoH, with this device's ID | Yes; restored on `off` |
 | `off` | Direct | Whatever this PC already uses | Restores the pre-Fortress state |
@@ -293,9 +406,16 @@ Fortress is IPv4-only for now. The server's firewall drops all unsolicited IPv6,
 
 **Windows client**
 - sing-box with a Wintun TUN adapter (`fortress0`, gVisor stack, `strict_route`), so WebRTC and IPv6 cannot leak around the tunnel. The profiles fail over between all five protocols every minute, and to the backup route when it is on.
+- sing-box runs as a Windows service (WinSW) that restarts 2 seconds after any crash; the optional kill switch is Windows Firewall's default-block outbound policy with an allow list ([The kill switch](#the-kill-switch)).
+- `fortress.ps1` does all changes: modes, protocol choice, kill switch, install and uninstall. Before a mode first changes anything it records the PC's DNS servers, Windows DoH entries, per-adapter DoH settings, browser policies, firewall profiles and YogaDNS state, and Off puts exactly that back.
+- Fixed `SYSTEM` scheduled tasks (`\SovereignFortress\`) run each mode and protocol choice, so a normal user can switch without UAC. The `autostart` task starts the chosen mode at boot and keeps checking it every 10 seconds ([Modes](#modes)).
+- The Fortress window (`fortress_app.py`) only reads the public status file and runs those same tasks.
 
 ### Verification
 - `tests/test_offline_suite.py`: config schemas, `sing-box check` and AdGuard `--check-config` on every rendered config, the vault, the portal, the Windows client's mode logic, the tools. Runs on Windows and Linux, and in CI (`.github/workflows/ci.yml`, with shellcheck and gitleaks).
-- `tests/verify_live.py`: live checks against a deployed server: listeners, certificates, portal, Fortress DNS from outside, each Windows mode, and the exact restore on `off`.
+- `tests/verify_live.py`: live checks against a deployed server and a real Windows PC:
+  - **server, from outside:** the decoy page, every subscription format, Fortress DNS over DoT, DoQ, DoH (8445 and 443) and DoH over HTTP/3, that unknown or missing device IDs get nothing, old TLS versions refused, the AdGuard login, the backup route through the CDN, every listener, a slow-client flood, and the certificate names;
+  - **each Windows mode:** the address websites see, WebRTC/STUN, IPv6, ad blocking, that plain DNS to any address is captured in Full mode, that DoT and DoH to public services are refused, many lookups at once, the Traffic-mode DNS matrix (each way of resolving behaves as without the VPN), DNS-only through Windows DoH, and that `off` restores every setting exactly.
+- Before a release the maintainer also checks on a real PC: DNSSEC (a forged signature is refused), that no client subnet reaches DNS services, every mode × protocol combination, three tunnel crashes in a row with the kill switch on (nothing leaks; the core is back within 5 seconds), start-up after a restart in every mode, and the speed in each mode.
 - `tests/lab_f3.sh`, `tests/lab_firewall.sh` (Linux, root, throwaway network namespaces) and `tests/lab_p8_logins.py` (localhost): the public DNS hardening, the firewall migration and the per-device logins with the real programs.
 - `tools/check_repo_privacy.py`: refuses commits that contain secrets, tokens, keys or personal paths.
