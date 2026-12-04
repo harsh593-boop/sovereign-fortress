@@ -2813,10 +2813,10 @@ class ServerHardeningTests(unittest.TestCase):
     FW = (ROOT / "server" / "configure-firewall.sh").read_text(encoding="utf-8")
 
     def test_supported_os_check(self) -> None:
-        self.assertIn("ubuntu:22.04|ubuntu:24.04|debian:12) ;;", self.DEPLOY)
+        self.assertIn("ubuntu:22.04|ubuntu:24.04|ubuntu:26.04|debian:12) ;;", self.DEPLOY)
         self.assertIn("FORTRESS_ALLOW_UNSUPPORTED_OS", self.DEPLOY)
         self.assertNotRegex(self.DEPLOY, r"(?m)^\s*(source|\.)\s+/etc/os-release", "parsed, never sourced")
-        self.assertLess(self.DEPLOY.index("ubuntu:22.04|ubuntu:24.04|debian:12"), self.DEPLOY.index('echo "[1/7]'))
+        self.assertLess(self.DEPLOY.index("ubuntu:22.04|ubuntu:24.04|ubuntu:26.04|debian:12"), self.DEPLOY.index('echo "[1/7]'))
 
     def test_zram_swap_never_disk_and_adguard_capped(self) -> None:
         ram = (ROOT / "server" / "ram-runtime.sh").read_text(encoding="utf-8")

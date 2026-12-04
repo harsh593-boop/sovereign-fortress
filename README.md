@@ -2,7 +2,7 @@
 
 A self-hosted VPN and private DNS on one small cloud server, built to keep working on networks that block or inspect VPN traffic. Secrets live only in RAM and in an encrypted vault, the VPN speaks five protocols with automatic failover (plus an optional backup route through a CDN for when the server's own address is blocked), and AdGuard Home answers DNS without logging it. The Windows client switches between Full, Traffic and DNS-only modes and can always put the PC back exactly as it was. Phones use the official sing-box app.
 
-- **Server** (`server/`): Ubuntu 22.04/24.04 or Debian 12, amd64 or arm64 (an Oracle Cloud Always Free VM is the reference).
+- **Server** (`server/`): Ubuntu 22.04/24.04/26.04 or Debian 12 (26.04 recommended: its OpenSSL and OpenSSH make the portal and SSH post-quantum), amd64 or arm64 (an Oracle Cloud Always Free VM is the reference).
 - **Windows 11 client** (`client/windows/`): sing-box with a TUN adapter, controlled by `fortress.ps1`.
 - **Phones** (`client/mobile/README.md`): sing-box, NekoBox or WireGuard, each device with its own logins.
 - **Tools** (`tools/`) and **tests** (`tests/`): sync, version pins, Oracle firewall helper, offline suite, live checks, labs.
@@ -226,7 +226,7 @@ While the server is locked, a PC in Full mode with the kill switch on has no int
 - **Fortress:** `git pull`, then run the same `deploy.sh` command again. Keys, devices and settings are kept; deploy says when clients need a re-sync.
 - **Pinned binaries:** `python tools/bump_versions.py singbox --latest-patch` (or `all --fill-missing`) updates `server/binaries.lock` with new versions and SHA-256 sums and runs the offline suite; deploy then installs them.
 - **Windows client:** `python tools\fortress_sync.py sync`, then `fortress.ps1 install` again (administrator).
-- **OS release upgrades** (for example Ubuntu 22.04 to 24.04): lock the vault first (`sudo python3 -I /opt/fortress/server/fortress-vault.py lock`), upgrade and reboot, then unlock and run `deploy.sh` again.
+- **OS release upgrades** (for example Ubuntu 24.04 to 26.04): lock the vault first (`sudo python3 -I /opt/fortress/server/fortress-vault.py lock`), upgrade and reboot, then unlock and run `deploy.sh` again.
 
 ## Uninstall
 - **Windows:** `fortress.ps1 off`, then `fortress.ps1 uninstall` (administrator). This restores the DNS and firewall state from before the first mode, removes the services and tasks, and gives back anything a hook set aside.

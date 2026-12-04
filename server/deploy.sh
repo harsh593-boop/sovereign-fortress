@@ -69,10 +69,10 @@ case "$UNLOCK_MODE" in manual|tpm|keyfile) ;; *) echo "ERROR: FORTRESS_UNLOCK_MO
 OS_ID="$(sed -n 's/^ID=//p' /etc/os-release | tr -d '"')"
 OS_VER="$(sed -n 's/^VERSION_ID=//p' /etc/os-release | tr -d '"')"
 case "${OS_ID}:${OS_VER}" in
-  ubuntu:22.04|ubuntu:24.04|debian:12) ;;
+  ubuntu:22.04|ubuntu:24.04|ubuntu:26.04|debian:12) ;;
   *)
     if [[ "${FORTRESS_ALLOW_UNSUPPORTED_OS:-0}" != "1" ]]; then
-      echo "ERROR: ${OS_ID} ${OS_VER} is not supported. Use Ubuntu 22.04 or 24.04, or Debian 12" >&2
+      echo "ERROR: ${OS_ID} ${OS_VER} is not supported. Use Ubuntu 22.04, 24.04 or 26.04, or Debian 12" >&2
       echo "       (set FORTRESS_ALLOW_UNSUPPORTED_OS=1 to try anyway)." >&2
       exit 1
     fi

@@ -58,7 +58,7 @@ Run `deploy.sh` again with the same arguments: every key is kept. Afterwards:
 ### Portability
 - PC-specific helpers are the owner's own opt-in hook files, kept outside the project; another VPN adapter is detected and reported instead of killed.
 - arm64 and amd64 binaries pinned by version and SHA-256 in `server/binaries.lock`, with `tools/bump_versions.py`.
-- Deploy checks for Ubuntu 22.04/24.04 or Debian 12.
+- Deploy checks for Ubuntu 22.04/24.04/26.04 or Debian 12. Ubuntu 26.04 is recommended: its OpenSSL 3.5 and OpenSSH 10 give the portal and SSH post-quantum key exchange.
 - Certificates through any lego DNS provider (`dns_provider`), not only DuckDNS.
 - Install guide in the README: requirements, quick start, clients, unlock after reboot, upgrade, uninstall, troubleshooting. Licence: PolyForm Strict 1.0.0 (`LICENSE`, `NOTICE`): source-available, noncommercial use only; commercial or corporate use, redistribution and changes need the owner's written permission. A plain-language legal notice (`DISCLAIMER.md`): no warranty or liability, lawful use only, not advice, AI-assisted work, third-party software.
 - Deploy asks for the DuckDNS token instead of taking it as an argument; curl gets it on stdin.
