@@ -251,7 +251,7 @@ function Install-ServiceWrapper([string]$Id, [string]$WrapperExe, [string]$Execu
   <startmode>Manual</startmode>
   <onfailure action="restart" delay="2 sec"/>
   <onfailure action="restart" delay="2 sec"/>
-  <onfailure action="restart" delay="3 sec"/>
+  <onfailure action="restart" delay="2 sec"/>
   <resetfailure>1 hour</resetfailure>
   <stoptimeout>10 sec</stoptimeout>
   <logpath>$(& $e $LogDir)</logpath>
@@ -266,7 +266,7 @@ function Install-ServiceWrapper([string]$Id, [string]$WrapperExe, [string]$Execu
     }
     # An existing service picks up the rewritten XML at its next start, except the restart
     # delays: Windows keeps those from the first install, so set them here every time (B8).
-    $out = & sc.exe failure $Id reset= 3600 actions= restart/2000/restart/2000/restart/3000 2>&1
+    $out = & sc.exe failure $Id reset= 3600 actions= restart/2000/restart/2000/restart/2000 2>&1
     if ($LASTEXITCODE -ne 0) { throw "Setting the restart delays of service $Id failed: $out" }
 }
 

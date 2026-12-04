@@ -370,6 +370,9 @@ def build_singbox_client_config(p: dict, mode: str, dns_path: str = "direct", pr
                      "server_port": 853, "tls": {"enabled": True, "server_name": dns_tls_name(p)}, "detour": "proxy"},
                     {"tag": "local-dns", "type": "local"},
                 ],
+                # Public DoH services are not even found by name, so a browser's own "secure DNS"
+                # cannot start (the TLS-name block below can miss a connection now and then).
+                "rules": [{"rule_set": ["doh-providers"], "action": "predefined", "rcode": "NXDOMAIN"}],
                 "final": "fortress",
                 "strategy": "ipv4_only",
             },

@@ -1045,6 +1045,10 @@ class FullModeDnsCaptureTests(unittest.TestCase):
                          ("tls", "10.255.255.53", 853, "proxy"), label)
         self.assertEqual(server["tls"], {"enabled": True, "server_name": tls_name}, label)
         self.assertEqual(cfg["inbounds"][0]["dns_mode"], "hijack", label)
+        # Full check live: the TLS-name block let a browser DoH connection through now and then,
+        # so DoH services are not even found by name (sing-box 1.12+ knows "predefined").
+        self.assertEqual(dns.get("rules"), [{"rule_set": ["doh-providers"], "action": "predefined", "rcode": "NXDOMAIN"}],
+                         label)
         rs = cfg["route"]["rule_set"][0]
         self.assertEqual((rs["tag"], rs["type"], rs["rules"][0]["domain_suffix"]),
                          ("doh-providers", "inline", self.DOH["domains"]), label)
