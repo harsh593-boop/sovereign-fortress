@@ -409,10 +409,12 @@ class PostQuantumSshTests(unittest.TestCase):
         sys.modules.pop("ssh_pq_kex", None)
 
     def _session(self, server_kex: tuple[str, ...] | None = None) -> tuple[str, str, bytes]:
+        import queue
         import socket
         import threading
 
         paramiko = self.paramiko
+        requests: queue.Queue = queue.Queue()
 
         class Srv(paramiko.ServerInterface):
             def check_auth_none(self, username):
@@ -425,8 +427,10 @@ class PostQuantumSshTests(unittest.TestCase):
                 return paramiko.OPEN_SUCCEEDED
 
             def check_channel_exec_request(self, channel, command):
-                threading.Thread(target=lambda: (channel.sendall(b"echo:" + command), channel.send_exit_status(0),
-                                                 channel.close()), daemon=True).start()
+                # Answered by the test once the client has the request's acceptance: answering
+                # here (or on a thread started here) can close the channel before paramiko sends
+                # that acceptance, and the client then sees "Channel closed" (a CI race).
+                requests.put((channel, command))
                 return True
 
         a, b = socket.socketpair()
@@ -440,7 +444,11 @@ class PostQuantumSshTests(unittest.TestCase):
             client.start_client(timeout=15)
             client.auth_none("u")
             ch = client.open_session()
-            ch.exec_command("hi")
+            ch.exec_command("hi")   # returns once the server has accepted the request
+            srv_ch, command = requests.get(timeout=10)
+            srv_ch.sendall(b"echo:" + command)
+            srv_ch.send_exit_status(0)
+            srv_ch.close()
             out = ch.makefile().read()
             return getattr(client, "pq_kex", "classic"), getattr(server, "pq_kex", "classic"), out
         finally:
