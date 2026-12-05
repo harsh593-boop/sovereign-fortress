@@ -31,6 +31,10 @@ Run `deploy.sh` again with the same arguments: every key is kept. Afterwards:
 - The SSH tools offer the post-quantum `mlkem768x25519-sha256` key exchange first (`tools/ssh_pq_kex.py`, checked against OpenSSH 10.2). It is used with OpenSSH 9.9 or newer on the server (Ubuntu 26.04); older servers still get curve25519.
 - The live checks report, for each TLS listener (portal, wstunnel, DoT, DoH), whether it agrees on the post-quantum X25519MLKEM768 key exchange, and check that the portal sends no session tickets.
 - `auto` uses only protocols with forward secrecy: Shadowsocks-2022 (one fixed key) is picked by hand only.
+- Fortress DNS sends no lookup in plain text: AdGuard's bootstrap (which finds the upstreams' addresses) uses DNS over TLS to fixed addresses whose certificates name them, and the fallback is Quad9's main service, which passes no client subnet (ECS) on.
+- AdGuard's Safe Browsing is off: it sent part of a hash of every looked-up name to AdGuard. Malware and phishing are blocked from lists this server downloads instead (HaGeZi threat feeds, URLHaus, PhishTank/OpenPhish, the most abused domain endings), plus DNS rebinding protection. The owner can switch one off in the dashboard but not delete it; next to a bigger HaGeZi threat feed the mini one is left out (it would only cost memory).
+- The server's own lookups (updates, certificates) use DNS over TLS to Quad9 and Cloudflare, and the firewall refuses plain DNS from its resolver. Deploy keeps this only when the resolver really reports it on and lookups work; otherwise it puts the previous setting back and names any setting file that switched it off.
+- AdGuard updates itself (`fortress-agh-update.timer`, daily): only a stable release that GitHub and AdGuard's own site both name, with the same checksum on both, within the installed major version. The new program must accept the current config first and answer with DNSSEC working afterwards; otherwise the previous one is put back. AdGuard's own updater stays off. Pinned at 1.0.1.
 - Deploy lets WireGuard read its config from RAM under the AppArmor profiles Ubuntu 25.04 and later ship for `wg` and `wg-quick` (they allow only /etc/wireguard). Deploy also loads the WireGuard kernel module (installing the kernel's extra modules if a cloud kernel lacks it) and prints the log of any service that fails to start.
 
 ### Fixes
@@ -57,6 +61,8 @@ Run `deploy.sh` again with the same arguments: every key is kept. Afterwards:
 - The Windows tunnel core restarts 2 seconds after every crash, the third in a row too, so it is back within about 3 seconds each time.
 - Windows starts a mode in seconds instead of minutes: DNS checks with a short overall limit, checks every 10 seconds, a failed start retried after 10 seconds and then up to every minute, and no tunnel-down warning in the first minutes after boot.
 - A NextDNS ID once stored on the server is no longer handed to clients; `--nextdns-id none` forgets it.
+- Windows: a mode switch that hangs (seen when the laptop slept during one) no longer blocks every later switch. Each service stop and start has a time limit; a switch that makes no progress for 90 s of awake time is ended by the next one, which first puts the kill switch back if a VPN mode was on. A switch that died holding the lock is noticed from its leftover lock record. A waiting switch gives up after 2 minutes with a clear message instead of queueing.
+- Fortress DNS lets `api6.ipify.org` and `api64.ipify.org` through (IPv6 address checks the block lists treated as trackers).
 
 ### Portability
 - PC-specific helpers are the owner's own opt-in hook files, kept outside the project; another VPN adapter is detected and reported instead of killed.

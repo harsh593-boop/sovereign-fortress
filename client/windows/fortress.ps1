@@ -1199,7 +1199,19 @@ function Invoke-Exclusive([scriptblock]$Body, [int]$WaitSec = 120, [int]$HoldSec
                     $why = "$(Format-ExclusiveLease $lease (Get-ExclusiveVerdict $lease (Get-AwakeSeconds) ([datetime]::UtcNow))) ended without finishing"
                 }
             }
-            if ($owned) { break }
+            if ($owned) {
+                # A lock record left behind means the change before this one never finished: it
+                # is removed on every normal release. When that change's process is gone and no
+                # one else held the lock open, Windows drops the lock entirely (no "abandoned"
+                # signal), so the record is the only trace (live finding).
+                if (-not $why) {
+                    $left = Read-ExclusiveLease
+                    if ($left -and $left.pid -and [int]$left.pid -ne $PID) {
+                        $why = "$(Format-ExclusiveLease $left (Get-ExclusiveVerdict $left (Get-AwakeSeconds) ([datetime]::UtcNow))) ended without finishing"
+                    }
+                }
+                break
+            }
             $lease = Read-ExclusiveLease
             $v = Get-ExclusiveVerdict $lease (Get-AwakeSeconds) ([datetime]::UtcNow)
             if ($v.stale -and -not $ended) {

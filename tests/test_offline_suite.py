@@ -4426,6 +4426,11 @@ class StartWithWindowsTests(unittest.TestCase):
         self.assertLess(lock.index("Step-Exclusive 'begin'"), lock.index("Protect-AfterAbandonedChange $why"))
         self.assertLess(lock.index("Protect-AfterAbandonedChange $why"), lock.rindex("& $Body"),
                         "after a takeover the kill switch is back before the next change starts")
+        # A holder that died while nobody else had the lock open leaves no "abandoned" lock, only
+        # its record: that record is read before this change writes its own (live finding).
+        left = lock.index("$left = Read-ExclusiveLease")
+        self.assertLess(left, lock.index("Step-Exclusive 'begin'"))
+        self.assertIn("[int]$left.pid -ne $PID", lock)
         protect = self._body("Protect-AfterAbandonedChange")
         self.assertIn("Enable-KillSwitch", protect)
         for bad in ("Disable-KillSwitch", "Apply-Off", "Restore-PreFortressState"):
