@@ -55,6 +55,9 @@
 #                              skipped; checked with a real handshake after the start, undone if it fails.
 #                              Python with OpenSSL 3.0 (Windows Python before 3.14.6) can then no longer
 #                              fetch from the portal (empty = keep).
+#   FORTRESS_KEY_ROTATION_DAYS 0 (default, off) | 30-365: every N days each device gets a new UUID
+#                              (VLESS, TUIC, the backup route's VMess) and new WireGuard keys; the
+#                              old ones work 14 more days while clients refresh (empty = keep)
 #   FORTRESS_SKIP_REALITY_CHECK=1
 set -euo pipefail
 
@@ -153,7 +156,7 @@ SETTING_ARGS=(--domain "$DOMAIN" --ipv4 "$SERVER_IPV4" --sni "$REALITY_SNI" --ne
               --duckdns-follow-ip "${FORTRESS_DUCKDNS_FOLLOW_IP:-}" --dns-provider "$DNS_PROVIDER"
               --dns-resolver "${FORTRESS_DNS_RESOLVER:-}" --ipv6 "${FORTRESS_IPV6:-}" --pq-tcp "${FORTRESS_PQ_TCP:-}"
               --pq-quic-only "${FORTRESS_PQ_QUIC_ONLY:-}" --ssh-pq-only "${FORTRESS_SSH_PQ_ONLY:-}"
-              --portal-pq-only "${FORTRESS_PORTAL_PQ_ONLY:-}"
+              --portal-pq-only "${FORTRESS_PORTAL_PQ_ONLY:-}" --key-rotation-days "${FORTRESS_KEY_ROTATION_DAYS:-}"
               --acme-email "${FORTRESS_ACME_EMAIL:-}" --cdn-host "${FORTRESS_CDN_HOST:-}" "${APPLY_FLAG[@]}")
 
 # B3: on an existing deployment, prove the passphrase opens the vault and the settings match
@@ -624,6 +627,38 @@ Persistent=true
 WantedBy=timers.target
 EOF
 
+# Scheduled key rotation (key_rotation_days; 0 = off): daily check. New device UUIDs and
+# WireGuard keys when due, the previous ones kept for a grace period while clients refresh from
+# the portal, then dropped. Re-seals with the in-RAM key; does nothing while the vault is locked.
+cat >/etc/systemd/system/fortress-rotate.service <<EOF
+[Unit]
+Description=Sovereign Fortress scheduled key rotation (with a grace period)
+After=sing-box.service fortress-wg.service ${MOUNT_UNIT}
+${UNLOCK_COND}
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I ${APP_DIR}/fortress-vault.py auto-rotate
+LimitCORE=0
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/fortress ${RAM_DIR}
+EOF
+
+cat >/etc/systemd/system/fortress-rotate.timer <<EOF
+[Unit]
+Description=Sovereign Fortress scheduled key rotation check, daily
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+
 # B2: unlock after reboot. manual = SSH in and run `sudo fortressctl unlock` (or
 # `fortress_sync.py unlock-vps`); tpm/keyfile = automatic at boot.
 # systemd-creds/LoadCredentialEncrypted need systemd 250+, LoadCredential 247+.
@@ -847,6 +882,7 @@ systemctl enable --now fortress-renew.timer
 systemctl enable --now fortress-duckdns.timer
 systemctl enable --now fortress-agh-capture.path
 systemctl enable --now fortress-agh-update.timer
+systemctl enable --now fortress-rotate.timer
 [[ -n "$CRED_LINE" ]] && systemctl enable fortress-unlock.service
 
 sleep 2

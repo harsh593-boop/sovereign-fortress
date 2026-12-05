@@ -19,8 +19,10 @@ case "$(uname -m)" in
 esac
 ARCH_UC="${ARCH^^}"
 
-# P11: versions and SHA-256 checksums for every platform live in binaries.lock (written by
-# tools/bump_versions.py). Parsed, never sourced.
+# P11: versions and SHA-256 + SHA-512 checksums for every platform live in binaries.lock (written
+# by tools/bump_versions.py after checking GitHub's digest and the signed build provenance). Both
+# must match: a forged download would have to collide in two different hashes at once.
+# Parsed, never sourced.
 LOCK_FILE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/binaries.lock"
 [[ -f "$LOCK_FILE" ]] || { echo "ERROR: $LOCK_FILE is missing" >&2; exit 1; }
 declare -A PIN
@@ -35,15 +37,19 @@ pin() {  # pin KEY -> value, or stop if it is missing
 SINGBOX_VER="$(pin SINGBOX_VER)"
 SINGBOX_URL="https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VER}/sing-box-${SINGBOX_VER}-linux-${ARCH}.tar.gz"
 SINGBOX_SHA256="$(pin "SINGBOX_LINUX_${ARCH_UC}_SHA256")"
+SINGBOX_SHA512="$(pin "SINGBOX_LINUX_${ARCH_UC}_SHA512")"
 LEGO_VER="$(pin LEGO_VER)"
 LEGO_URL="https://github.com/go-acme/lego/releases/download/v${LEGO_VER}/lego_v${LEGO_VER}_linux_${ARCH}.tar.gz"
 LEGO_SHA256="$(pin "LEGO_LINUX_${ARCH_UC}_SHA256")"
+LEGO_SHA512="$(pin "LEGO_LINUX_${ARCH_UC}_SHA512")"
 WSTUNNEL_VER="$(pin WSTUNNEL_VER)"
 WSTUNNEL_URL="https://github.com/erebe/wstunnel/releases/download/v${WSTUNNEL_VER}/wstunnel_${WSTUNNEL_VER}_linux_${ARCH}.tar.gz"
 WSTUNNEL_SHA256="$(pin "WSTUNNEL_LINUX_${ARCH_UC}_SHA256")"
+WSTUNNEL_SHA512="$(pin "WSTUNNEL_LINUX_${ARCH_UC}_SHA512")"
 ADGUARD_VER="$(pin ADGUARD_VER)"
 ADGUARD_URL="https://github.com/AdguardTeam/AdGuardHome/releases/download/v${ADGUARD_VER}/AdGuardHome_linux_${ARCH}.tar.gz"
 ADGUARD_SHA256="$(pin "ADGUARD_LINUX_${ARCH_UC}_SHA256")"
+ADGUARD_SHA512="$(pin "ADGUARD_LINUX_${ARCH_UC}_SHA512")"
 
 mkdir -p "$BIN_DIR" "$PIN_DIR"
 chmod 0755 /opt/fortress "$BIN_DIR"
@@ -82,24 +88,29 @@ apt-get "${APT_WAIT[@]}" install -y -qq systemd-zram-generator >/dev/null 2>&1 \
   || echo "WARNING: systemd-zram-generator not available; no zram swap" >&2
 
 download_verify() {
-  local name="$1" url="$2" expected_sha="$3" out="$4"
+  local name="$1" url="$2" expected_sha="$3" expected_sha512="$4" out="$5"
   echo "  -> Fetching $name..."
   curl -fsSL --retry 3 --connect-timeout 15 -o "$out" "$url"
-  local actual_sha
+  local actual_sha actual_sha512
   actual_sha="$(sha256sum "$out" | awk '{print $1}')"
+  actual_sha512="$(sha512sum "$out" | awk '{print $1}')"
   if [[ "$actual_sha" != "$expected_sha" ]]; then
     echo "ERROR: SHA-256 mismatch for $name! expected=$expected_sha actual=$actual_sha" >&2
     exit 1
   fi
+  if [[ "$actual_sha512" != "$expected_sha512" ]]; then
+    echo "ERROR: SHA-512 mismatch for $name! expected=$expected_sha512 actual=$actual_sha512" >&2
+    exit 1
+  fi
 }
 
-install_pinned() {  # install_pinned <name> <version> <url> <sha256> <path inside the archive>
-  local name="$1" ver="$2" url="$3" sha="$4" member="$5" stamp="${PIN_DIR}/$1"
+install_pinned() {  # install_pinned <name> <version> <url> <sha256> <sha512> <path inside the archive>
+  local name="$1" ver="$2" url="$3" sha="$4" sha512="$5" member="$6" stamp="${PIN_DIR}/$1"
   if [[ -x "${BIN_DIR}/${name}" && -f "$stamp" && "$(cat "$stamp")" == "${ver} ${sha}" ]]; then
     echo "  -> ${name} ${ver} (${ARCH}) already installed and verified"
     return 0
   fi
-  download_verify "${name} ${ver} (${ARCH})" "$url" "$sha" "${TMP_DIR}/${name}.tar.gz"
+  download_verify "${name} ${ver} (${ARCH})" "$url" "$sha" "$sha512" "${TMP_DIR}/${name}.tar.gz"
   mkdir -p "${TMP_DIR}/${name}"
   tar -xzf "${TMP_DIR}/${name}.tar.gz" -C "${TMP_DIR}/${name}"
   # Write beside the target, then rename: a running service keeps its old binary until restart.
@@ -109,7 +120,7 @@ install_pinned() {  # install_pinned <name> <version> <url> <sha256> <path insid
 }
 
 echo "[2/4] Installing sing-box v${SINGBOX_VER}..."
-install_pinned sing-box "$SINGBOX_VER" "$SINGBOX_URL" "$SINGBOX_SHA256" "sing-box-${SINGBOX_VER}-linux-${ARCH}/sing-box"
+install_pinned sing-box "$SINGBOX_VER" "$SINGBOX_URL" "$SINGBOX_SHA256" "$SINGBOX_SHA512" "sing-box-${SINGBOX_VER}-linux-${ARCH}/sing-box"
 setcap 'cap_net_bind_service=+ep' "${BIN_DIR}/sing-box" || true
 
 echo "[3/4] Installing AdGuardHome v${ADGUARD_VER}..."
@@ -121,13 +132,13 @@ if [[ -x "${BIN_DIR}/AdGuardHome" && -n "$AGH_HAVE" && "$AGH_HAVE" != "$ADGUARD_
       && "$(printf '%s\n%s\n' "$ADGUARD_VER" "$AGH_HAVE" | sort -V | tail -n1)" == "$AGH_HAVE" ]]; then
   echo "  -> AdGuardHome ${AGH_HAVE} (updated automatically, newer than the pinned ${ADGUARD_VER}) kept"
 else
-  install_pinned AdGuardHome "$ADGUARD_VER" "$ADGUARD_URL" "$ADGUARD_SHA256" "AdGuardHome/AdGuardHome"
+  install_pinned AdGuardHome "$ADGUARD_VER" "$ADGUARD_URL" "$ADGUARD_SHA256" "$ADGUARD_SHA512" "AdGuardHome/AdGuardHome"
 fi
 setcap 'cap_net_bind_service=+ep' "${BIN_DIR}/AdGuardHome" || true
 
 echo "[4/4] Installing lego v${LEGO_VER} (ACME) & wstunnel v${WSTUNNEL_VER}..."
-install_pinned lego "$LEGO_VER" "$LEGO_URL" "$LEGO_SHA256" "lego"
-install_pinned wstunnel "$WSTUNNEL_VER" "$WSTUNNEL_URL" "$WSTUNNEL_SHA256" "wstunnel"
+install_pinned lego "$LEGO_VER" "$LEGO_URL" "$LEGO_SHA256" "$LEGO_SHA512" "lego"
+install_pinned wstunnel "$WSTUNNEL_VER" "$WSTUNNEL_URL" "$WSTUNNEL_SHA256" "$WSTUNNEL_SHA512" "wstunnel"
 
 echo "Verified binaries in ${BIN_DIR}:"
 ls -lh "${BIN_DIR}"

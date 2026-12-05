@@ -33,7 +33,7 @@ param(
     [Parameter(Position = 0)]
     [ValidateSet('install', 'full', 'traffic', 'dns-only', 'off', 'status', 'uninstall', 'killswitch', 'wstunnel',
                  'protocol', '_apply_full', '_apply_traffic', '_apply_dnsonly', '_apply_off', '_apply_protocol', '_watch',
-                 '_resume')]
+                 '_resume', 'refresh', '_refresh')]
     [string]$Action = 'status',
 
     # on|off for killswitch and wstunnel; a protocol choice (F7) for 'protocol'.
@@ -1621,6 +1621,88 @@ function Set-Protocol([string]$Name) {
     Write-Output "Protocol: $Name ($mode mode restarted with it)."
 }
 
+function Get-PortalParams([string]$Url) {
+    # This device's parameters from its own portal page, fetched by sing-box: Go's TLS offers
+    # X25519MLKEM768, which the post-quantum-only portal requires (Windows PowerShell's does not).
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = "$InstallDir\sing-box.exe"
+    $psi.Arguments = "tools fetch `"$Url`""
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $outTask = $proc.StandardOutput.ReadToEndAsync()
+    $errTask = $proc.StandardError.ReadToEndAsync()
+    if (-not $proc.WaitForExit(90000)) {
+        try { $proc.Kill() } catch { }
+        throw "the portal did not answer within 90 s"
+    }
+    if ($proc.ExitCode -ne 0) {
+        $e = ([string]$errTask.Result).Trim()
+        throw "the portal could not be reached ($($e.Substring(0, [Math]::Min(160, $e.Length))))"
+    }
+    return [string]$outTask.Result
+}
+
+function Test-RefreshedParams($Old, $New) {
+    # The answer must be this device's parameters for this server, with well-formed keys.
+    if (-not $New) { return $false }
+    foreach ($k in @('domain', 'server_ipv4', 'sub_token', 'portal_port')) {
+        if ([string]$New.$k -ne [string]$Old.$k) { return $false }
+    }
+    $uuidRe = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    if ([string]$New.uuid -notmatch $uuidRe) { return $false }
+    if ($New.traffic_login -and [string]$New.traffic_login.uuid -notmatch $uuidRe) { return $false }
+    if ($Old.wg_client_private_key) {
+        if ([string]$New.wg_client_private_key -notmatch '^[A-Za-z0-9+/]{43}=$') { return $false }
+        if ([string]$New.wg_client_ip -notmatch '^\d{1,3}(\.\d{1,3}){3}/\d{1,2}$') { return $false }
+    }
+    return $true
+}
+
+function Update-ParamsFromPortal {
+    # Scheduled key rotation (server setting key_rotation_days): the server gives this device new
+    # keys, and the old ones keep working 14 more days. Once a day this fetches the device's
+    # parameters from its portal page; when the keys changed, the running mode restarts with them
+    # (the checks of Apply-Mode), and if they do not work here the previous ones come back.
+    Assert-Admin
+    if (-not (Test-Path $ParamsPath)) { return 'no parameters yet (install first)' }
+    $old = Get-Content -Path $ParamsPath -Raw | ConvertFrom-Json
+    $tok = [string]$old.sub_token
+    $dom = [string]$old.domain
+    $port = 0
+    if (-not [int]::TryParse([string]$old.portal_port, [ref]$port) -or $port -lt 1 -or $port -gt 65535 -or
+        $tok -notmatch '^ft_sec_([0-9a-f]{32}|[0-9a-f]{64})$' -or $dom -notmatch '^[A-Za-z0-9.-]{1,253}$') {
+        throw "params.json has no usable portal address; nothing was changed."
+    }
+    $raw = Get-PortalParams "https://${dom}:$port/sub/${tok}?format=params"
+    try { $new = $raw | ConvertFrom-Json } catch { $new = $null }
+    if (-not (Test-RefreshedParams $old $new)) {
+        throw "The portal's answer was not this device's parameters; nothing was changed."
+    }
+    $changed = @('uuid', 'wg_client_private_key', 'wg_client_ip', 'wg_preshared_key') |
+        Where-Object { [string]$new.$_ -ne [string]$old.$_ }
+    if ($old.traffic_login -and [string]$new.traffic_login.uuid -ne [string]$old.traffic_login.uuid) { $changed += 'traffic_login' }
+    if (-not $changed) { return 'keys unchanged' }
+    $prevFile = "$DataDir\params.previous.json"
+    Copy-Item -Path $ParamsPath -Destination $prevFile -Force
+    [System.IO.File]::WriteAllText($ParamsPath, $raw, [System.Text.UTF8Encoding]::new($false))
+    $mode = Get-CurrentMode
+    if ($mode -in @('full', 'traffic')) {
+        try {
+            Apply-Mode $mode | Out-Null
+        } catch {
+            $why = $_.Exception.Message
+            Copy-Item -Path $prevFile -Destination $ParamsPath -Force
+            try { Apply-Mode $mode | Out-Null } catch { }
+            throw "The new keys did not work on this network, so the previous ones are back (they keep working for 14 days after a rotation). ($why)"
+        }
+        return "new keys ($($changed -join ', ')); $mode restarted with them"
+    }
+    return "new keys ($($changed -join ', ')); used from the next start"
+}
+
 function Set-Wstunnel([string]$State) {
     # B6: WireGuard over WebSocket. Import the '?format=wg&wstunnel=1' profile into WireGuard
     # for Windows, then 'wstunnel on' before activating it.
@@ -1764,6 +1846,14 @@ function Install-Fortress {
         -MultipleInstances IgnoreNew -StartWhenAvailable -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
     Register-ScheduledTask -TaskPath $TaskFolder -TaskName 'autostart' -Action $bootAct -Trigger $bootTrig -Principal $principalSys -Settings $bootSet -Force | Out-Null
 
+    # Scheduled key rotation: once a day (and soon after a missed day), fetch this device's keys
+    # from its portal page and switch to new ones when the server rotated them.
+    $refAct = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$InstallDir\fortress.ps1`" _refresh"
+    $refTrig = New-ScheduledTaskTrigger -Daily -At '12:00' -RandomDelay (New-TimeSpan -Hours 4)
+    $refSet = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 15) `
+        -MultipleInstances IgnoreNew -StartWhenAvailable -RunOnlyIfNetworkAvailable
+    Register-ScheduledTask -TaskPath $TaskFolder -TaskName 'refresh' -Action $refAct -Trigger $refTrig -Principal $principalSys -Settings $refSet -Force | Out-Null
+
     # B8: per-user watchdog, every minute from logon, warns if the tunnel stays down.
     # conhost --headless keeps the console from flashing.
     $wAct = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$InstallDir\fortress.ps1`" _watch"
@@ -1784,7 +1874,7 @@ function Install-Fortress {
     $sched = New-Object -ComObject Schedule.Service
     $sched.Connect()
     $folder = $sched.GetFolder('SovereignFortress')
-    foreach ($tn in @('full', 'traffic', 'dnsonly', 'off', 'yogadns') + @($protoTasks | ForEach-Object { $_.N })) {
+    foreach ($tn in @('full', 'traffic', 'dnsonly', 'off', 'yogadns', 'refresh') + @($protoTasks | ForEach-Object { $_.N })) {
         try {
             $task = $folder.GetTask($tn)
             $sddl = $task.GetSecurityDescriptor(0xF)
@@ -1913,5 +2003,9 @@ switch ($Action) {
     'wstunnel'       { Set-Wstunnel $Value }
     '_watch'         { Invoke-Watch }
     '_resume'        { Invoke-Resume }
+    # Scheduled key rotation: the daily refresh task (SYSTEM), or 'refresh' by hand.
+    'refresh'        { if (Test-IsAdmin) { Invoke-Exclusive { Update-ParamsFromPortal } } else { Trigger-Task 'refresh' 200 } }
+    '_refresh'       { try { $r = Invoke-Exclusive { Update-ParamsFromPortal }; Write-AutostartLog "refresh: $(@($r) -join ' ')" }
+                       catch { Write-AutostartLog "refresh failed: $($_.Exception.Message)"; throw } }
     'status'         { Get-Status }
 }

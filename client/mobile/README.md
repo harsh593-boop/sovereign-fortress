@@ -17,6 +17,12 @@ Keep the page address private: it holds the phone's logins. `sudo fortressctl de
 
 Hysteria 2 (UDP 8443), TUIC v5 (UDP 443) and Fortress DNS use real Let's Encrypt certificates: leave `allowInsecure` / `insecure` off. The profiles fail over between VLESS-Reality (TCP 443), SS-2022 (TCP 10443), Hysteria 2 and TUIC automatically, so networks that block UDP fall back to TCP. With the backup route on (`cdn_host` on the server), the sing-box profiles and the NekoBox subscription (`Fortress-CDN`) also connect through a CDN (Amazon CloudFront), which they use when the server's own address is blocked; re-import the profile after the server turns it on.
 
+## Keys that change on their own
+With scheduled key rotation on the server (`key_rotation_days`), the phone's keys change every few months and the old ones stop working 14 days later. Let the app fetch them by itself:
+- **sing-box:** add the profile as a **remote** profile (Profiles → New profile → Type **Remote**, the profile's portal link as URL) and turn on **Auto update** (an interval of a day or less is plenty).
+- **NekoBox:** in the subscription group's settings, turn on automatic update.
+- **WireGuard app:** it cannot update itself: re-import the profile within the 14 days, or use WireGuard inside the sing-box profile (`wg`).
+
 ## Full mode: every DNS lookup through Fortress AdGuard
 The sing-box Full profile sends DNS to AdGuard over DoT inside the tunnel, answers plain DNS sent to any address, and refuses other DoT/DoQ and known DoH services so apps fall back to that captured DNS. Two phone settings can still route DNS around it:
 - **Android:** Settings → Network → **Private DNS**: **Off**, **Automatic**, or your own Fortress DNS hostname from the portal page (`<device id>.<dns name>`). Another provider's hostname (for example `dns.google`) is refused in Full mode.

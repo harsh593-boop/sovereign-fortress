@@ -5,7 +5,15 @@
 """Pin or bump a binary release (P3, P11).
 
 Downloads every platform asset of a release (Linux amd64 + arm64, and Windows amd64 where the
-client uses it), records each SHA-256 in server/binaries.lock, then runs the offline suite.
+client uses it), records its SHA-256 and SHA-512 in server/binaries.lock, then runs the offline
+suite. Before anything is recorded, each download must match:
+  - the digest GitHub keeps for the release asset;
+  - GitHub's signed statement about the file (Sigstore): the build provenance of sing-box and
+    lego (`gh attestation verify`), the immutable-release statement of wstunnel
+    (`gh release verify-asset`);
+  - for AdGuard Home (no attestations), the checksums on AdGuard's own site while it serves that
+    version, as fortress-agh-update.py requires;
+  - an existing SHA-256 pin of the same version (filling in SHA-512 never re-trusts a download).
 
   python tools/bump_versions.py singbox --latest-patch     newest 1.14.x (same minor)
   python tools/bump_versions.py singbox --version 1.14.5
@@ -25,6 +33,7 @@ import re
 import ssl
 import subprocess
 import sys
+import tempfile
 import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -93,13 +102,55 @@ def _get(url: str, timeout: int = 300) -> bytes:
         return r.read()
 
 
-def sha256_of(url: str) -> str:
-    h = hashlib.sha256()
+# Signed statements GitHub keeps for a release asset (Sigstore), measured for the pinned releases:
+#   provenance  the project's own build workflow made this file (sing-box, lego);
+#   release     the file is the one published in that immutable release (wstunnel).
+# AdGuard Home and WinSW have neither.
+ATTESTED = {"singbox": "provenance", "lego": "provenance", "wstunnel": "release"}
+ADGUARD_SITE = "https://static.adtidy.org/adguardhome/release/"
+
+
+def download(url: str, dest: pathlib.Path) -> tuple[str, str]:
+    """Save `url` to dest; return its (sha256, sha512)."""
+    h256, h512 = hashlib.sha256(), hashlib.sha512()
     req = urllib.request.Request(url, headers={"User-Agent": "sovereign-fortress-bump/1"})
-    with urllib.request.urlopen(req, context=_ctx(), timeout=300) as r:
+    with urllib.request.urlopen(req, context=_ctx(), timeout=300) as r, dest.open("wb") as f:
         while chunk := r.read(1 << 20):
-            h.update(chunk)
-    return h.hexdigest()
+            h256.update(chunk)
+            h512.update(chunk)
+            f.write(chunk)
+    return h256.hexdigest(), h512.hexdigest()
+
+
+def github_digests(repo: str, version: str) -> dict[str, str]:
+    """{asset name: sha256} as GitHub records them for the release."""
+    rel = json.loads(_get(f"https://api.github.com/repos/{repo}/releases/tags/v{version}", timeout=60))
+    return {a["name"]: a["digest"].split(":", 1)[1].lower() for a in rel.get("assets", [])
+            if str(a.get("digest", "")).startswith("sha256:")}
+
+
+def verify_attestation(path: pathlib.Path, repo: str, kind: str, version: str) -> None:
+    """Check GitHub's signed statement for the file (see ATTESTED), or stop."""
+    if kind == "provenance":
+        cmd = ["gh", "attestation", "verify", str(path), "--repo", repo]
+    else:
+        cmd = ["gh", "release", "verify-asset", f"v{version}", str(path), "-R", repo]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    if r.returncode != 0:
+        raise SystemExit(f"{path.name}: GitHub's signed {kind} statement does not check out "
+                         f"({' '.join(cmd[:3])}): {(r.stderr or r.stdout).strip()[-300:]}")
+
+
+def adguard_site_sha256(version: str, name: str) -> str:
+    """AdGuard's own site's checksum for `name`, if the site still serves this version; else ''."""
+    site_ver = json.loads(_get(ADGUARD_SITE + "version.json", timeout=60))["version"].lstrip("v")
+    if site_ver != version:
+        return ""
+    for line in _get(ADGUARD_SITE + "checksums.txt", timeout=60).decode().splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].lstrip("./") == name:
+            return parts[0].lower()
+    raise SystemExit(f"AdGuard's site serves {version} but lists no checksum for {name}")
 
 
 def latest_patch(repo: str, current: str) -> str:
@@ -118,17 +169,34 @@ def latest_patch(repo: str, current: str) -> str:
 
 
 def pin(component: str, version: str, only_missing: bool = False) -> dict[str, str]:
-    prefix, _repo, assets = COMPONENTS[component]
+    prefix, repo, assets = COMPONENTS[component]
     lock = read_lock()
+    same_version = lock.get(f"{prefix}_VER") == version
     out = {f"{prefix}_VER": version}
-    for suffix, tmpl in assets.items():
-        key = f"{prefix}_{suffix}_SHA256"
-        if only_missing and lock.get(key) and lock.get(f"{prefix}_VER") == version:
-            continue
-        url = tmpl.format(v=version)
-        print(f"  {component} {version} {suffix}: downloading {url.rsplit('/', 1)[-1]}...", flush=True)
-        out[key] = sha256_of(url)
-        print(f"    sha256 {out[key]}")
+    gh = github_digests(repo, version)
+    with tempfile.TemporaryDirectory() as td:
+        for suffix, tmpl in assets.items():
+            k256, k512 = f"{prefix}_{suffix}_SHA256", f"{prefix}_{suffix}_SHA512"
+            if only_missing and same_version and lock.get(k256) and lock.get(k512):
+                continue
+            url = tmpl.format(v=version)
+            name = url.rsplit("/", 1)[-1]
+            print(f"  {component} {version} {suffix}: downloading {name}...", flush=True)
+            sha256, sha512 = download(url, pathlib.Path(td) / name)
+            if same_version and lock.get(k256) and lock[k256] != sha256:
+                raise SystemExit(f"{name}: SHA-256 {sha256} differs from the pinned {lock[k256]}; not recording anything")
+            if gh.get(name) and gh[name] != sha256:
+                raise SystemExit(f"{name}: SHA-256 differs from the digest GitHub records for the release")
+            if component in ATTESTED:
+                verify_attestation(pathlib.Path(td) / name, repo, ATTESTED[component], version)
+                print(f"    GitHub's signed {ATTESTED[component]} statement: verified")
+            if component == "adguard":
+                site = adguard_site_sha256(version, name)
+                if site and site != sha256:
+                    raise SystemExit(f"{name}: AdGuard's site lists another checksum; not recording anything")
+                print(f"    AdGuard's site: {'agrees' if site else 'serves a newer version (not compared)'}")
+            out[k256], out[k512] = sha256, sha512
+            print(f"    sha256 {sha256}\n    sha512 {sha512}")
     return out
 
 

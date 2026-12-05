@@ -160,6 +160,12 @@ ssh_pq_only = false
 # 3.12) cannot. Needs OpenSSL 3.5 on the server (Ubuntu 26.04); a real handshake checks it after
 # each deploy and undoes it if it fails. deploy.sh reads FORTRESS_PORTAL_PQ_ONLY.
 portal_pq_only = true
+# New UUIDs and WireGuard keys for every device every N days (30-365; 0 = off). The previous ones
+# keep working 14 more days while the Windows client's daily refresh task and the phone apps'
+# profile auto-update fetch the new ones from the portal; a device offline longer than that
+# needs a manual re-sync. The vault must be unlocked when it is due. deploy.sh reads
+# FORTRESS_KEY_ROTATION_DAYS.
+key_rotation_days = 0
 
 # Devices that get their own ClientID. The public resolver answers only these (and the VPN).
 # Names: 1-20 of a-z, 0-9 and "-". deploy.sh adds names that are missing (FORTRESS_DEVICES,

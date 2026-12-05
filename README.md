@@ -118,7 +118,7 @@ A future quantum computer threatens the key exchange (X25519, ECDH) and signatur
 | VLESS-Reality | X25519 only | AES-GCM | **no**: sing-box's Reality client offers only X25519, whatever fingerprint is set (Reality's authentication is built on it) |
 | Portal (TCP 8443) | X25519MLKEM768 only (`portal_pq_only`, default on): a client that offers only X25519 is refused | AES-GCM, TLS 1.3 only, no session tickets | **yes** on Ubuntu 26.04 (OpenSSL 3.5); X25519 only on Ubuntu 24.04 (OpenSSL 3.0 has no ML-KEM, so the setting is skipped) |
 | SSH to the server (`fortress_sync.py`) | mlkem768x25519-sha256 | AES | **yes** with OpenSSH 9.9 or newer on the server (Ubuntu 26.04); Ubuntu 24.04's OpenSSH 9.6 only has sntrup761, which no Python library implements, so curve25519 there. `ssh_pq_only = true` (off by default) makes the server accept nothing else (below) |
-| Vault on disk | none (passphrase, PBKDF2 600 000 rounds) | AES-256-GCM | yes |
+| Vault on disk | none (passphrase, Argon2id: 64 MiB, 3 passes, 4 lanes) | AES-256-GCM | yes |
 
 What that means:
 - `auto` already tries the post-quantum protocols first (Hysteria 2, TUIC, Salamander over UDP and AnyTLS over TCP, whichever is fastest on the network) and falls back to VLESS-Reality or the backup route, which are not post-quantum inside, only when none of them gets through; the Windows window then says so. For traffic that must stay secret for many years, pick **`quantum-safe`**: the same post-quantum protocols, then WireGuard with its pre-shared key, and never anything else. `stealth` (VLESS-Reality) is not post-quantum. `auto` never uses Shadowsocks-2022 (no forward secrecy). The Windows window shows the protection of the protocol in use ("Protection": post-quantum, forward secrecy, or neither). Most traffic inside the tunnel is HTTPS, which modern browsers already protect with X25519MLKEM768 end to end; the VPN layer protects which sites you visit.
@@ -126,6 +126,8 @@ What that means:
 - Signatures (certificates, Reality's key, SSH host keys) matter only at the moment of connecting; a future quantum computer cannot use them against traffic recorded today. Public CAs do not issue post-quantum certificates yet.
 - **Post-quantum required** where only Fortress's own apps connect: AnyTLS and TUIC refuse a client without X25519MLKEM768 (`pq_quic_only`, default on, for the QUIC protocols). `ssh_pq_only = true` (`FORTRESS_SSH_PQ_ONLY=true` on a deploy; off by default) makes SSH accept only `mlkem768x25519-sha256` and `sntrup761x25519`. SSH carries the vault passphrase, so this protects it against "record now, decrypt later". Fortress's tools do it; Windows' built-in `ssh` (9.5) and older SSH apps then cannot log in. Deploy skips it on an OpenSSH without ML-KEM, tests the setting with `sshd -t` before reloading, and a reload never ends an open session. Check a new login before closing the one you have.
 - **The portal accepts only X25519MLKEM768** (`portal_pq_only`, default on), because it hands out every key. sing-box apps, current browsers and Python 3.14.6 or newer (OpenSSL 3.5) can do it; Python 3.12 on Windows (OpenSSL 3.0) cannot, so run `tests/verify_live.py` and `fortress_sync.py --portal-url` with a newer Python (syncing over SSH is unaffected). An app or browser without ML-KEM gets no connection: `FORTRESS_PORTAL_PQ_ONLY=false` on a deploy turns it off. Deploy applies it only where the server's OpenSSL has ML-KEM, checks a real handshake afterwards and undoes it if that fails. Fortress DNS and wstunnel have no setting for it.
+- **Scheduled key rotation** (`key_rotation_days`, off by default; `FORTRESS_KEY_ROTATION_DAYS=90` on a deploy): every N days (30-365) a daily server timer gives each device new UUIDs (VLESS, TUIC, the backup route's VMess) and a new WireGuard key pair, pre-shared key and address. The previous ones keep working 14 more days. Meanwhile the Windows client's daily `refresh` task fetches its new parameters from the portal (with post-quantum TLS, through `sing-box tools fetch`) and restarts the running mode with them, putting the previous ones back if they do not connect; on a phone, turn on the sing-box app's profile auto-update. A device offline for the whole grace period needs a normal re-sync. The timer works only while the vault is unlocked, and re-seals it with the in-RAM key.
+- **Secrets at rest and in use:** the vault's key comes from the passphrase through Argon2id (memory-hard, RFC 9106's second recommended setting); a vault from before still opens and moves to Argon2id at the next deploy. Portal and DoH tokens are 256-bit (new devices at once; existing ones with `fortressctl rotate --protocol tokens`, which needs a re-import). Every downloaded program is checked against a pinned SHA-256 and SHA-512; `tools/bump_versions.py` also verifies GitHub's signed build provenance (sing-box, lego) or signed release (wstunnel) before pinning a version.
 
 #### Not post-quantum yet, and why
 | Part | Why it cannot be upgraded today | What would fix it |
@@ -228,7 +230,7 @@ While the server is locked, a PC in Full mode with the kill switch on has no int
 
 ## Upgrade
 - **Fortress:** `git pull`, then run the same `deploy.sh` command again. Keys, devices and settings are kept; deploy says when clients need a re-sync.
-- **Pinned binaries:** `python tools/bump_versions.py singbox --latest-patch` (or `all --fill-missing`) updates `server/binaries.lock` with new versions and SHA-256 sums and runs the offline suite; deploy then installs them.
+- **Pinned binaries:** `python tools/bump_versions.py singbox --latest-patch` (or `all --fill-missing`) updates `server/binaries.lock` with new versions and SHA-256 and SHA-512 sums (after checking GitHub's digest and, where the project publishes one, its signed provenance) and runs the offline suite; deploy then installs them.
 - **Windows client:** `python tools\fortress_sync.py sync`, then `fortress.ps1 install` again (administrator).
 - **OS release upgrades** (for example Ubuntu 24.04 to 26.04): lock the vault first (`sudo python3 -I /opt/fortress/server/fortress-vault.py lock`), upgrade and reboot, then unlock and run `deploy.sh` again.
 
@@ -236,7 +238,7 @@ While the server is locked, a PC in Full mode with the kill switch on has no int
 - **Windows:** `fortress.ps1 off`, then `fortress.ps1 uninstall` (administrator). This restores the DNS and firewall state from before the first mode, removes the services and tasks, and gives back anything a hook set aside.
 - **Server:**
   ```
-  sudo systemctl disable --now fortress-renew.timer fortress-duckdns.timer fortress-nginx fortress-portal wstunnel fortress-wg sing-box adguardhome fortress-dns-vip
+  sudo systemctl disable --now fortress-renew.timer fortress-duckdns.timer fortress-agh-update.timer fortress-rotate.timer fortress-nginx fortress-portal wstunnel fortress-wg sing-box adguardhome fortress-dns-vip
   sudo rm -f /etc/systemd/system/{fortress-*,adguardhome,sing-box,wstunnel}.{service,timer} /etc/sudoers.d/fortress /etc/sysctl.d/99-fortress.conf
   sudo systemctl daemon-reload
   sudo umount /mnt/fortress-ram; sudo rm -rf /opt/fortress /var/lib/fortress
@@ -455,7 +457,7 @@ Either way, the VPN cannot connect from an IPv6-only network.
 
 ### How it is built
 **Server**
-- **RAM-only secrets:** every secret (keys, passwords, tokens, the TLS private keys) and every rendered config lives in a `tmpfs` at `/mnt/fortress-ram` (64 MB, mode 0750), owned per service. On disk there is only the encrypted vault `/var/lib/fortress/vault.enc` (AES-256-GCM, key derived from the passphrase with PBKDF2-HMAC-SHA256) and public, SHA-256-verified binaries in `/opt/fortress/bin`. `fortress-vault.py lock --purge-ram` wipes the RAM copy and stops the VPN while SSH stays up.
+- **RAM-only secrets:** every secret (keys, passwords, tokens, the TLS private keys) and every rendered config lives in a `tmpfs` at `/mnt/fortress-ram` (64 MB, mode 0750), owned per service. On disk there is only the encrypted vault `/var/lib/fortress/vault.enc` (AES-256-GCM, key derived from the passphrase with Argon2id) and public binaries verified by SHA-256 and SHA-512 in `/opt/fortress/bin`. `fortress-vault.py lock --purge-ram` wipes the RAM copy and stops the VPN while SSH stays up.
 - **No secrets on disk otherwise:** disk swap and core dumps are off (compressed RAM swap with zram instead), journald is volatile (`RuntimeMaxUse=8M`), services run as their own accounts in hardened systemd units.
 - **VPN (sing-box, pinned in `server/binaries.lock`), wstunnel and WireGuard:**
   1. **VLESS + XTLS-Vision + Reality** (TCP 443): borrows a real site's TLS handshake; the primary protocol for filtered networks.

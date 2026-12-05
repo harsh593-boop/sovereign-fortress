@@ -25,6 +25,7 @@ import pathlib
 import re
 import secrets
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -305,6 +306,7 @@ def validate_feature_settings(sec: dict) -> None:
     pq_quic_only(sec)
     ssh_pq_only(sec)
     portal_pq_only(sec)
+    key_rotation_days(sec)
     parse_bool(sec.get("duckdns_follow_ip", True), "duckdns_follow_ip")
     validate_dns_provider(sec.get("dns_provider", DEFAULT_DNS_PROVIDER))
     if sec.get("cdn_host"):
@@ -382,14 +384,14 @@ def ensure_device_logins(sec: dict) -> list[str]:
                         "wg_ip": str(sec.get("wg_client_ip") or "10.8.0.2/24").split("/")[0],
                         "sub_token": sec["sub_token"], "traffic": _new_login()}
         added.append(heir)
-    used = {v["wg_ip"] for v in logins.values()}
+    used = {v["wg_ip"] for v in logins.values()} | {v["previous"]["wg_ip"] for v in logins.values() if v.get("previous")}
     for name in names:
         if name in logins:
             continue
         priv, pub = _wg_keypair()
         ip = _free_wg_ip(used)
         used.add(ip)
-        logins[name] = {**_new_login(), "wg_private_key": priv, "wg_public_key": pub, "wg_ip": ip, "sub_token": "ft_sec_" + secrets.token_hex(16), "traffic": _new_login()}
+        logins[name] = {**_new_login(), "wg_private_key": priv, "wg_public_key": pub, "wg_ip": ip, "sub_token": new_sub_token(), "traffic": _new_login()}
         added.append(name)
     for login in logins.values():   # devices from before pre-shared keys get one now
         if not login.get("wg_psk"):
@@ -417,10 +419,76 @@ def rotate_device_logins(sec: dict, group: str) -> None:
                 login["wg_private_key"], login["wg_public_key"] = _wg_keypair()
                 login["wg_psk"] = _wg_psk()
             elif field == "sub_token":
-                login["sub_token"] = "ft_sec_" + secrets.token_hex(16)
+                login["sub_token"] = new_sub_token()
             else:
                 login[field] = fresh()[field]
                 login["traffic"][field] = fresh()[field]
+
+
+# Scheduled key rotation (setting key_rotation_days, 0 = off): every device gets a new UUID (its
+# VLESS, TUIC and backup-route VMess key, for itself and its -traffic login) and a new WireGuard
+# key pair, pre-shared key and address. The previous ones keep working for this grace period,
+# while the Windows client's daily refresh task and the phone apps' profile auto-update fetch the
+# new ones from the portal; then the server drops them.
+KEY_ROTATION_GRACE_DAYS = 14
+KEY_ROTATION_MIN_DAYS = 30
+
+
+def key_rotation_days(sec: dict) -> int:
+    raw = str(sec.get("key_rotation_days", 0)).strip()
+    if not re.fullmatch(r"\d{1,3}", raw) or not (int(raw) == 0 or KEY_ROTATION_MIN_DAYS <= int(raw) <= 365):
+        raise SystemExit(f"key_rotation_days must be 0 (off) or {KEY_ROTATION_MIN_DAYS}-365, not {raw!r}")
+    return int(raw)
+
+
+def rotate_device_keys(sec: dict, now: int) -> None:
+    logins = sec.get("device_logins") or {}
+    used = {lg["wg_ip"] for lg in logins.values()}
+    for lg in logins.values():
+        lg["previous"] = {"uuid": lg["uuid"], "traffic_uuid": lg["traffic"]["uuid"],
+                          "wg_public_key": lg["wg_public_key"], "wg_psk": lg.get("wg_psk", ""),
+                          "wg_ip": lg["wg_ip"], "until": now + KEY_ROTATION_GRACE_DAYS * 86400}
+        lg["uuid"], lg["traffic"]["uuid"] = str(uuid.uuid4()), str(uuid.uuid4())
+        lg["wg_private_key"], lg["wg_public_key"] = _wg_keypair()
+        lg["wg_psk"] = _wg_psk()
+        lg["wg_ip"] = _free_wg_ip(used | {lg["previous"]["wg_ip"]})
+        used.add(lg["wg_ip"])
+    sec["keys_rotated_at"] = now
+
+
+def scheduled_rotation(sec: dict, now: int) -> str:
+    """What the daily timer does: 'rotated', 'expired' (a grace period ended), 'started' (the
+    clock started: the first run after the setting was switched on) or '' (nothing)."""
+    logins = sec.get("device_logins") or {}
+    expired = False
+    for lg in logins.values():
+        if lg.get("previous") and int(lg["previous"].get("until", 0)) <= now:
+            del lg["previous"]
+            expired = True
+    days = key_rotation_days(sec)
+    if not days or not logins:
+        return "expired" if expired else ""
+    last = int(sec.get("keys_rotated_at") or 0)
+    if not last:
+        sec["keys_rotated_at"] = now
+        return "expired" if expired else "started"
+    if now - last >= days * 86400 and not any(lg.get("previous") for lg in logins.values()):
+        rotate_device_keys(sec, now)
+        return "rotated"
+    return "expired" if expired else ""
+
+
+def uuid_users(sec: dict) -> list[tuple[str, str, dict]]:
+    """(name, uuid, login) for VLESS, TUIC and VMess: every login's UUID and, during a rotation's
+    grace period, its previous one under the same name (so routing treats both alike)."""
+    out = [(n, lg["uuid"], lg) for n, lg in vpn_users(sec)]
+    for name, lg in sorted((sec.get("device_logins") or {}).items()):
+        prev = lg.get("previous") or {}
+        if prev.get("uuid"):
+            out.append((name, prev["uuid"], lg))
+        if prev.get("traffic_uuid"):
+            out.append((name + TRAFFIC_SUFFIX, prev["traffic_uuid"], lg["traffic"]))
+    return out
 
 
 def vpn_users(sec: dict) -> list[tuple[str, dict]]:
@@ -712,50 +780,101 @@ def read_passphrase(args: argparse.Namespace, confirm: bool = False) -> str:
     return pw
 
 
-def _derive_key(passphrase: str, salt: bytes) -> bytes:
-    kdf = PBKDF2HMAC(
-        algorithm=hashes.SHA256(),
-        length=32,
-        salt=salt,
-        iterations=600_000,
-        backend=default_backend(),
-    )
-    return kdf.derive(passphrase.encode("utf-8"))
+# The passphrase becomes the vault key through a KDF header kept beside the ciphertext:
+#   v2 (SFVAULT2): a 16-byte salt for PBKDF2-SHA256, 600,000 rounds. Still opened; written only
+#                  where Argon2id is missing (cryptography older than 44).
+#   v3 (SFVAULT3): Argon2id (RFC 9106's second recommended setting: 64 MiB, 3 passes, 4 lanes).
+#                  Memory-hard, so guessing the passphrase on GPUs or ASICs costs far more. The
+#                  header (KDF id, memory, passes, lanes, salt) is authenticated with the data.
+VAULT_MAGIC3 = b"SFVAULT3"
+KDF_ARGON2ID = 1
+ARGON2_MEMORY_KIB, ARGON2_PASSES, ARGON2_LANES = 64 * 1024, 3, 4
+_ARGON2_HDR = struct.Struct("!BIBB")   # kdf id, memory (KiB), passes, lanes; then the 16-byte salt
+
+
+def _argon2id(salt: bytes, memory_kib: int, passes: int, lanes: int, secret: bytes) -> bytes:
+    from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
+    return Argon2id(salt=salt, length=32, iterations=passes, lanes=lanes, memory_cost=memory_kib).derive(secret)
+
+
+def argon2_available() -> bool:
+    try:
+        _argon2id(b"\0" * 16, 8, 1, 1, b"probe")
+        return True
+    except Exception:  # noqa: BLE001 - ImportError or UnsupportedAlgorithm (old cryptography/OpenSSL)
+        return False
+
+
+def new_kdf_header() -> bytes:
+    """A fresh salt with the KDF settings for a new seal: Argon2id where available, else PBKDF2."""
+    salt = os.urandom(16)
+    if argon2_available():
+        return _ARGON2_HDR.pack(KDF_ARGON2ID, ARGON2_MEMORY_KIB, ARGON2_PASSES, ARGON2_LANES) + salt
+    return salt
+
+
+def _derive_key(passphrase: str, hdr: bytes) -> bytes:
+    secret = passphrase.encode("utf-8")
+    if len(hdr) == 16:   # v2: the salt alone
+        return PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=hdr, iterations=600_000,
+                          backend=default_backend()).derive(secret)
+    if len(hdr) != _ARGON2_HDR.size + 16:
+        raise ValueError("Invalid vault header or corrupt file")
+    kdf, mem, passes, lanes = _ARGON2_HDR.unpack(hdr[:_ARGON2_HDR.size])
+    # Bounds, so a tampered header cannot make an unlock eat the server's memory.
+    if kdf != KDF_ARGON2ID or not (8 * lanes <= mem <= 1024 * 1024 and 1 <= passes <= 16 and 1 <= lanes <= 16):
+        raise ValueError("Invalid vault header or corrupt file")
+    return _argon2id(hdr[_ARGON2_HDR.size:], mem, passes, lanes, secret)
 
 
 def seal_vault(bundle: dict, passphrase: str | None, out_path: pathlib.Path | None = None, *,
                salt: bytes | None = None, key: bytes | None = None) -> tuple[bytes, bytes]:
     """Encrypt `bundle` to out_path (default: VAULT_PATH, read at call time). Pass a passphrase
-    (fresh salt), or a salt+key pair taken from an earlier unseal so unattended jobs can
-    re-seal without the passphrase (B1). Every seal uses a fresh random nonce. Returns (salt, key)."""
+    (fresh salt and KDF settings), or a salt+key pair taken from an earlier unseal so unattended
+    jobs can re-seal without the passphrase (B1); `salt` is then the whole KDF header, which keeps
+    the vault's format. Every seal uses a fresh random nonce. Returns (salt, key)."""
     out_path = out_path or VAULT_PATH
     out_path.parent.mkdir(parents=True, exist_ok=True)
     if key is None:
         if not passphrase:
             raise ValueError("seal_vault needs a passphrase or a salt+key pair")
-        salt = os.urandom(16)
+        salt = new_kdf_header()
         key = _derive_key(passphrase, salt)
-    assert salt is not None and len(salt) == 16 and len(key) == 32
+    assert salt is not None and len(salt) in (16, _ARGON2_HDR.size + 16) and len(key) == 32
     nonce = os.urandom(12)
     plaintext = json.dumps(bundle, sort_keys=True).encode("utf-8")
-    ct = AESGCM(key).encrypt(nonce, plaintext, VAULT_MAGIC)
+    if len(salt) == 16:
+        head, aad = VAULT_MAGIC + salt, VAULT_MAGIC
+    else:
+        head = aad = VAULT_MAGIC3 + bytes([len(salt)]) + salt
+    ct = AESGCM(key).encrypt(nonce, plaintext, aad)
     tmp = out_path.with_suffix(".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "wb") as f:
-        f.write(VAULT_MAGIC + salt + nonce + ct)
+        f.write(head + nonce + ct)
     tmp.replace(out_path)
     return salt, key
 
 
+def vault_kdf(in_path: pathlib.Path | None = None) -> str:
+    """Which KDF a sealed vault uses: 'argon2id' or 'pbkdf2' (for checks and status)."""
+    return "argon2id" if (in_path or VAULT_PATH).read_bytes()[:8] == VAULT_MAGIC3 else "pbkdf2"
+
+
 def unseal_vault_with_key(passphrase: str, in_path: pathlib.Path | None = None) -> tuple[dict, bytes, bytes]:
     raw = (in_path or VAULT_PATH).read_bytes()
-    if len(raw) < len(VAULT_MAGIC) + 28 or raw[: len(VAULT_MAGIC)] != VAULT_MAGIC:
+    magic = raw[:8]
+    if magic == VAULT_MAGIC and len(raw) >= 8 + 28:
+        salt, aad, rest = raw[8:24], VAULT_MAGIC, raw[24:]
+    elif magic == VAULT_MAGIC3 and len(raw) > 9 and len(raw) >= 9 + raw[8] + 28:
+        n = raw[8]
+        salt, rest = raw[9:9 + n], raw[9 + n:]
+        aad = raw[:9 + n]
+    else:
         raise ValueError("Invalid vault header or corrupt file")
-    salt = raw[8:24]
-    nonce = raw[24:36]
-    ct = raw[36:]
+    nonce, ct = rest[:12], rest[12:]
     key = _derive_key(passphrase, salt)
-    pt = AESGCM(key).decrypt(nonce, ct, VAULT_MAGIC)
+    pt = AESGCM(key).decrypt(nonce, ct, aad)
     return json.loads(pt.decode("utf-8")), salt, key
 
 
@@ -789,6 +908,12 @@ def new_cdn_path() -> str:
     return "/" + secrets.token_urlsafe(18)
 
 
+def new_sub_token() -> str:
+    """A device's portal token: it opens every key of that device, so 256 random bits (tokens
+    from before were 128 bits and keep working until `fortressctl rotate tokens`)."""
+    return "ft_sec_" + secrets.token_hex(32)
+
+
 def new_anytls_label() -> str:
     """The random first label of the post-quantum TCP route's name (64 bits, DNS-safe)."""
     return secrets.token_hex(8)
@@ -804,7 +929,7 @@ ROTATION_GROUPS = {
     "anytls": lambda: {"anytls_password": secrets.token_urlsafe(24)},
     "shadowsocks": _gen_shadowsocks,
     "wireguard": _gen_wireguard,
-    "tokens": lambda: {"sub_token": "ft_sec_" + secrets.token_hex(16), "doh_token": "doh_" + secrets.token_hex(12),
+    "tokens": lambda: {"sub_token": new_sub_token(), "doh_token": "doh_" + secrets.token_hex(32),
                        "wstunnel_path_prefix": secrets.token_urlsafe(18), "cdn_path": new_cdn_path(),
                        "anytls_label": new_anytls_label()},
 }
@@ -1264,11 +1389,11 @@ def render_configs(sec: dict) -> None:
         for inbound in sb_cfg["inbounds"]:
             kind = inbound["type"]
             if kind == "vless":
-                inbound["users"] = [{"name": n, "uuid": lg["uuid"], "flow": "xtls-rprx-vision"} for n, lg in users]
+                inbound["users"] = [{"name": n, "uuid": u, "flow": "xtls-rprx-vision"} for n, u, _ in uuid_users(sec)]
             elif kind == "hysteria2":
                 inbound["users"] = [{"name": n, "password": lg["hy2_password"]} for n, lg in users]
             elif kind == "tuic":
-                inbound["users"] = [{"name": n, "uuid": lg["uuid"], "password": lg["tuic_password"]} for n, lg in users]
+                inbound["users"] = [{"name": n, "uuid": u, "password": lg["tuic_password"]} for n, u, lg in uuid_users(sec)]
             elif kind == "shadowsocks":
                 # SS-2022 multi-user: the inbound keeps the server PSK; clients send "PSK:userkey".
                 inbound["users"] = [{"name": n, "password": lg["ss2022_key"]} for n, lg in users]
@@ -1299,7 +1424,7 @@ def render_configs(sec: dict) -> None:
             raise SystemExit("cdn_path missing or malformed; run `fortressctl unlock` to upgrade")
         validate_cdn_host(sec["cdn_host"], sec)
         tls_dir = (RAM_DIR / "tls").as_posix()
-        vmess_users = [{"name": n, "uuid": lg["uuid"]} for n, lg in users] or [{"name": "fortress", "uuid": sec["uuid"]}]
+        vmess_users = [{"name": n, "uuid": u} for n, u, _ in uuid_users(sec)] or [{"name": "fortress", "uuid": sec["uuid"]}]
         sb_cfg["inbounds"].append({
             "type": "vmess", "tag": CDN_INBOUND_TAG, "listen": "127.0.0.1", "listen_port": CDN_PORT,
             "users": vmess_users,
@@ -1383,6 +1508,9 @@ def render_configs(sec: dict) -> None:
              "ListenPort = 51820", "MTU = 1380", ""]
     peers = [(n, lg["wg_public_key"], lg["wg_ip"], lg.get("wg_psk", ""))
              for n, lg in sorted((sec.get("device_logins") or {}).items())]
+    peers += [(f"{n} (previous keys, until the rotation's grace period ends)", lg["previous"]["wg_public_key"],
+               lg["previous"]["wg_ip"], lg["previous"].get("wg_psk", ""))
+              for n, lg in sorted((sec.get("device_logins") or {}).items()) if lg.get("previous")]
     if not peers:  # before P8: the one shared peer
         peers = [("shared", sec["wg_client_public_key"], "10.8.0.2", "")]
     for name, pub, ip, psk in peers:  # P8: one peer per device, so devices can use WireGuard at once
@@ -1551,6 +1679,8 @@ def _feature_settings(args: argparse.Namespace) -> dict:
         out["ssh_pq_only"] = parse_bool(args.ssh_pq_only, "ssh_pq_only")
     if getattr(args, "portal_pq_only", ""):  # the portal refuses classical-only clients
         out["portal_pq_only"] = parse_bool(args.portal_pq_only, "portal_pq_only")
+    if getattr(args, "key_rotation_days", ""):  # scheduled key rotation (0 = off)
+        out["key_rotation_days"] = key_rotation_days({"key_rotation_days": args.key_rotation_days})
     if getattr(args, "cdn_host", ""):  # F6; "off" switches the backup route off again
         out["cdn_host"] = "" if args.cdn_host == "off" else validate_cdn_host(args.cdn_host, {"domain": args.domain})
     validate_feature_settings(out)
@@ -1710,6 +1840,34 @@ def cmd_rotate(args: argparse.Namespace) -> None:
     if not args.no_restart:
         _restart_services()
     print(f"Rotated: {', '.join(groups)}. Every client must re-sync (fortress_sync.py sync or the portal).")
+
+
+def cmd_auto_rotate(args: argparse.Namespace) -> None:
+    """The daily timer (fortress-rotate.timer): scheduled key rotation with a grace period, see
+    KEY_ROTATION_GRACE_DAYS. Unattended: re-seals with the in-RAM key, never the passphrase,
+    and does nothing while the vault is locked."""
+    rk = _ram_key()
+    if rk is None:
+        print("Vault locked; no scheduled rotation.")
+        return
+    sec = _load_runtime_secrets()
+    what = scheduled_rotation(sec, int(time.time()))
+    if not what:
+        print("Keys are current.")
+        return
+    if what == "rotated" and VAULT_PATH.exists():
+        backup = VAULT_PATH.with_name(f"{VAULT_PATH.name}.bak-{time.strftime('%Y%m%d-%H%M%S')}")
+        shutil.copy2(VAULT_PATH, backup)
+        os.chmod(backup, 0o600)
+    render_configs(sec)
+    seal_vault(_bundle(sec), None, salt=rk[0], key=rk[1])
+    if what in ("rotated", "expired") and not args.no_restart:
+        # Only the services whose logins changed; the portal reads portal.json on every request.
+        subprocess.run(["systemctl", "try-restart", "sing-box", "fortress-wg"], check=False)
+    print({"rotated": f"New device keys; the previous ones work for {KEY_ROTATION_GRACE_DAYS} more days "
+                      "while clients refresh from the portal.",
+           "expired": "Previous device keys removed (grace period over).",
+           "started": f"Scheduled rotation on: first new keys in {key_rotation_days(sec)} days."}[what])
 
 
 def cmd_admin_password_reset(args: argparse.Namespace) -> None:
@@ -1915,6 +2073,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="SSH accepts only post-quantum key exchange (default false); empty keeps the stored value")
         p.add_argument("--portal-pq-only", dest="portal_pq_only", default="", choices=["", "true", "false"],
                        help="The portal accepts only X25519MLKEM768 (default true); empty keeps the stored value")
+        p.add_argument("--key-rotation-days", dest="key_rotation_days", default="",
+                       help=f"New device UUIDs and WireGuard keys every N days ({KEY_ROTATION_MIN_DAYS}-365; 0 = off, "
+                            "the default); empty keeps the stored value")
         p.add_argument("--cdn-host", dest="cdn_host", default="",
                        help="F6 backup route: the CDN name clients dial (e.g. a CloudFront distribution's "
                             "<id>.cloudfront.net); empty keeps the stored one, 'off' disables")
@@ -1938,6 +2099,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_rot.add_argument("--protocol", choices=["all", *ROTATION_GROUPS], default="all")
     p_rot.add_argument("--pass-stdin", action="store_true", help=pass_help)
     p_rot.add_argument("--no-restart", action="store_true")
+    p_ar = sub.add_parser("auto-rotate", help="Scheduled key rotation (daily timer; key_rotation_days)")
+    p_ar.add_argument("--no-restart", action="store_true")
 
     p_lk = sub.add_parser("lock")
     p_lk.add_argument("--purge-ram", action="store_true")
@@ -1967,6 +2130,7 @@ def main() -> int:
         "client-params": cmd_client_params,
         "admin-password-reset": cmd_admin_password_reset,
         "rotate": cmd_rotate,
+        "auto-rotate": cmd_auto_rotate,
         "preflight": cmd_preflight,
         "features": cmd_features,
         "device": cmd_device,

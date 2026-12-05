@@ -44,21 +44,22 @@ jobs:
         run: |
           set -euo pipefail
           pin() { sed -n "s/^$1=//p" server/binaries.lock; }
-          fetch() {  # url sha256 out
-            curl -fsSL --retry 3 -o "$3" "$1"
-            echo "$2  $3" | sha256sum -c -
+          fetch() {  # url sha256 sha512 out
+            curl -fsSL --retry 3 -o "$4" "$1"
+            echo "$2  $4" | sha256sum -c -
+            echo "$3  $4" | sha512sum -c -
           }
           mkdir -p "$RUNNER_TEMP/bin"
           v="$(pin SINGBOX_VER)"
           fetch "https://github.com/SagerNet/sing-box/releases/download/v${v}/sing-box-${v}-linux-amd64.tar.gz" \
-            "$(pin SINGBOX_LINUX_AMD64_SHA256)" "$RUNNER_TEMP/sb.tgz"
+            "$(pin SINGBOX_LINUX_AMD64_SHA256)" "$(pin SINGBOX_LINUX_AMD64_SHA512)" "$RUNNER_TEMP/sb.tgz"
           # Whole archives are extracted (member names may carry a "./" prefix), as install-binaries.sh does.
           mkdir -p "$RUNNER_TEMP/sb" "$RUNNER_TEMP/agh"
           tar -xzf "$RUNNER_TEMP/sb.tgz" -C "$RUNNER_TEMP/sb"
           install -m 0755 "$(find "$RUNNER_TEMP/sb" -type f -name sing-box | head -n 1)" "$RUNNER_TEMP/bin/sing-box"
           v="$(pin ADGUARD_VER)"
           fetch "https://github.com/AdguardTeam/AdGuardHome/releases/download/v${v}/AdGuardHome_linux_amd64.tar.gz" \
-            "$(pin ADGUARD_LINUX_AMD64_SHA256)" "$RUNNER_TEMP/agh.tgz"
+            "$(pin ADGUARD_LINUX_AMD64_SHA256)" "$(pin ADGUARD_LINUX_AMD64_SHA512)" "$RUNNER_TEMP/agh.tgz"
           tar -xzf "$RUNNER_TEMP/agh.tgz" -C "$RUNNER_TEMP/agh"
           install -m 0755 "$(find "$RUNNER_TEMP/agh" -type f -name AdGuardHome | head -n 1)" "$RUNNER_TEMP/bin/AdGuardHome"
           echo "FORTRESS_SINGBOX=$RUNNER_TEMP/bin/sing-box" >> "$GITHUB_ENV"

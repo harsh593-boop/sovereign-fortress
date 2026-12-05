@@ -68,6 +68,7 @@ SINGBOX_WIN_URL = (
     f"sing-box-{SINGBOX_WIN_VER}-windows-amd64.zip"
 )
 SINGBOX_WIN_ZIP_SHA256 = PINS["SINGBOX_WINDOWS_AMD64_SHA256"]
+SINGBOX_WIN_ZIP_SHA512 = PINS.get("SINGBOX_WINDOWS_AMD64_SHA512", "")
 
 # B8: WinSW runs sing-box (and the B6 wstunnel client) as Windows services with restart on
 # failure. v2.12.0 predates GitHub's published digests and is unsigned; its SHA-256 was
@@ -75,6 +76,7 @@ SINGBOX_WIN_ZIP_SHA256 = PINS["SINGBOX_WINDOWS_AMD64_SHA256"]
 WINSW_VER = PINS["WINSW_VER"]
 WINSW_URL = f"https://github.com/winsw/winsw/releases/download/v{WINSW_VER}/WinSW.NET461.exe"
 WINSW_SHA256 = PINS["WINSW_NET461_SHA256"]
+WINSW_SHA512 = PINS.get("WINSW_NET461_SHA512", "")
 
 # B6: wstunnel client for WireGuard over WebSocket.
 WSTUNNEL_WIN_VER = PINS["WSTUNNEL_VER"]
@@ -83,6 +85,7 @@ WSTUNNEL_WIN_URL = (
     f"wstunnel_{WSTUNNEL_WIN_VER}_windows_amd64.tar.gz"
 )
 WSTUNNEL_WIN_SHA256 = PINS["WSTUNNEL_WINDOWS_AMD64_SHA256"]
+WSTUNNEL_WIN_SHA512 = PINS.get("WSTUNNEL_WINDOWS_AMD64_SHA512", "")
 
 # Copies of WinSW: WinSW finds its XML by its own file name, so each service gets its own exe.
 SERVICE_WRAPPERS = ("fortress-singbox-svc.exe", "fortress-wstunnel-svc.exe")
@@ -442,8 +445,10 @@ def fetch_params_https(url: str) -> dict:
         raise
 
 
-def fetch_verified(url: str, sha256: str, attempts: int = 4) -> bytes:
-    """Download with retries; return the bytes only if they match the pinned SHA-256."""
+def fetch_verified(url: str, sha256: str, sha512: str = "", attempts: int = 4) -> bytes:
+    """Download with retries; return the bytes only if they match the pinned SHA-256 and SHA-512."""
+    if not sha512:
+        raise RuntimeError(f"binaries.lock has no SHA-512 for {url} (run tools/bump_versions.py all --fill-missing)")
     last: Exception | None = None
     for _ in range(attempts):
         try:
@@ -458,6 +463,9 @@ def fetch_verified(url: str, sha256: str, attempts: int = 4) -> bytes:
     digest = hashlib.sha256(blob).hexdigest()
     if not hmac.compare_digest(digest, sha256):
         raise RuntimeError(f"SHA-256 mismatch for {url}: expected={sha256} actual={digest}")
+    digest = hashlib.sha512(blob).hexdigest()
+    if not hmac.compare_digest(digest, sha512):
+        raise RuntimeError(f"SHA-512 mismatch for {url}: expected={sha512} actual={digest}")
     return blob
 
 
@@ -655,7 +663,7 @@ def stage_client_files(stage_dir: pathlib.Path, params: dict | None = None,
 
     if not fresh("sing-box", ["sing-box.exe"], SINGBOX_WIN_VER, SINGBOX_WIN_ZIP_SHA256):
         print(f"Downloading sing-box v{SINGBOX_WIN_VER} Windows amd64 release...")
-        blob = fetch_verified(SINGBOX_WIN_URL, SINGBOX_WIN_ZIP_SHA256)
+        blob = fetch_verified(SINGBOX_WIN_URL, SINGBOX_WIN_ZIP_SHA256, SINGBOX_WIN_ZIP_SHA512)
         with zipfile.ZipFile(io.BytesIO(blob)) as zf:
             for member in zf.namelist():
                 bn = os.path.basename(member)
@@ -667,7 +675,7 @@ def stage_client_files(stage_dir: pathlib.Path, params: dict | None = None,
 
     if not fresh("winsw", list(SERVICE_WRAPPERS), WINSW_VER, WINSW_SHA256):
         print(f"Downloading WinSW v{WINSW_VER} (service wrapper)...")
-        blob = fetch_verified(WINSW_URL, WINSW_SHA256)
+        blob = fetch_verified(WINSW_URL, WINSW_SHA256, WINSW_SHA512)
         for w in SERVICE_WRAPPERS:
             (stage_dir / w).write_bytes(blob)
         stamps["winsw"] = f"{WINSW_VER} {WINSW_SHA256}"
@@ -675,7 +683,7 @@ def stage_client_files(stage_dir: pathlib.Path, params: dict | None = None,
 
     if not fresh("wstunnel", ["wstunnel.exe"], WSTUNNEL_WIN_VER, WSTUNNEL_WIN_SHA256):
         print(f"Downloading wstunnel v{WSTUNNEL_WIN_VER} Windows amd64 client...")
-        blob = fetch_verified(WSTUNNEL_WIN_URL, WSTUNNEL_WIN_SHA256)
+        blob = fetch_verified(WSTUNNEL_WIN_URL, WSTUNNEL_WIN_SHA256, WSTUNNEL_WIN_SHA512)
         with tarfile.open(fileobj=io.BytesIO(blob)) as tf:
             member = next(m for m in tf.getmembers() if m.isfile() and os.path.basename(m.name) == "wstunnel.exe")
             with tf.extractfile(member) as src, open(stage_dir / "wstunnel.exe", "wb") as dst:

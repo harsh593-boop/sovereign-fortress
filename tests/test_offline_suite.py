@@ -180,6 +180,74 @@ class OfflineSuiteTests(unittest.TestCase):
             with self.assertRaises(Exception):
                 vault.unseal_vault("WrongPassword!", vp)
 
+    def test_vault_argon2id_and_old_vaults(self) -> None:
+        """New seals use Argon2id (v3); a PBKDF2 vault (v2) still opens, keeps its format when
+        re-sealed with the RAM key, and becomes Argon2id when sealed with the passphrase. A
+        changed header is refused: it is authenticated, and its limits are checked first."""
+        vault = _load_mod("fortress_vault_kdf", ROOT / "server" / "fortress-vault.py")
+        if not vault.argon2_available():
+            _skip_unless_ci(self, "this cryptography has no Argon2id")
+        pw, bundle = "test-kdf-pass", {"secrets": {"uuid": MOCK_PARAMS["uuid"]}, "tls_files": {}}
+        with tempfile.TemporaryDirectory() as td:
+            vp = pathlib.Path(td) / "vault.enc"
+            hdr, key = vault.seal_vault(bundle, pw, vp)
+            self.assertEqual((vp.read_bytes()[:8], vault.vault_kdf(vp)), (b"SFVAULT3", "argon2id"))
+            self.assertEqual(struct.unpack("!BIBB", hdr[:7]), (1, 65536, 3, 4))
+            got, hdr2, key2 = vault.unseal_vault_with_key(pw, vp)
+            self.assertEqual((got, hdr2, key2), (bundle, hdr, key))
+            with self.assertRaises(Exception):
+                vault.unseal_vault("wrong-pass", vp)
+            # Unattended re-seal with the RAM key: same header, same format, fresh nonce.
+            before = vp.read_bytes()
+            vault.seal_vault(bundle, None, vp, salt=hdr, key=key)
+            self.assertEqual(vp.read_bytes()[:9 + 23], before[:9 + 23])
+            self.assertNotEqual(vp.read_bytes(), before)
+            self.assertEqual(vault.unseal_vault(pw, vp), bundle)
+            # A header changed to fewer passes: the key differs and the header is authenticated.
+            raw = bytearray(vp.read_bytes())
+            raw[9 + 5] = 1
+            vp.write_bytes(bytes(raw))
+            with self.assertRaises(Exception):
+                vault.unseal_vault(pw, vp)
+            # Absurd memory is refused before any work.
+            raw[9 + 5] = 3
+            raw[9 + 1:9 + 5] = struct.pack("!I", 64 * 1024 * 1024)
+            vp.write_bytes(bytes(raw))
+            with self.assertRaisesRegex(ValueError, "Invalid vault header"):
+                vault.unseal_vault(pw, vp)
+
+            # An old PBKDF2 vault (v2), as earlier versions wrote it.
+            real = vault.new_kdf_header
+            vault.new_kdf_header = lambda: os.urandom(16)
+            try:
+                salt, key = vault.seal_vault(bundle, pw, vp)
+            finally:
+                vault.new_kdf_header = real
+            self.assertEqual((vp.read_bytes()[:8], len(salt), vault.vault_kdf(vp)), (b"SFVAULT2", 16, "pbkdf2"))
+            self.assertEqual(vault.unseal_vault(pw, vp), bundle)
+            vault.seal_vault(bundle, None, vp, salt=salt, key=key)   # RAM key: stays v2
+            self.assertEqual(vault.vault_kdf(vp), "pbkdf2")
+            vault.seal_vault(vault.unseal_vault(pw, vp), pw, vp)     # passphrase (every deploy): v3
+            self.assertEqual(vault.vault_kdf(vp), "argon2id")
+            self.assertEqual(vault.unseal_vault(pw, vp), bundle)
+
+    def test_new_tokens_have_256_bits(self) -> None:
+        vault = _load_mod("fortress_vault_tok", ROOT / "server" / "fortress-vault.py")
+        tok = vault.ROTATION_GROUPS["tokens"]()
+        self.assertRegex(tok["sub_token"], r"^ft_sec_[0-9a-f]{64}$")
+        self.assertRegex(tok["doh_token"], r"^doh_[0-9a-f]{64}$")
+        self.assertRegex(vault.new_sub_token(), r"^ft_sec_[0-9a-f]{64}$")
+        vault._wg_keypair = lambda: ("priv", "pub")
+        # An existing device ("old") keeps its token; a new one ("tablet") gets 256 bits.
+        sec = {"devices": {"old": "old-1", "tablet": "tablet-2"},
+               "device_logins": {"old": {"sub_token": "ft_sec_" + "0" * 32, "wg_ip": "10.8.0.2", "wg_psk": "k",
+                                         "anytls_password": "p", "traffic": {"anytls_password": "p"}}}}
+        vault.ensure_device_logins(sec)
+        self.assertEqual(sec["device_logins"]["old"]["sub_token"], "ft_sec_" + "0" * 32, "kept until rotated")
+        self.assertRegex(sec["device_logins"]["tablet"]["sub_token"], r"^ft_sec_[0-9a-f]{64}$", "a new device")
+        vault.rotate_device_logins(sec, "tokens")
+        self.assertRegex(sec["device_logins"]["old"]["sub_token"], r"^ft_sec_[0-9a-f]{64}$", "rotated")
+
     def test_portal_builds_valid_profiles(self) -> None:
         portal = _load_mod("fortress_portal", ROOT / "server" / "fortress-portal.py")
         uris = portal.build_uris(MOCK_PARAMS)
@@ -604,6 +672,7 @@ class CredentialHandlingTests(unittest.TestCase):
                                   "pq_tcp": True,   # AnyTLS: post-quantum over TCP 443
                                   "pq_quic_only": True, "ssh_pq_only": False,   # post-quantum required
                                   "portal_pq_only": True,
+                                  "key_rotation_days": 0,   # scheduled key rotation: off
                                   # F3: public DNS off until a second name is set
                                   "dns_domain": "", "doh_on_443": True, "admin_access": "public",
                                   "reality_target": "external", "dnscrypt_enabled": False,
@@ -1035,6 +1104,144 @@ class ServerRoutingTests(unittest.TestCase):
                 _skip_unless_ci(self, "sing-box binary not found locally for schema check")
             res = subprocess.run([sb, "check", "-c", str(ram / "sing-box.json")], capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+
+class KeyRotationTests(unittest.TestCase):
+    """Scheduled key rotation (key_rotation_days): every device gets new UUIDs and WireGuard keys;
+    the previous ones keep working through a grace period while clients refresh, then go."""
+
+    DEVICES = {"pc": "pc-0123456789abcdef", "phone": "phone-fedcba9876543210"}
+    PS1 = ROOT / "client" / "windows" / "fortress.ps1"
+
+    def test_setting_is_checked(self) -> None:
+        vault = _load_mod("fortress_vault_kr0", ROOT / "server" / "fortress-vault.py")
+        self.assertEqual(vault.key_rotation_days({}), 0)
+        for ok, want in ((0, 0), ("90", 90), (30, 30), (365, 365)):
+            self.assertEqual(vault.key_rotation_days({"key_rotation_days": ok}), want)
+        for bad in (1, 29, 366, "-5", "90d", "1e3", " "):
+            with self.assertRaises(SystemExit, msg=repr(bad)):
+                vault.key_rotation_days({"key_rotation_days": bad})
+
+    def test_schedule_grace_period_and_server_users(self) -> None:
+        day, t0 = 86400, 1_800_000_000
+        with tempfile.TemporaryDirectory() as td:
+            ram = pathlib.Path(td) / "ram"
+            (ram / "tls").mkdir(parents=True)
+            _make_test_cert(ram / "tls", ("example-portal.duckdns.org", "localhost"))
+            vault = _vault_module(ram, "fortress_vault_kr1")
+            sec = {**MOCK_PARAMS, "devices": dict(self.DEVICES), "key_rotation_days": 90}
+            _quiet(vault.upgrade_secrets, sec)
+            suffix = vault.TRAFFIC_SUFFIX
+
+            def rendered() -> tuple[set, str]:
+                vault.render_configs(sec)
+                cfg = json.loads((ram / "sing-box.json").read_text(encoding="utf-8"))
+                vless = next(i for i in cfg["inbounds"] if i["tag"] == "vless-reality-in")
+                return {u["uuid"] for u in vless["users"]}, (ram / "wg" / "wg0.conf").read_text(encoding="utf-8")
+
+            self.assertEqual(vault.scheduled_rotation(sec, t0), "started", "the clock starts; no new keys yet")
+            self.assertEqual(vault.scheduled_rotation(sec, t0 + 89 * day), "")
+            old = {n: (lg["uuid"], lg["traffic"]["uuid"], lg["wg_public_key"], lg["wg_ip"])
+                   for n, lg in sec["device_logins"].items()}
+            self.assertEqual(vault.scheduled_rotation(sec, t0 + 90 * day), "rotated")
+            ips = []
+            for n, lg in sec["device_logins"].items():
+                u, tu, pub, ip = old[n]
+                self.assertEqual((lg["previous"]["uuid"], lg["previous"]["traffic_uuid"],
+                                  lg["previous"]["wg_public_key"], lg["previous"]["wg_ip"]), old[n])
+                self.assertTrue(lg["uuid"] != u and lg["traffic"]["uuid"] != tu and lg["wg_public_key"] != pub)
+                ips += [lg["wg_ip"], ip]
+            self.assertEqual(len(set(ips)), len(ips), "no address is shared during the grace period")
+            pairs = {(n, u) for n, u, _ in vault.uuid_users(sec)}
+            for n, (u, tu, _, _) in old.items():
+                self.assertIn((n, u), pairs)
+                self.assertIn((n + suffix, tu), pairs, "the previous key routes like its device")
+
+            users, wg = rendered()
+            for n, lg in sec["device_logins"].items():
+                self.assertTrue({old[n][0], old[n][1], lg["uuid"], lg["traffic"]["uuid"]} <= users)
+                self.assertIn(f"PublicKey = {old[n][2]}", wg)
+                self.assertIn(f"AllowedIPs = {old[n][3]}/32", wg)
+                self.assertIn(f"PublicKey = {lg['wg_public_key']}", wg)
+            sb = _find_singbox()
+            if sb:   # the same user name twice (old and new key) is valid
+                res = subprocess.run([sb, "check", "-c", str(ram / "sing-box.json")], capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+            self.assertEqual(vault.scheduled_rotation(sec, t0 + 103 * day), "", "still in the grace period")
+            self.assertEqual(vault.scheduled_rotation(sec, t0 + 104 * day), "expired")
+            self.assertFalse(any(lg.get("previous") for lg in sec["device_logins"].values()))
+            users, wg = rendered()
+            for n, (u, tu, pub, _) in old.items():
+                self.assertFalse({u, tu} & users, "the old keys no longer connect")
+                self.assertNotIn(pub, wg)
+            # The next rotation counts from the last one; switching the setting off stops rotating
+            # but still ends a grace period.
+            self.assertEqual(vault.scheduled_rotation(sec, t0 + 179 * day), "")
+            self.assertEqual(vault.scheduled_rotation(sec, t0 + 180 * day), "rotated")
+            sec["key_rotation_days"] = 0
+            self.assertEqual(vault.scheduled_rotation(sec, t0 + 400 * day), "expired")
+            self.assertEqual(vault.scheduled_rotation(sec, t0 + 800 * day), "")
+
+    def test_server_timer_runs_unattended(self) -> None:
+        deploy = (ROOT / "server" / "deploy.sh").read_text(encoding="utf-8")
+        unit = deploy[deploy.index("/etc/systemd/system/fortress-rotate.service"):]
+        unit = unit[:unit.index("\nEOF")]
+        self.assertIn("fortress-vault.py auto-rotate", unit)
+        self.assertIn("ProtectSystem=strict", unit)
+        self.assertIn("systemctl enable --now fortress-rotate.timer", deploy)
+        self.assertIn('--key-rotation-days "${FORTRESS_KEY_ROTATION_DAYS:-}"', deploy)
+        src = (ROOT / "server" / "fortress-vault.py").read_text(encoding="utf-8")
+        body = src[src.index("def cmd_auto_rotate"):src.index("def cmd_admin_password_reset")]
+        self.assertIn("seal_vault(_bundle(sec), None, salt=rk[0], key=rk[1])", body, "never the passphrase")
+
+    def test_pc_refresh_takes_new_keys_and_falls_back(self) -> None:
+        """The Windows refresh task: unchanged keys change nothing; new ones restart the running
+        mode; keys that fail there put the previous ones back; another server's answer is refused."""
+        old = {"domain": "example-portal.duckdns.org", "server_ipv4": "203.0.113.10",
+               "sub_token": "ft_sec_" + "a" * 64, "portal_port": 8443,
+               "uuid": "11111111-1111-4111-8111-111111111111", "wg_client_private_key": "A" * 43 + "=",
+               "wg_client_ip": "10.8.0.2/24", "wg_preshared_key": "B" * 43 + "=",
+               "traffic_login": {"uuid": "22222222-2222-4222-8222-222222222222"}}
+        new = {**old, "uuid": "33333333-3333-4333-8333-333333333333", "wg_client_private_key": "C" * 43 + "=",
+               "wg_client_ip": "10.8.0.4/24", "traffic_login": {"uuid": "44444444-4444-4444-8444-444444444444"}}
+        cases = {"same": (old, "full", ""), "new": (new, "full", ""), "fails": (new, "traffic", "fail-new"),
+                 "off": (new, "off", ""), "other": ({**new, "domain": "elsewhere.duckdns.org"}, "full", "")}
+        with tempfile.TemporaryDirectory() as td:
+            for name, (answer, mode, fail) in cases.items():
+                d = pathlib.Path(td) / name
+                d.mkdir()
+                (d / "params.json").write_text(json.dumps(old), encoding="utf-8")
+                (d / "answer.json").write_text(json.dumps(answer), encoding="utf-8")
+                pre = (f"$ParamsPath='{d / 'params.json'}'; $DataDir='{d}'; $global:applied=@()\n"
+                       "function Assert-Admin {}\n"
+                       f"function Get-PortalParams($u) {{ $global:url=$u; Get-Content -Raw '{d / 'answer.json'}' }}\n"
+                       f"function Get-CurrentMode {{ '{mode}' }}\n"
+                       "function Apply-Mode($m) { $u=(Get-Content -Raw $ParamsPath | ConvertFrom-Json).uuid;"
+                       " $global:applied += \"$m/$u\";"
+                       f" if ('{fail}' -eq 'fail-new' -and $u -like '3333*') {{ throw 'no handshake' }} }}\n")
+                call = ("try { $r = Update-ParamsFromPortal } catch { $r = 'ERR ' + $_.Exception.Message }\n"
+                        "@{r=$r; url=$global:url; applied=@($global:applied)} | ConvertTo-Json -Compress")
+                res = _run_ps_functions(self.PS1, ["Test-RefreshedParams", "Update-ParamsFromPortal"], call, pre)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                out = json.loads(res.stdout.strip().splitlines()[-1])
+                now = json.loads((d / "params.json").read_text(encoding="utf-8-sig"))
+                self.assertEqual(out["url"], f"https://example-portal.duckdns.org:8443/sub/{old['sub_token']}?format=params")
+                if name == "same":
+                    self.assertEqual((out["r"], out["applied"], now), ("keys unchanged", [], old))
+                elif name == "new":
+                    self.assertIn("full restarted", out["r"])
+                    self.assertEqual((out["applied"], now), (["full/" + new["uuid"]], new))
+                    self.assertEqual(json.loads((d / "params.previous.json").read_text(encoding="utf-8-sig")), old)
+                elif name == "fails":
+                    self.assertRegex(out["r"], r"^ERR The new keys did not work.*no handshake")
+                    self.assertEqual((out["applied"], now), (["traffic/" + new["uuid"], "traffic/" + old["uuid"]], old))
+                elif name == "off":
+                    self.assertIn("next start", out["r"])
+                    self.assertEqual((out["applied"], now), ([], new))
+                else:
+                    self.assertRegex(out["r"], r"^ERR The portal's answer was not this device's")
+                    self.assertEqual((out["applied"], now), ([], old))
 
 
 class WstunnelPathSecretTests(unittest.TestCase):
@@ -2979,7 +3186,7 @@ class DnsOnlyModeTests(unittest.TestCase):
     def test_command_task_and_order(self) -> None:
         self.assertIn("'dns-only'", self.SRC[:self.SRC.index(")]\n    [string]$Action")])
         self.assertIn("@{N='dnsonly'; A='_apply_dnsonly'}", self.SRC)
-        self.assertIn("foreach ($tn in @('full', 'traffic', 'dnsonly', 'off', 'yogadns') + @($protoTasks", self.SRC)
+        self.assertIn("foreach ($tn in @('full', 'traffic', 'dnsonly', 'off', 'yogadns', 'refresh') + @($protoTasks", self.SRC)
         body = self._body("Apply-DnsOnly")
         order = ["Get-DnsOnlyTarget", "Save-PreState", "Stop-FortressCore", "Disable-KillSwitch", "Stop-YogaDns",
                  "Disable-BrowserDoh", "Enable-DnsOnlySettings", "Test-SystemDns -ExpectFortressBlock"]
@@ -3215,6 +3422,7 @@ class PinnedBinaryTests(unittest.TestCase):
             self.assertRegex(pins[f"{prefix}_VER"], r"^\d+\.\d+\.\d+$", name)
             for suffix in assets:
                 self.assertRegex(pins[f"{prefix}_{suffix}_SHA256"], r"^[0-9a-f]{64}$", f"{prefix}_{suffix}")
+                self.assertRegex(pins[f"{prefix}_{suffix}_SHA512"], r"^[0-9a-f]{128}$", f"{prefix}_{suffix} SHA-512")
         for prefix in ("SINGBOX", "LEGO", "WSTUNNEL", "ADGUARD"):
             self.assertIn(f"{prefix}_LINUX_ARM64_SHA256", pins, "P3: Oracle's Ampere VMs are arm64")
         self.assertNotIn(b"\r", self.LOCK.read_bytes())
@@ -3246,6 +3454,26 @@ class PinnedBinaryTests(unittest.TestCase):
             self.assertEqual(lock.read_text(encoding="utf-8").count("\n"), self.LOCK.read_text(encoding="utf-8").count("\n"))
             with self.assertRaises(SystemExit):
                 bump.write_lock({"NOT_A_KEY": "x"}, lock)
+
+    def test_installers_check_sha512_and_bump_checks_provenance(self) -> None:
+        inst = (ROOT / "server" / "install-binaries.sh").read_text(encoding="utf-8")
+        for name in ("SINGBOX", "LEGO", "WSTUNNEL", "ADGUARD"):
+            self.assertIn(f'{name}_SHA512="$(pin "{name}_LINUX_${{ARCH_UC}}_SHA512")"', inst)
+            self.assertIn(f'"${name}_SHA256" "${name}_SHA512"', inst)
+        verify = inst[inst.index("download_verify() {"):inst.index("install_pinned() {")]
+        self.assertIn('sha512sum "$out"', verify)
+        self.assertLess(verify.index("SHA-512 mismatch"), verify.index("\n}"))
+        ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn('echo "$3  $4" | sha512sum -c -', ci)
+        bump = (ROOT / "tools" / "bump_versions.py").read_text(encoding="utf-8")
+        self.assertIn('["gh", "attestation", "verify", str(path), "--repo", repo]', bump)
+        self.assertIn('["gh", "release", "verify-asset", f"v{version}", str(path), "-R", repo]', bump)
+        mod = _load_mod("bump_versions_p3", ROOT / "tools" / "bump_versions.py")
+        self.assertEqual(mod.ATTESTED, {"singbox": "provenance", "lego": "provenance", "wstunnel": "release"})
+        # Filling in SHA-512 for a pinned version never trusts a download that differs from the pin.
+        pin_src = bump[bump.index("def pin("):bump.index("def run_tests(")]
+        self.assertLess(pin_src.index("differs from the pinned"), pin_src.index("out[k256], out[k512] = sha256, sha512"))
+        self.assertLess(pin_src.index("verify_attestation("), pin_src.index("out[k256], out[k512] = sha256, sha512"))
 
 
 class NeverStrandThePcTests(unittest.TestCase):
@@ -3391,9 +3619,14 @@ class WindowsFailClosedTests(unittest.TestCase):
                 return False
 
         with mock.patch.object(sync.urllib.request, "urlopen", lambda *a, **k: Resp(payload)):
-            self.assertEqual(sync.fetch_verified("https://example.invalid/x", hashlib.sha256(payload).hexdigest()), payload)
+            s256, s512 = hashlib.sha256(payload).hexdigest(), hashlib.sha512(payload).hexdigest()
+            self.assertEqual(sync.fetch_verified("https://example.invalid/x", s256, s512), payload)
             with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
-                sync.fetch_verified("https://example.invalid/x", "0" * 64)
+                sync.fetch_verified("https://example.invalid/x", "0" * 64, s512)
+            with self.assertRaisesRegex(RuntimeError, "SHA-512 mismatch"):
+                sync.fetch_verified("https://example.invalid/x", s256, "0" * 128)
+            with self.assertRaisesRegex(RuntimeError, "no SHA-512"):
+                sync.fetch_verified("https://example.invalid/x", s256)
 
 
 class PrivacyScannerTests(unittest.TestCase):
@@ -3421,6 +3654,10 @@ class PrivacyScannerTests(unittest.TestCase):
             with self.subTest(label=label):
                 hits = self._labels(text)
                 self.assertTrue(any(label in h for h in hits), f"{label} not detected: {hits}")
+        # The 256-bit tokens new installs get are caught too.
+        for label, text in (("Subscription token", "ft_sec_" + "cd" * 32), ("DoH token", "doh_" + "ef" * 32)):
+            with self.subTest(label=label, bits=256):
+                self.assertTrue(any(label in h for h in self._labels(text)))
 
     def test_ignores_documentation_and_private_addresses(self) -> None:
         text = "\n".join([
@@ -5175,7 +5412,7 @@ class ProtocolPickerTests(unittest.TestCase):
             self.assertIn(f"'{choice}'", params, f"{choice} is an accepted value")
         self.assertIn("$ProtocolChoices = @('auto', 'stealth', 'quantum-safe', 'vless-reality', 'hy2-std', 'tuic-v5', 'ss2022', 'hy2-sal', 'anytls', 'cdn-vmess', 'wg', 'wg-tcp')", src)
         self.assertIn('$protoTasks = @($ProtocolChoices | ForEach-Object { @{ N = "proto_$_"; A = "_apply_protocol $_" } })', src)
-        self.assertIn("foreach ($tn in @('full', 'traffic', 'dnsonly', 'off', 'yogadns') + @($protoTasks", src,
+        self.assertIn("foreach ($tn in @('full', 'traffic', 'dnsonly', 'off', 'yogadns', 'refresh') + @($protoTasks", src,
                       "users may start the protocol tasks without admin rights")
         self.assertIn('Trigger-Task "proto_$Value" 200', src)
         body = src[src.index("function Set-Protocol"):src.index("\nfunction ", src.index("function Set-Protocol") + 1)]

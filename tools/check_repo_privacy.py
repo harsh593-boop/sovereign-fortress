@@ -34,8 +34,8 @@ TEXT_NAMES = {"Dockerfile", "Makefile", "fortressctl", "sudoers.fortress", ".git
 
 GENERIC_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("PEM private key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
-    ("Subscription token", re.compile(r"\bft_sec_[0-9a-f]{32}\b")),
-    ("DoH token", re.compile(r"\bdoh_[0-9a-f]{24}\b")),
+    ("Subscription token", re.compile(r"\bft_sec_(?:[0-9a-f]{32}|[0-9a-f]{64})\b")),   # 128-bit (old) and 256-bit
+    ("DoH token", re.compile(r"\bdoh_(?:[0-9a-f]{24}|[0-9a-f]{64})\b")),
     ("Base32 TOTP seed", re.compile(r"\b[A-Z2-7]{32}\b")),
     (
         "TOTP/2FA secret assignment",
