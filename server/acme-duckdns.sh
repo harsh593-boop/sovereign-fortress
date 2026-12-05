@@ -192,7 +192,8 @@ order() {  # order <cert name> <tls subdir or ""> <domain>...
   local name="$1" sub="$2"; shift 2
   local dest="${TLS_DIR}${sub:+/${sub}}"
   local args=(run --accept-tos --server "$ACME_SERVER" --path "$LEGO_PATH" --dns "$PROVIDER"
-              --dns.resolvers 1.1.1.1:53 --renew-days 30)
+              --dns.resolvers 1.1.1.1:53 --renew-days 30
+              --key-type ec256)   # lego 5.9 made P-384 the default; P-256 keeps handshakes small
   local d force="$FORCE"
   for d in "$@"; do args+=(--domains "$d"); done
   (( NO_INSTALL )) || args+=(--deploy-hook "$HOOK")

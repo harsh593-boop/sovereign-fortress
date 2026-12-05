@@ -2108,7 +2108,7 @@ class CertificateRenewalTests(_VaultStateCase):
         self.assertIn("systemctl enable --now fortress-renew.timer", self.DEPLOY)
 
     def test_acme_script(self) -> None:
-        for needle in ("--renew-days 30", '--deploy-hook "$HOOK"', 'ACME_SERVER="${FORTRESS_ACME_SERVER:-letsencrypt}"',
+        for needle in ("--renew-days 30", "--key-type ec256", '--deploy-hook "$HOOK"', 'ACME_SERVER="${FORTRESS_ACME_SERVER:-letsencrypt}"',
                        "--renew-force", "curl -fsS --connect-timeout 10 --max-time 30 --config -"):
             self.assertIn(needle, self.ACME)
         self.assertNotRegex(self.ACME, r"(?m)^\s*(source|\.)\s", "env file must be parsed, never sourced")
