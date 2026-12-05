@@ -481,6 +481,31 @@ def verify_post_quantum(p: dict) -> list[str]:
             targets.append((8445, d, "Fortress DNS over HTTPS"))
         if p.get("doh_on_443"):
             targets.append((443, d, "Fortress DNS over HTTPS on 443"))
+    sb = find_singbox()
+    if sb:
+        import live_singbox_probe as lsp
+
+        # The QUIC protocols, read on the wire (their Initial packets can be decrypted by anyone).
+        for tag, label in (("hy2-std", "Hysteria 2 (UDP 8443)"), ("tuic-v5", "TUIC (UDP 443)")):
+            try:
+                st, offered, picked = lsp.quic(sb, p, tag)
+            except (OSError, RuntimeError, StopIteration) as e:
+                st, offered, picked = 0, [], f"error: {type(e).__name__}"
+            ok = st == 204 and offered[:1] == ["X25519MLKEM768"] and picked == "X25519MLKEM768"
+            print(f"  [{'PASS' if ok else 'FAIL'}] {label}: works and agrees on {picked or 'nothing seen'} "
+                  f"(HTTP {st}; client offered {', '.join(offered) or 'nothing seen'})")
+            if not ok:
+                failures.append(f"{label}: not post-quantum on the wire")
+        if p.get("pq_quic_only", True):
+            # sing-box's Hysteria 2 server cannot refuse it (measured); TUIC must.
+            st, _, picked = lsp.quic(sb, p, "tuic-v5", classical=True)
+            ok = st == 0
+            print(f"  [{'PASS' if ok else 'FAIL'}] TUIC refuses a client that offers only classical X25519"
+                  f": {'refused' if ok else f'HTTP {st}, {picked}'}")
+            if not ok:
+                failures.append("TUIC let a classical-only client in")
+    else:
+        print("  [SKIP] Hysteria 2 / TUIC key exchange: no sing-box binary found")
     for port, sni, label in targets:
         try:
             got = tls13_group(ip, port, sni)

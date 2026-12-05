@@ -265,6 +265,19 @@ def anytls_host(sec: dict) -> str:
     return f"{sec['anytls_label']}.{sec['domain']}" if anytls_active(sec) else ""
 
 
+def pq_quic_only(sec: dict) -> bool:
+    """Hysteria 2, Salamander and TUIC accept only the post-quantum X25519MLKEM768 key exchange
+    (setting pq_quic_only, default on): a client that offers only classical X25519 is refused, so
+    "post-quantum" in the pickers is always true."""
+    return parse_bool(sec.get("pq_quic_only", True), "pq_quic_only")
+
+
+def ssh_pq_only(sec: dict) -> bool:
+    """SSH logins only with post-quantum key exchange (setting ssh_pq_only, default off: SSH
+    clients without it, such as Windows' built-in ssh 9.5, could no longer log in)."""
+    return parse_bool(sec.get("ssh_pq_only", False), "ssh_pq_only")
+
+
 def nginx_wanted(sec: dict) -> bool:
     """The SNI router owns TCP 443 for DoH on 443 (F3), the backup route (F6) and the
     post-quantum TCP route (AnyTLS)."""
@@ -282,6 +295,8 @@ def validate_feature_settings(sec: dict) -> None:
         raise SystemExit("dnscrypt_enabled=true is not built yet; leave it false")
     parse_bool(sec.get("doh_on_443", True), "doh_on_443")
     parse_bool(sec.get("pq_tcp", True), "pq_tcp")
+    pq_quic_only(sec)
+    ssh_pq_only(sec)
     parse_bool(sec.get("duckdns_follow_ip", True), "duckdns_follow_ip")
     validate_dns_provider(sec.get("dns_provider", DEFAULT_DNS_PROVIDER))
     if sec.get("cdn_host"):
@@ -1247,7 +1262,7 @@ def render_configs(sec: dict) -> None:
             elif kind == "shadowsocks":
                 # SS-2022 multi-user: the inbound keeps the server PSK; clients send "PSK:userkey".
                 inbound["users"] = [{"name": n, "password": lg["ss2022_key"]} for n, lg in users]
-        traffic = [n for n, _ in users if n.endswith(TRAFFIC_SUFFIX)]
+        traffic =[n for n, _ in users if n.endswith(TRAFFIC_SUFFIX)]
         rules = sb_cfg["route"]["rules"]
         at = next(i for i, r in enumerate(rules) if r.get("action") == "hijack-dns")
         # F4 tunnel variant: plain DNS of a "-traffic" login goes to the device's own resolver,
@@ -1258,6 +1273,14 @@ def render_configs(sec: dict) -> None:
         rules[at:at] = [{"auth_user": traffic, "ip_cidr": [f"{vip}/32"], "port": [53, 853, 8445], "outbound": "direct"},
                         {"auth_user": traffic, "protocol": "dns", "ip_is_private": True, "action": "reject"},
                         {"auth_user": traffic, "protocol": "dns", "outbound": "direct"}]
+    if pq_quic_only(sec):
+        # QUIC is always TLS 1.3; with only the hybrid key exchange allowed, a client that cannot
+        # do X25519MLKEM768 gets no connection rather than a classical one. Measured with
+        # sing-box 1.14: TUIC enforces it; the Hysteria 2 server ignores X25519MLKEM768 there
+        # (it still agrees on it with every client that offers it, which every sing-box does).
+        for inbound in sb_cfg["inbounds"]:
+            if inbound["type"] in ("hysteria2", "tuic"):
+                inbound["tls"]["curve_preferences"] = ["X25519MLKEM768"]
     if cdn_active(sec):
         # F6: the backup route. TLS ends here (the SNI router only reads the name), with the main
         # name's certificate, which sing-box reloads by itself on renewal. Only the secret path
@@ -1512,6 +1535,10 @@ def _feature_settings(args: argparse.Namespace) -> dict:
         out["ipv6"] = validate_ipv6_mode(args.ipv6)
     if getattr(args, "pq_tcp", ""):  # the post-quantum TCP route (AnyTLS); adds or removes one member
         out["pq_tcp"] = parse_bool(args.pq_tcp, "pq_tcp")
+    if getattr(args, "pq_quic_only", ""):  # QUIC protocols refuse classical-only clients
+        out["pq_quic_only"] = parse_bool(args.pq_quic_only, "pq_quic_only")
+    if getattr(args, "ssh_pq_only", ""):  # SSH logins only with post-quantum key exchange
+        out["ssh_pq_only"] = parse_bool(args.ssh_pq_only, "ssh_pq_only")
     if getattr(args, "cdn_host", ""):  # F6; "off" switches the backup route off again
         out["cdn_host"] = "" if args.cdn_host == "off" else validate_cdn_host(args.cdn_host, {"domain": args.domain})
     validate_feature_settings(out)
@@ -1743,6 +1770,7 @@ def cmd_features(args: argparse.Namespace) -> None:
     print(f"doh_on_443={int(doh_on_443_active(sec))}")
     print(f"dns_domain={sec.get('dns_domain', '') if public else ''}")
     print(f"dns_recursive={int(validate_dns_resolver(sec.get('dns_resolver', 'spread')) == 'recursive')}")
+    print(f"ssh_pq_only={int(ssh_pq_only(sec))}")   # sshd drop-in: post-quantum key exchange only
     print(f"anytls={int(anytls_active(sec))}")   # the post-quantum TCP route
     print(f"cdn={int(cdn_active(sec))}")         # F6 backup route
     print(f"nginx={int(nginx_wanted(sec))}")     # the SNI router owns TCP 443 (F3, F6 and/or AnyTLS)
@@ -1868,6 +1896,10 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Let's Encrypt contact (P14); empty keeps the stored one, 'none' registers without one")
         p.add_argument("--pq-tcp", dest="pq_tcp", default="", choices=["", "true", "false"],
                        help="The post-quantum route over TCP 443 (AnyTLS; default true); empty keeps the stored value")
+        p.add_argument("--pq-quic-only", dest="pq_quic_only", default="", choices=["", "true", "false"],
+                       help="Hysteria 2, Salamander and TUIC refuse clients without X25519MLKEM768 (default true)")
+        p.add_argument("--ssh-pq-only", dest="ssh_pq_only", default="", choices=["", "true", "false"],
+                       help="SSH accepts only post-quantum key exchange (default false); empty keeps the stored value")
         p.add_argument("--cdn-host", dest="cdn_host", default="",
                        help="F6 backup route: the CDN name clients dial (e.g. a CloudFront distribution's "
                             "<id>.cloudfront.net); empty keeps the stored one, 'off' disables")

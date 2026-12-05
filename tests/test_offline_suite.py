@@ -602,6 +602,7 @@ class CredentialHandlingTests(unittest.TestCase):
                                   "dns_provider": "duckdns",   # P5
                                   "ipv6": "auto",   # IPv6 in the tunnels once the VPS has it
                                   "pq_tcp": True,   # AnyTLS: post-quantum over TCP 443
+                                  "pq_quic_only": True, "ssh_pq_only": False,   # post-quantum required
                                   # F3: public DNS off until a second name is set
                                   "dns_domain": "", "doh_on_443": True, "admin_access": "public",
                                   "reality_target": "external", "dnscrypt_enabled": False,
@@ -2741,7 +2742,7 @@ class PublicDnsStateTests(_VaultStateCase):
             self.vault.cmd_features(self.vault.build_parser().parse_args(["features"]))
         self.assertEqual(buf.getvalue().split(), ["public_dns=1", "public_doh=1", "doh_on_443=1",
                                                   "dns_domain=example-dns.duckdns.org", "dns_recursive=0",
-                                                  "anytls=1", "cdn=0", "nginx=1", "ipv6=0"])
+                                                  "ssh_pq_only=0", "anytls=1", "cdn=0", "nginx=1", "ipv6=0"])
 
 
 class PublicDnsDeployTests(unittest.TestCase):
@@ -5786,6 +5787,171 @@ class AnyTlsRouteTests(unittest.TestCase):
                 path.write_text(json.dumps(cfg), encoding="utf-8")
                 res = subprocess.run([sb, "check", "-c", str(path)], capture_output=True, text=True)
                 self.assertEqual(res.returncode, 0, f"{label}: {res.stdout}{res.stderr}")
+
+
+class PqRequiredTests(unittest.TestCase):
+    """Post-quantum required where only our own apps connect: the QUIC protocols refuse a client
+    without X25519MLKEM768 (pq_quic_only, default on), and SSH can be made post-quantum only
+    (ssh_pq_only, default off, fail-safe)."""
+
+    QUIC = ("hy2-std-in", "hy2-sal-in", "tuic-in")
+
+    def test_quic_inbounds_require_ml_kem_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            _, _, sb = _render_server(td, "fortress_vault_pq1")
+        for tag in self.QUIC:
+            inbound = next(i for i in sb["inbounds"] if i["tag"] == tag)
+            self.assertEqual(inbound["tls"]["curve_preferences"], ["X25519MLKEM768"], tag)
+        for i in sb["inbounds"]:
+            if i["tag"] not in (*self.QUIC, "anytls-in"):
+                self.assertNotIn("curve_preferences", json.dumps(i), f"{i['tag']}: unchanged")
+        with tempfile.TemporaryDirectory() as td:
+            vault, _, sb = _render_server(td, "fortress_vault_pq2", {**MOCK_PARAMS, "pq_quic_only": False})
+        for tag in self.QUIC:
+            self.assertNotIn("curve_preferences", next(i for i in sb["inbounds"] if i["tag"] == tag)["tls"], tag)
+        with self.assertRaises(SystemExit):
+            vault.validate_feature_settings({"pq_quic_only": "maybe"})
+        with self.assertRaises(SystemExit):
+            vault.validate_feature_settings({"ssh_pq_only": "yes please"})
+
+    def test_deploy_passes_the_settings_and_guards_ssh(self) -> None:
+        import tomllib
+
+        deploy = (ROOT / "server" / "deploy.sh").read_text(encoding="utf-8")
+        self.assertIn('--pq-quic-only "${FORTRESS_PQ_QUIC_ONLY:-}" --ssh-pq-only "${FORTRESS_SSH_PQ_ONLY:-}"', deploy)
+        self.assertIn("SSH_PQ=0; feature ssh_pq_only && SSH_PQ=1", deploy)
+        ssh = deploy[deploy.index("SSH_PQ_DROPIN="):deploy.index('echo "=== DEPLOY COMPLETE ==="')]
+        self.assertIn('KEX="mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com"', ssh)
+        self.assertIn("grep -x mlkem768x25519-sha256 >/dev/null", ssh, "skipped where OpenSSH lacks ML-KEM; no -q (SIGPIPE)")
+        # Tested before the reload; a refused setting is removed; switching off removes it again.
+        self.assertLess(ssh.index("if sshd -t"), ssh.index("ssh_reload\n"))
+        self.assertIn('rm -f "$SSH_PQ_DROPIN"\n      echo "WARNING: sshd refused', ssh)
+        self.assertIn('elif [[ -f "$SSH_PQ_DROPIN" ]]; then\n  rm -f "$SSH_PQ_DROPIN"', ssh)
+        self.assertIn("try-reload-or-restart", ssh, "a reload never ends open sessions")
+        server = tomllib.loads((ROOT / "fortress.example.toml").read_text(encoding="utf-8"))["server"]
+        self.assertEqual((server["pq_quic_only"], server["ssh_pq_only"]), (True, False))
+
+    def test_end_to_end_quic_refuses_classical_clients(self) -> None:
+        import http.server
+        import urllib.request
+
+        sb = _find_singbox()
+        if not sb:
+            _skip_unless_ci(self, "sing-box binary not found locally")
+
+        def free_port(kind: int = socket.SOCK_STREAM) -> int:
+            with socket.socket(socket.AF_INET, kind) as s:
+                s.bind(("127.0.0.1", 0))
+                return s.getsockname()[1]
+
+        class Page(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", "12")
+                self.end_headers()
+                self.wfile.write(b"through-quic")
+
+            def log_message(self, *a):
+                return
+
+        portal = _load_mod("fortress_portal_pq3", ROOT / "server" / "fortress-portal.py")
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            vault, ram, srv = _render_server(td, "fortress_vault_pq3")
+            sec = json.loads((ram / "secrets.json").read_text(encoding="utf-8"))
+            cert = str(ram / "tls" / "fullchain.pem")
+            ports = {tag: free_port(socket.SOCK_DGRAM) for tag in self.QUIC}
+            inbounds = [{**i, "listen": "127.0.0.1", "listen_port": ports[i["tag"]]} for i in srv["inbounds"] if i["tag"] in ports]
+            (tdp / "server.json").write_text(json.dumps({"log": {"level": "error"}, "inbounds": inbounds,
+                                                          "outbounds": [{"type": "direct", "tag": "direct"}]}), encoding="utf-8")
+            cfg = portal.build_singbox_client_config(vault.client_params(sec, "phone"), "full")
+            outs = {o["tag"]: o for o in cfg["outbounds"]}
+            web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Page)
+            threading.Thread(target=web.serve_forever, daemon=True).start()
+            url = f"http://127.0.0.1:{web.server_address[1]}/"
+            procs: list = []
+
+            def fetch(out: dict) -> bytes:
+                mixed = free_port()
+                (tdp / "client.json").write_text(json.dumps({
+                    "log": {"level": "error"},
+                    "inbounds": [{"type": "mixed", "tag": "in", "listen": "127.0.0.1", "listen_port": mixed}],
+                    "outbounds": [out], "route": {"final": out["tag"]}}), encoding="utf-8")
+                p = subprocess.Popen([sb, "run", "-c", str(tdp / "client.json")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                try:
+                    time.sleep(1.5)
+                    opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": f"http://127.0.0.1:{mixed}"}))
+                    for _ in range(3):
+                        try:
+                            with opener.open(url, timeout=6) as r:
+                                return r.read()
+                        except OSError:
+                            time.sleep(1)
+                    return b""
+                finally:
+                    p.terminate()
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        p.wait(timeout=5)
+
+            try:
+                procs.append(subprocess.Popen([sb, "run", "-c", str(tdp / "server.json")],
+                                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                time.sleep(1.5)
+                sys.path.insert(0, str(ROOT / "tests"))
+                try:
+                    from quic_kex_probe import QuicKexRelay
+                finally:
+                    sys.path.pop(0)
+                for out_tag, in_tag in (("hy2-std", "hy2-std-in"), ("hy2-sal", "hy2-sal-in"), ("tuic-v5", "tuic-in")):
+                    relay = QuicKexRelay(("127.0.0.1", ports[in_tag])).start()
+                    out = {**outs[out_tag], "server": "127.0.0.1", "server_port": relay.port}
+                    out["tls"] = {**out["tls"], "certificate_path": cert}
+                    with self.subTest(protocol=out_tag):
+                        try:
+                            self.assertEqual(fetch(out), b"through-quic", f"{out_tag}: the profile's client gets in")
+                        finally:
+                            relay.stop()
+                        if out_tag != "hy2-sal":   # Salamander scrambles the packets: nothing to read
+                            # Read on the wire: the profile's client and the server agree on ML-KEM.
+                            self.assertEqual((relay.client_groups[:1], relay.server_group), (["X25519MLKEM768"], "X25519MLKEM768"))
+                        if out_tag == "tuic-v5":
+                            # sing-box 1.14's Hysteria 2 server ignores X25519MLKEM768 in curve_preferences
+                            # (measured), so only TUIC can refuse an old client that offers X25519 alone.
+                            out = {**out, "server_port": ports[in_tag]}
+                            classical = {**out, "tls": {**out["tls"], "curve_preferences": ["X25519"]}}
+                            self.assertEqual(fetch(classical), b"", f"{out_tag}: a classical-only client is refused")
+            finally:
+                for p in procs:
+                    p.terminate()
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        p.wait(timeout=5)
+                web.shutdown()
+                web.server_close()
+
+
+class PqRequiredStateTests(_VaultStateCase):
+    """The settings through init/deploy: defaults, switched, kept."""
+
+    def features(self) -> list[str]:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.vault.cmd_features(self.vault.build_parser().parse_args(["features"]))
+        return buf.getvalue().split()
+
+    def test_defaults_switch_and_keep(self) -> None:
+        self.init()
+        self.assertIn("ssh_pq_only=0", self.features())
+        quic = lambda: [i["tls"].get("curve_preferences") for i in json.loads(  # noqa: E731
+            (self.ram / "sing-box.json").read_text(encoding="utf-8"))["inbounds"] if i["type"] in ("hysteria2", "tuic")]
+        self.assertEqual(quic(), [["X25519MLKEM768"]] * 3)
+        self.init("--ssh-pq-only", "true")
+        self.assertIn("ssh_pq_only=1", self.features())
+        self.init()
+        self.assertIn("ssh_pq_only=1", self.features(), "kept by a later deploy without the variable")
+        self.init("--pq-quic-only", "false")
+        self.assertEqual(quic(), [None] * 3)
+        self.init("--ssh-pq-only", "false")
+        self.assertIn("ssh_pq_only=0", self.features())
 
 
 class AnyTlsStateTests(_VaultStateCase):

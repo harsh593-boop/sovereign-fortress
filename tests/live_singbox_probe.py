@@ -16,6 +16,7 @@ tests/verify_live.py (F3 gate):
          outbound the portal hands out; returns the HTTP status and the exit address
   anytls the post-quantum TCP route alone (AnyTLS on 443), the same way; and with a client that
          offers only classical X25519, which the server must refuse
+  quic   Hysteria 2 or TUIC alone, with the key exchange read on the wire (tests/quic_kex_probe.py)
 """
 from __future__ import annotations
 
@@ -168,6 +169,27 @@ def anytls(singbox: str, p: dict, url: str = "https://cloudflare.com/cdn-cgi/tra
     if classical:
         out = {**out, "tls": {**out["tls"], "curve_preferences": ["X25519"]}}
     return _status_and_exit_ip(singbox, out, url)
+
+
+def quic(singbox: str, p: dict, tag: str, classical: bool = False,
+         url: str = "https://www.gstatic.com/generate_204") -> tuple[int, list, str]:
+    """(HTTP status, key-share groups the client offered, group the server picked) of `url`
+    through one QUIC protocol alone ("hy2-std" or "tuic-v5"), with the portal's own outbound,
+    read on the wire by a local relay (tests/quic_kex_probe.py). classical=True offers only
+    X25519."""
+    import socket as _s
+    from quic_kex_probe import QuicKexRelay
+
+    out = next(o for o in _portal().build_singbox_client_config(p, "full")["outbounds"] if o["tag"] == tag)
+    relay = QuicKexRelay((_s.gethostbyname(out["server"]), out["server_port"])).start()
+    out = {**out, "server": "127.0.0.1", "server_port": relay.port}
+    if classical:
+        out["tls"] = {**out["tls"], "curve_preferences": ["X25519"]}
+    try:
+        status = _fetch_through(singbox, out, url)
+    finally:
+        relay.stop()
+    return status, relay.client_groups, relay.server_group
 
 
 def _fetch_through(singbox: str, outbound: dict, url: str) -> int:

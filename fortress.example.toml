@@ -145,6 +145,17 @@ cdn_host = ""
 # rule (TCP 443). deploy.sh reads FORTRESS_PQ_TCP. Re-sync every client after changing it.
 pq_tcp = true
 
+# ---- Post-quantum required -----------------------------------------------------------
+# Hysteria 2, Salamander and TUIC accept only the post-quantum X25519MLKEM768 key exchange, so
+# a client that offers only classical X25519 is refused instead of connecting without it
+# (every current sing-box does it). deploy.sh reads FORTRESS_PQ_QUIC_ONLY.
+pq_quic_only = true
+# SSH logins only with post-quantum key exchange (mlkem768x25519, sntrup761x25519). SSH carries
+# the vault passphrase. Off by default: SSH programs without it (Windows' built-in ssh 9.5, old
+# PuTTY) could no longer log in; Fortress's own tools can. Needs OpenSSH 9.9+ on the server
+# (Ubuntu 26.04), otherwise it is skipped with a warning. deploy.sh reads FORTRESS_SSH_PQ_ONLY.
+ssh_pq_only = false
+
 # Devices that get their own ClientID. The public resolver answers only these (and the VPN).
 # Names: 1-20 of a-z, 0-9 and "-". deploy.sh adds names that are missing (FORTRESS_DEVICES,
 # comma-separated) and never removes one; remove with `sudo fortressctl device remove <name>`.

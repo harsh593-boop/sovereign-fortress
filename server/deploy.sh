@@ -44,6 +44,12 @@
 #                              public IPv6 address | off (empty = keep)
 #   FORTRESS_PQ_TCP            true (default) | false: the post-quantum route over TCP 443 (AnyTLS,
 #                              through the nginx SNI router) for networks that block UDP (empty = keep)
+#   FORTRESS_PQ_QUIC_ONLY      true (default) | false: Hysteria 2, Salamander and TUIC accept only the
+#                              post-quantum X25519MLKEM768 key exchange (empty = keep)
+#   FORTRESS_SSH_PQ_ONLY       false (default) | true: SSH accepts only post-quantum key exchange
+#                              (mlkem768x25519, sntrup761x25519). Clients without it, such as Windows'
+#                              built-in ssh 9.5, can then no longer log in (empty = keep). Needs an
+#                              OpenSSH with mlkem768x25519-sha256 (9.9+; Ubuntu 26.04), else skipped.
 #   FORTRESS_SKIP_REALITY_CHECK=1
 set -euo pipefail
 
@@ -141,6 +147,7 @@ SETTING_ARGS=(--domain "$DOMAIN" --ipv4 "$SERVER_IPV4" --sni "$REALITY_SNI" --ne
               --dnscrypt "${FORTRESS_DNSCRYPT:-}" --devices "${FORTRESS_DEVICES:-}"
               --duckdns-follow-ip "${FORTRESS_DUCKDNS_FOLLOW_IP:-}" --dns-provider "$DNS_PROVIDER"
               --dns-resolver "${FORTRESS_DNS_RESOLVER:-}" --ipv6 "${FORTRESS_IPV6:-}" --pq-tcp "${FORTRESS_PQ_TCP:-}"
+              --pq-quic-only "${FORTRESS_PQ_QUIC_ONLY:-}" --ssh-pq-only "${FORTRESS_SSH_PQ_ONLY:-}"
               --acme-email "${FORTRESS_ACME_EMAIL:-}" --cdn-host "${FORTRESS_CDN_HOST:-}" "${APPLY_FLAG[@]}")
 
 # B3: on an existing deployment, prove the passphrase opens the vault and the settings match
@@ -244,6 +251,7 @@ feature nginx && NGINX_WANTED=1
 feature cdn && CDN_ON=1
 feature dns_recursive && UNBOUND_WANTED=1
 IPV6_ON=0; feature ipv6 && IPV6_ON=1
+SSH_PQ=0; feature ssh_pq_only && SSH_PQ=1
 UNBOUND_CONF="${RAM_DIR}/unbound/unbound.conf"
 NGINX_CONF="${RAM_DIR}/nginx/nginx.conf"
 NGINX_PID_ARG="pid /run/fortress-nginx/nginx.pid;"
@@ -836,6 +844,36 @@ fi
 if (( CDN_ON )); then
   echo "  Backup route (F6): clients dial $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["cdn_host"])' "${RAM_DIR}/secrets.json"),"
   echo "    which must forward to https://${DOMAIN}/ (README: Backup route through a CDN). Re-sync clients."
+fi
+
+# SSH key exchange: post-quantum only when asked for (ssh_pq_only) and this OpenSSH has
+# mlkem768x25519. A drop-in early in sshd_config.d wins (sshd keeps the first value it reads).
+# Fail-safe: the config is tested before sshd reloads, a bad one is removed, and a reload never
+# ends open sessions, so this login stays usable to undo it.
+SSH_PQ_DROPIN=/etc/ssh/sshd_config.d/05-fortress-pq-kex.conf
+SSH_PQ_KEX="mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com"
+ssh_reload() { systemctl try-reload-or-restart ssh.service >/dev/null 2>&1 || systemctl try-reload-or-restart sshd.service >/dev/null 2>&1 || true; }
+if (( SSH_PQ )); then
+  if ! ssh -Q kex 2>/dev/null | grep -x mlkem768x25519-sha256 >/dev/null; then   # not -q: see SIGPIPE above
+    echo "WARNING: ssh_pq_only is on, but this OpenSSH has no mlkem768x25519-sha256 (needs 9.9+, Ubuntu 26.04); SSH left as it is." >&2
+  elif ! grep -qsx "KexAlgorithms ${SSH_PQ_KEX}" "$SSH_PQ_DROPIN"; then
+    install -d -m 0755 /etc/ssh/sshd_config.d
+    printf '# Sovereign Fortress (ssh_pq_only): post-quantum key exchange only.\nKexAlgorithms %s\n' "$SSH_PQ_KEX" > "$SSH_PQ_DROPIN"
+    chmod 0644 "$SSH_PQ_DROPIN"
+    if sshd -t 2>/dev/null; then
+      ssh_reload
+      echo "  SSH: post-quantum key exchange only (${SSH_PQ_DROPIN}); open sessions stay connected."
+    else
+      rm -f "$SSH_PQ_DROPIN"
+      echo "WARNING: sshd refused the post-quantum-only setting; removed it, SSH unchanged." >&2
+    fi
+  else
+    echo "  SSH: post-quantum key exchange only (unchanged)."
+  fi
+elif [[ -f "$SSH_PQ_DROPIN" ]]; then
+  rm -f "$SSH_PQ_DROPIN"
+  sshd -t 2>/dev/null && ssh_reload
+  echo "  SSH: post-quantum-only setting removed (ssh_pq_only off)."
 fi
 
 echo "=== DEPLOY COMPLETE ==="
