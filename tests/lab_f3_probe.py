@@ -63,12 +63,33 @@ def query(name: str = "allowed.test") -> bytes:
     return q + b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\x00" + struct.pack("!HH", 1, 1)
 
 
+def first_a(m: bytes) -> str | None:
+    """First IPv4 address in the answer section (records such as EDNS may follow it)."""
+    def skip(i: int) -> int:
+        while m[i] and m[i] & 0xC0 != 0xC0:
+            i += m[i] + 1
+        return i + (2 if m[i] else 1)
+    try:
+        i = 12
+        for _ in range(struct.unpack("!H", m[4:6])[0]):
+            i = skip(i) + 4
+        for _ in range(struct.unpack("!H", m[6:8])[0]):
+            i = skip(i)
+            rtype, _, _, rdlen = struct.unpack("!HHIH", m[i:i + 10])
+            i += 10
+            if rtype == 1 and rdlen == 4:
+                return socket.inet_ntoa(m[i:i + 4])
+            i += rdlen
+    except (IndexError, struct.error):
+        pass
+    return None
+
+
 def parse(a: bytes) -> tuple:
     if len(a) < 12:
         return "short", None
-    an = struct.unpack("!H", a[6:8])[0]
     return ({0: "NOERROR", 2: "SERVFAIL", 3: "NXDOMAIN", 5: "REFUSED"}.get(a[3] & 0x0F, str(a[3] & 0x0F)),
-            socket.inet_ntoa(a[-4:]) if an else None)
+            first_a(a))
 
 
 def udp(dst: str, src: str) -> tuple:

@@ -4089,6 +4089,32 @@ class LiveCheckScriptTests(unittest.TestCase):
             sys.path.pop(0)
         return verify_live
 
+    def test_dns_reply_parsers_read_the_answer_not_the_last_bytes(self) -> None:
+        """Replies may end with an EDNS record; the address is the first A record in the answers
+        (a misread made every lookup look like AdGuard's 0.0.0.0, live)."""
+        v = self._verify_live()
+        q = v.build_dns_query("www.example.com")
+        hdr = lambda an, ar: q[:2] + b"\x81\x80" + struct.pack("!HHHH", 1, an, 0, ar)
+        cname = b"\xc0\x0c" + struct.pack("!HHIH", 5, 1, 60, 4) + b"\x01x\xc0\x10"
+        a_rec = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + bytes([192, 0, 2, 14])
+        opt = b"\x00" + struct.pack("!HHIH", 41, 1232, 0, 0)
+        body = q[12:]
+        cases = {"A then EDNS": (hdr(1, 1) + body + a_rec + opt, "192.0.2.14"),
+                 "CNAME, A, EDNS": (hdr(2, 1) + body + cname + a_rec + opt, "192.0.2.14"),
+                 "blocked": (hdr(1, 0) + body + b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 10, 4) + bytes(4), "0.0.0.0"),
+                 "no answer, EDNS": (hdr(0, 1) + body + opt, ""),
+                 "truncated": (hdr(1, 0) + body + a_rec[:8], "")}
+        probe = _load_mod("live_singbox_probe_dns", ROOT / "tests" / "live_singbox_probe.py")
+        lab = _load_mod("lab_f3_probe_dns", ROOT / "tests" / "lab_f3_probe.py")
+        for name, (msg, want) in cases.items():
+            self.assertEqual(v.first_a_record(msg), want, name)
+            self.assertEqual(probe._rcode_and_ip(msg)[1], want, name)
+            self.assertEqual(lab.parse(msg)[1], want or None, name)
+        for sh in ("live_multidevice_check.sh", "live_wg_dns_check.sh"):
+            text = (ROOT / "tests" / sh).read_text(encoding="utf-8")
+            self.assertNotIn("a[-4:]", text, sh)
+            self.assertIn("def first_a(m):", text, sh)
+
     def test_post_quantum_probe_offers_a_valid_ml_kem_key(self) -> None:
         v = self._verify_live()
         key = v.mlkem768_encapsulation_key()

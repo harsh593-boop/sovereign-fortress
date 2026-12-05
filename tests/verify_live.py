@@ -726,12 +726,41 @@ def verify_robustness(p: dict, admin_lockout: bool = False) -> list[str]:
     return failures
 
 
+def _skip_name(msg: bytes, i: int) -> int:
+    while True:
+        n = msg[i]
+        if n == 0:
+            return i + 1
+        if n & 0xC0 == 0xC0:   # compression pointer: two bytes, end of the name
+            return i + 2
+        i += n + 1
+
+
+def first_a_record(msg: bytes) -> str:
+    """The first IPv4 address in a DNS reply's answer section, or "" (none, or malformed). The
+    reply's last bytes are not it: resolvers may append records (EDNS) after the answers."""
+    try:
+        qd, an = struct.unpack("!HH", msg[4:8])
+        i = 12
+        for _ in range(qd):
+            i = _skip_name(msg, i) + 4
+        for _ in range(an):
+            i = _skip_name(msg, i)
+            rtype, _cls, _ttl, rdlen = struct.unpack("!HHIH", msg[i:i + 10])
+            i += 10
+            if rtype == 1 and rdlen == 4:
+                return socket.inet_ntoa(msg[i:i + 4])
+            i += rdlen
+    except (IndexError, struct.error, OSError):
+        pass
+    return ""
+
+
 def _rcode_ip(ans: bytes) -> tuple[str, str]:
     if len(ans) < 12:
         return "short", ""
     rc = {0: "NOERROR", 2: "SERVFAIL", 3: "NXDOMAIN", 5: "REFUSED"}.get(ans[3] & 0x0F, str(ans[3] & 0x0F))
-    an = struct.unpack("!H", ans[6:8])[0]
-    return rc, (socket.inet_ntoa(ans[-4:]) if an and len(ans) >= 16 else "")
+    return rc, first_a_record(ans)
 
 
 def dot_query(ip: str, sni: str, qname: str = "example.com", timeout: float = 8.0) -> tuple[str, str]:
@@ -964,8 +993,8 @@ def dns_answer_ipv4(server: str, qname: str, timeout: float = 4.0) -> str:
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         s.settimeout(timeout)
         s.sendto(q, (server, 53))
-        ans, _ = s.recvfrom(1024)
-    return socket.inet_ntoa(ans[-4:]) if len(ans) >= 16 else ""
+        ans, _ = s.recvfrom(4096)
+    return first_a_record(ans)
 
 
 def verify_full_mode_bypasses() -> list[str]:
@@ -1161,8 +1190,8 @@ def verify_client_mode(p: dict, mode: str, baseline: dict | None = None) -> list
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as ds:
                 ds.settimeout(4)
                 ds.sendto(q_ad, ("172.19.0.2", 53))
-                d_ans, _ = ds.recvfrom(512)
-            last4 = list(d_ans[-4:])
+                d_ans, _ = ds.recvfrom(4096)
+            last4 = [int(x) for x in first_a_record(d_ans).split(".")] if first_a_record(d_ans) else []
             os_blocked = False
             try:
                 ad_ip = socket.gethostbyname("doubleclick.net")

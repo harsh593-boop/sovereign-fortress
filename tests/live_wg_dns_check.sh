@@ -66,9 +66,22 @@ import os, socket, struct, sys
 vip, name = sys.argv[1], sys.argv[2]
 q = os.urandom(2) + struct.pack("!HHHHH", 0x0100, 1, 0, 0, 0)
 q += b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\x00" + struct.pack("!HH", 1, 1)
+def first_a(m):  # first IPv4 in the answers (records such as EDNS may follow them)
+    def skip(i):
+        while m[i] and m[i] & 0xC0 != 0xC0: i += m[i] + 1
+        return i + (2 if m[i] else 1)
+    try:
+        i = 12
+        for _ in range(struct.unpack("!H", m[4:6])[0]): i = skip(i) + 4
+        for _ in range(struct.unpack("!H", m[6:8])[0]):
+            i = skip(i); t, _, _, n = struct.unpack("!HHIH", m[i:i + 10]); i += 10
+            if t == 1 and n == 4: return socket.inet_ntoa(m[i:i + 4])
+            i += n
+    except (IndexError, struct.error): pass
+    return ""
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(5)
-s.sendto(q, (vip, 53)); a, _ = s.recvfrom(1024)
-print(socket.inet_ntoa(a[-4:]) if len(a) >= len(q) + 16 else "")
+s.sendto(q, (vip, 53)); a, _ = s.recvfrom(4096)
+print(first_a(a))
 PY
 }
 
