@@ -94,6 +94,9 @@ $AutostartFile  = "$DataDir\autostart.txt"
 $AutostartModes = @('full', 'traffic', 'dns-only')
 $AutostartLog   = "$LogDir\autostart.log"
 $ExclusiveName  = 'Global\SovereignFortressChange'
+# Who holds that lock, since when and at which step (admin-only folder: a waiter ends the process
+# named here once it stops making progress, so nobody else may write it).
+$ExclusiveLease = "$DataDir\change-lock.json"
 
 $YogaExePaths = @(
     'C:\Program Files (x86)\YogaDNS\YogaDNS.exe',
@@ -276,17 +279,46 @@ function Install-ServiceWrapper([string]$Id, [string]$WrapperExe, [string]$Execu
 
 function Remove-ServiceWrapper([string]$Id, [string]$WrapperExe) {
     if (Get-Service -Name $Id -ErrorAction SilentlyContinue) {
-        Stop-Service -Name $Id -Force -ErrorAction SilentlyContinue
+        try { Stop-ServiceBounded $Id } catch { }
         if (Test-Path $WrapperExe) { & $WrapperExe uninstall 2>&1 | Out-Null } else { sc.exe delete $Id | Out-Null }
     }
 }
 
+# Every service stop and start has a time limit. Stop-Service, Start-Service and Restart-Service
+# wait for ever, and a service that hangs (seen after the laptop woke from sleep) then kept the
+# change lock for ever, so every later switch queued behind it.
+function Stop-ServiceBounded([string]$Name, [int]$Seconds = 20) {
+    $svc = Get-Service -Name $Name -ErrorAction SilentlyContinue
+    if (-not $svc -or $svc.Status -eq 'Stopped') { return }
+    try { if ($svc.Status -ne 'StopPending') { $svc.Stop() } } catch { }
+    try { $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds($Seconds)); return } catch { }
+    # It did not stop in time: end its process (WinSW; sing-box itself is ended by the caller).
+    $svcPid = (Get-CimInstance Win32_Service -Filter "Name='$Name'" -OperationTimeoutSec 10 -ErrorAction SilentlyContinue).ProcessId
+    if ($svcPid) { Stop-Process -Id $svcPid -Force -ErrorAction SilentlyContinue }
+    try { $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(10)) }
+    catch { throw "Service $Name did not stop within $($Seconds + 10) s." }
+}
+
+function Start-ServiceBounded([string]$Name, [int]$Seconds = 30) {
+    $svc = Get-Service -Name $Name -ErrorAction Stop
+    if ($svc.Status -eq 'Running') { return }
+    if ($svc.Status -ne 'StartPending') { $svc.Start() }
+    try { $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds($Seconds)) }
+    catch { throw "Service $Name did not start within $Seconds s." }
+}
+
+function Restart-ServiceBounded([string]$Name) {
+    Stop-ServiceBounded $Name
+    Start-ServiceBounded $Name
+}
+
 function Stop-FortressCore {
     if (Get-Service -Name $CoreSvc -ErrorAction SilentlyContinue) {
-        Stop-Service -Name $CoreSvc -Force -ErrorAction SilentlyContinue
+        # A core that cannot be stopped is ended below; the kill switch (if on) stays in place.
+        try { Stop-ServiceBounded $CoreSvc } catch { Write-Warning $_.Exception.Message }
     }
     # Also stop any v2-style sing-box started outside the service.
-    Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+    Get-CimInstance Win32_Process -OperationTimeoutSec 15 -ErrorAction SilentlyContinue | Where-Object {
         $_.Name -eq 'sing-box.exe' -and $_.ExecutablePath -eq "$InstallDir\sing-box.exe"
     } | ForEach-Object {
         Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
@@ -298,7 +330,7 @@ function Start-FortressCore {
     if (-not (Get-Service -Name $CoreSvc -ErrorAction SilentlyContinue)) {
         throw "Service $CoreSvc is not installed. Run 'fortress.ps1 install' elevated."
     }
-    Start-Service -Name $CoreSvc
+    Start-ServiceBounded $CoreSvc
 }
 
 function Test-KillSwitchEnabled {
@@ -555,13 +587,13 @@ function Get-WstunnelArgs($p) {
 function Start-WstunnelService($p) {
     Install-ServiceWrapper -Id $WsSvc -WrapperExe $WsSvcExe -Executable "$InstallDir\wstunnel.exe" `
         -Arguments (Get-WstunnelArgs $p) -Description 'Sovereign Fortress wstunnel client (WireGuard over WebSocket)'
-    Restart-Service -Name $WsSvc -Force
+    Restart-ServiceBounded $WsSvc
 }
 
 function Stop-WgTcpWstunnel {
     # Stops the wstunnel service only if Fortress started it for 'wg-tcp'.
     if (Test-Path $WsAutoFlag) {
-        Stop-Service -Name $WsSvc -Force -ErrorAction SilentlyContinue
+        try { Stop-ServiceBounded $WsSvc } catch { Write-Warning $_.Exception.Message }
         Remove-Item -Path $WsAutoFlag -Force -ErrorAction SilentlyContinue
     }
 }
@@ -918,6 +950,7 @@ function Apply-Mode([string]$Mode) {
         $p = Get-Content -Path $ParamsPath -Raw | ConvertFrom-Json
         $vip = if ($p.dns_vip) { [string]$p.dns_vip } else { '10.255.255.53' }
 
+        Step-Exclusive "${Mode}: stop the old tunnel"
         if ($Mode -eq 'full') { Invoke-Hooks 'full' }   # P1 (opt-in); F4: Traffic mode stops no other program
         Stop-FortressCore
         Move-Item -Path $staged -Destination $ActiveConfig -Force
@@ -936,6 +969,7 @@ function Apply-Mode([string]$Mode) {
             Restore-YogaDnsState
         }
 
+        Step-Exclusive "${Mode}: start the tunnel"
         Start-FortressCore   # B8: Windows service with restart on failure
 
         # 2. A start that does not work must never strand this PC: back to normal internet.
@@ -945,6 +979,7 @@ function Apply-Mode([string]$Mode) {
         else {
             Set-NetIPInterface -InterfaceAlias 'fortress0' -AddressFamily IPv4 -AutomaticMetric Disabled -InterfaceMetric 5 -ErrorAction SilentlyContinue
             Set-NetIPInterface -InterfaceAlias 'fortress0' -AddressFamily IPv6 -AutomaticMetric Disabled -InterfaceMetric 5 -ErrorAction SilentlyContinue
+            Step-Exclusive "${Mode}: check the tunnel"
             if ($Mode -eq 'full') {
                 if (-not (Test-TunnelDns)) { $problem = 'DNS did not answer through the tunnel (is the server up and updated?)' }
             } elseif (-not (Test-TrafficTunnel $vip)) {
@@ -953,9 +988,11 @@ function Apply-Mode([string]$Mode) {
                 # F4 requirement 5: strict_route's DNS firewall rules can block this PC's own DNS.
                 # Traffic mode must leave DNS working exactly as without the VPN, so drop them.
                 $strict = $false
+                Step-Exclusive "${Mode}: second try without strict routes"
                 Stop-FortressCore
                 $null = Render-Config $Mode $ActiveConfig $strict
                 Start-FortressCore
+                Step-Exclusive "${Mode}: check the tunnel (second try)"
                 if (-not (Wait-TunInterface)) { $problem = 'the fortress0 adapter did not come up (second try)' }
                 elseif (-not (Test-TrafficTunnel $vip)) { $problem = 'the tunnel did not carry traffic (second try)' }
                 elseif (-not (Test-SystemDns)) { $problem = "this PC's own DNS stopped working with the tunnel up" }
@@ -966,6 +1003,7 @@ function Apply-Mode([string]$Mode) {
             throw "Could not start '$Mode': $problem. Fortress is OFF again and your normal connection is back. Logs: $LogDir"
         }
 
+        Step-Exclusive "${Mode}: kill switch and status"
         Enable-KillSwitch
         Set-Content -Path $StateMode -Value $Mode -NoNewline
         $script:TrafficStrictRoute = if ($Mode -eq 'traffic') { $strict } else { $null }
@@ -988,12 +1026,14 @@ function Apply-DnsOnly {
     try {
         $target = Get-DnsOnlyTarget   # throws (nothing changed) without Fortress DNS
         Save-PreState
+        Step-Exclusive 'dns-only: stop the tunnel'
         Stop-FortressCore
         Stop-WgTcpWstunnel
         Disable-KillSwitch
         Stop-YogaDns              # its own resolver would go around Windows DoH
         Disable-BrowserDoh        # browsers' own DoH too
         Enable-DnsOnlySettings $target
+        Step-Exclusive 'dns-only: check DNS'
         if (-not (Test-SystemDns -ExpectFortressBlock)) {
             Apply-Off | Out-Null
             throw "DNS-only did not get answers from Fortress DNS ($($target.Template -replace '/dns-query/.*$', '/dns-query/...')). Everything is restored and Fortress is OFF."
@@ -1011,8 +1051,10 @@ function Apply-DnsOnly {
 function Apply-Off {
     Assert-Admin
     Remove-Item -Path "$DataDir\last-error.log" -Force -ErrorAction SilentlyContinue
+    Step-Exclusive 'off: stop the tunnel'
     Stop-FortressCore
     Stop-WgTcpWstunnel
+    Step-Exclusive 'off: restore firewall and DNS'
     Disable-KillSwitch
     Restore-PreFortressState
     Remove-Item -Path $PreStateFile -Force -ErrorAction SilentlyContinue
@@ -1044,10 +1086,100 @@ function Set-Autostart([string]$Mode) {
     [System.IO.File]::WriteAllText($AutostartFile, $Mode, [System.Text.UTF8Encoding]::new($false))
 }
 
-function Invoke-Exclusive([scriptblock]$Body, [int]$WaitSec = 300) {
+function Get-AwakeSeconds {
+    # Seconds this PC has been awake since it started (Windows' unbiased interrupt time: sleep and
+    # hibernation do not count). Time limits on the change lock count only awake time, so a
+    # switch the laptop slept through gets its full time again after waking. Wall clock if the
+    # call is not available (then a holder that slept through may be ended early: still safe).
+    try {
+        if (-not ('Fortress.AwakeClock' -as [type])) {
+            Add-Type -Namespace Fortress -Name AwakeClock -MemberDefinition '[DllImport("kernel32.dll")] public static extern bool QueryUnbiasedInterruptTime(out ulong t);'
+        }
+        $t = [uint64]0
+        if ([Fortress.AwakeClock]::QueryUnbiasedInterruptTime([ref]$t)) { return [double]$t / 1e7 }
+    } catch { }
+    return [double]([datetime]::UtcNow.Ticks / 1e7)
+}
+
+function Read-ExclusiveLease {
+    try { if (Test-Path $ExclusiveLease) { return (Get-Content -Path $ExclusiveLease -Raw | ConvertFrom-Json) } } catch { }
+    return $null
+}
+
+function Step-Exclusive([string]$Step) {
+    # The change holding the lock moved on to $Step: it is alive, and its time limit starts again.
+    # Each step is bounded (service stops and starts, DNS checks), so a holder that stops moving
+    # on for longer than its limit is hung. Outside the lock it does nothing.
+    if ($script:ExclusiveDepth -le 0 -or -not $script:ExclusiveHold) { return }
+    try {
+        $me = [Diagnostics.Process]::GetCurrentProcess()
+        $lease = [ordered]@{
+            pid = $me.Id; started = $me.StartTime.ToUniversalTime().ToString('o')
+            what = $script:ExclusiveWhat; step = $Step; limit = $script:ExclusiveHold
+            since_awake = $script:ExclusiveSince; beat_awake = (Get-AwakeSeconds); beat_utc = [datetime]::UtcNow.ToString('o')
+        }
+        [System.IO.File]::WriteAllText($ExclusiveLease, ($lease | ConvertTo-Json -Compress), [System.Text.UTF8Encoding]::new($false))
+    } catch { }
+}
+
+function Get-ExclusiveVerdict($Lease, [double]$AwakeNow, [datetime]$UtcNow) {
+    # How long the lock holder has not moved on, in awake time ('stuck') and how long the PC
+    # slept meanwhile ('slept'); 'stale' once 'stuck' passes the holder's own limit. A lease from
+    # before a restart (awake time went backwards) is stale too.
+    $r = @{ stale = $false; stuck = 0.0; slept = 0.0; running = 0.0 }
+    if (-not $Lease -or $null -eq $Lease.beat_awake) { return $r }
+    $UtcNow = $UtcNow.ToUniversalTime()
+    $limit = [Math]::Max(30, [int]$Lease.limit)
+    $r.stuck = $AwakeNow - [double]$Lease.beat_awake
+    if ($null -ne $Lease.since_awake) { $r.running = $AwakeNow - [double]$Lease.since_awake }
+    try { $r.slept = [Math]::Max(0, ($UtcNow - ([datetime]$Lease.beat_utc).ToUniversalTime()).TotalSeconds - $r.stuck) } catch { }
+    $r.stale = ($r.stuck -lt 0) -or ($r.stuck -gt $limit)
+    return $r
+}
+
+function Get-LeaseHolder($Lease) {
+    # The process the lease names, only if it is still that very process (same start time) and
+    # a PowerShell: a reused process number is never ended.
+    if (-not $Lease -or -not $Lease.pid) { return $null }
+    $p = Get-Process -Id ([int]$Lease.pid) -ErrorAction SilentlyContinue
+    if (-not $p -or $p.ProcessName -notmatch '^(powershell|pwsh)$') { return $null }
+    try {
+        $want = ([datetime]$Lease.started).ToUniversalTime()
+        if ([Math]::Abs(($p.StartTime.ToUniversalTime() - $want).TotalSeconds) -gt 2) { return $null }
+    } catch { return $null }
+    return $p
+}
+
+function Format-ExclusiveLease($Lease, $Verdict) {
+    if (-not $Lease) { return 'another Fortress change' }
+    $what = if ([string]$Lease.what) { "'$([string]$Lease.what)'" } else { 'another Fortress change' }
+    $t = "$what (step '$([string]$Lease.step)', no progress for $([int]$Verdict.stuck) s"
+    if ($Verdict.slept -ge 60) { $t += "; the PC slept $([int]($Verdict.slept / 60)) min meanwhile" }
+    return "$t)"
+}
+
+function Protect-AfterAbandonedChange([string]$Why) {
+    # The change before this one never finished (it hung and was ended, or its process died), so
+    # this PC may be half-way between two modes. Fail safe: with the kill switch chosen and a VPN
+    # mode recorded (or its firewall block still saved), the block goes back on before anything
+    # else; nothing here ever lifts it. Then the change that took over decides the rest.
+    Write-AutostartLog "change lock taken over: $Why"
+    try {
+        if ((Test-KillSwitchEnabled) -and ((Get-CurrentMode) -in @('full', 'traffic') -or (Test-Path $FwBackup))) {
+            Enable-KillSwitch
+            Write-AutostartLog '  kill switch is on again (blocks traffic until a tunnel works)'
+        }
+    } catch { Write-AutostartLog "  kill switch check failed: $($_.Exception.Message)" }
+}
+
+function Invoke-Exclusive([scriptblock]$Body, [int]$WaitSec = 120, [int]$HoldSec = 90) {
     # F9: one change at a time across processes (a mode switch, the start-up task, a protocol
     # switch, install). Nested calls in the same process just run. Without admin rights the body
     # runs as is: everything it could change needs them, and it says so itself.
+    # The holder keeps a lease (Step-Exclusive). A holder that makes no progress for $HoldSec of
+    # awake time is hung (seen when the laptop slept during a switch): the next waiter ends it,
+    # puts the kill switch back first, and goes on. A waiter gives up after $WaitSec of awake
+    # time with a clear message, so tasks do not pile up behind a slow change.
     if ($script:ExclusiveDepth -gt 0 -or -not (Test-IsAdmin)) { return (& $Body) }
     $sec = New-Object System.Security.AccessControl.MutexSecurity
     foreach ($who in @('NT AUTHORITY\SYSTEM', 'BUILTIN\Administrators')) {
@@ -1055,17 +1187,63 @@ function Invoke-Exclusive([scriptblock]$Body, [int]$WaitSec = 300) {
     }
     $created = $false
     $m = [System.Threading.Mutex]::new($false, $ExclusiveName, [ref]$created, $sec)
-    $owned = $false
+    $owned = $false; $why = $null; $ended = $false; $killFailed = $false
     try {
-        try { $owned = $m.WaitOne([TimeSpan]::FromSeconds($WaitSec)) }
-        catch [System.Threading.AbandonedMutexException] { $owned = $true }   # its holder died
-        if (-not $owned) { throw "Another Fortress change is still running. Try again in a minute." }
+        $t0 = Get-AwakeSeconds
+        while ($true) {
+            try { $owned = $m.WaitOne(1000) }
+            catch [System.Threading.AbandonedMutexException] {
+                $owned = $true
+                if (-not $why) {
+                    $lease = Read-ExclusiveLease
+                    $why = "$(Format-ExclusiveLease $lease (Get-ExclusiveVerdict $lease (Get-AwakeSeconds) ([datetime]::UtcNow))) ended without finishing"
+                }
+            }
+            if ($owned) { break }
+            $lease = Read-ExclusiveLease
+            $v = Get-ExclusiveVerdict $lease (Get-AwakeSeconds) ([datetime]::UtcNow)
+            if ($v.stale -and -not $ended) {
+                $holder = Get-LeaseHolder $lease
+                if ($holder) {
+                    try {
+                        try { [System.Diagnostics.Process]::EnterDebugMode() } catch { }   # an admin ending a SYSTEM task
+                        $holder.Kill()
+                        $null = $holder.WaitForExit(10000)
+                        $ended = $true
+                        $why = "$(Format-ExclusiveLease $lease $v) was hung and has been ended"
+                        Write-AutostartLog "ended a hung change: $why"
+                    } catch { $killFailed = $true }
+                    finally { try { [System.Diagnostics.Process]::LeaveDebugMode() } catch { } }
+                    if ($ended) { continue }   # its lock is now abandoned: the next wait takes it
+                }
+            }
+            if ((Get-AwakeSeconds) - $t0 -ge $WaitSec) {
+                $who = Format-ExclusiveLease $lease $v
+                if ($killFailed) { $who += ', and it could not be ended' }
+                throw "Another Fortress change is still running: $who. Nothing was changed; try again in a minute."
+            }
+        }
         $script:ExclusiveDepth = 1
+        $script:ExclusiveHold = $HoldSec
+        $script:ExclusiveWhat = "$Action $Value".Trim()
+        $script:ExclusiveSince = Get-AwakeSeconds
+        Step-Exclusive 'begin'
+        if ($why) { Protect-AfterAbandonedChange $why }
         & $Body
     } finally {
         $script:ExclusiveDepth = 0
-        if ($owned) { $m.ReleaseMutex() }
+        $script:ExclusiveHold = 0
+        if ($owned) {
+            Remove-Item -Path $ExclusiveLease -Force -ErrorAction SilentlyContinue
+            $m.ReleaseMutex()
+        }
         $m.Dispose()
+        # The ended holder may have been the start-up task itself: it runs again (one copy only).
+        if ($ended) {
+            try {
+                if ((Get-Autostart) -ne 'off') { Start-ScheduledTask -TaskPath $TaskFolder -TaskName 'autostart' -ErrorAction SilentlyContinue }
+            } catch { }
+        }
     }
 }
 
@@ -1143,8 +1321,9 @@ function Repair-AutostartMode([string]$Mode) {
     try {
         Invoke-Exclusive {
             if ((Get-Autostart) -ne $Mode -or (Get-CurrentMode) -ne $Mode) { return }
-            if (Test-Path $WsAutoFlag) { Restart-Service -Name $WsSvc -Force -ErrorAction SilentlyContinue }   # wg-tcp
-            Restart-Service -Name $CoreSvc -Force
+            if (Test-Path $WsAutoFlag) { try { Restart-ServiceBounded $WsSvc } catch { } }   # wg-tcp
+            Step-Exclusive 'restart the tunnel core'
+            Restart-ServiceBounded $CoreSvc
             if (Wait-TunInterface) {
                 Set-NetIPInterface -InterfaceAlias 'fortress0' -AddressFamily IPv4 -AutomaticMetric Disabled -InterfaceMetric 5 -ErrorAction SilentlyContinue
                 Set-NetIPInterface -InterfaceAlias 'fortress0' -AddressFamily IPv6 -AutomaticMetric Disabled -InterfaceMetric 5 -ErrorAction SilentlyContinue
@@ -1400,7 +1579,7 @@ function Set-Wstunnel([string]$State) {
     # for Windows, then 'wstunnel on' before activating it.
     Assert-Admin
     if ($State -eq 'off') {
-        Stop-Service -Name $WsSvc -Force -ErrorAction SilentlyContinue
+        Stop-ServiceBounded $WsSvc
         Write-Output "wstunnel client stopped."
         return
     }
@@ -1516,13 +1695,17 @@ function Install-Fortress {
     Write-Output "[3/5] Registering zero-UAC SYSTEM scheduled tasks under $TaskFolder..."
     $principalSys = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\SYSTEM' -LogonType ServiceAccount -RunLevel Highest
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 0)
+    # A mode or protocol switch takes a few minutes at most. Windows ends one still running after
+    # 15 (a last resort: the next change then finds the lock abandoned and puts the kill switch
+    # back first); a hung switch is normally ended sooner by the next one that waits for it.
+    $switchSet = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 15)
 
     # F7: one fixed task per protocol choice ('fortress.ps1 protocol <name>' without admin rights).
     $protoTasks = @($ProtocolChoices | ForEach-Object { @{ N = "proto_$_"; A = "_apply_protocol $_" } })
     foreach ($t in @(@{N='full'; A='_apply_full'}, @{N='traffic'; A='_apply_traffic'}, @{N='dnsonly'; A='_apply_dnsonly'},
                      @{N='off'; A='_apply_off'}) + $protoTasks) {
         $act = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$InstallDir\fortress.ps1`" $($t.A)"
-        Register-ScheduledTask -TaskPath $TaskFolder -TaskName $t.N -Action $act -Principal $principalSys -Settings $settings -Force | Out-Null
+        Register-ScheduledTask -TaskPath $TaskFolder -TaskName $t.N -Action $act -Principal $principalSys -Settings $switchSet -Force | Out-Null
     }
 
     # F9: the start-up task, at every boot before anyone logs in (and after a mode is chosen):
@@ -1661,8 +1844,8 @@ function Get-Status {
 }
 
 switch ($Action) {
-    'install'        { Invoke-Exclusive { Install-Fortress } 600 }
-    'uninstall'      { Invoke-Exclusive { Uninstall-Fortress } 600 }
+    'install'        { Invoke-Exclusive { Install-Fortress } 600 900 }
+    'uninstall'      { Invoke-Exclusive { Uninstall-Fortress } 600 900 }
     # F9: a mode chosen here or in the window becomes the start-up mode once it works; 'off' ends it.
     'full'           { if (-not (Confirm-NoOtherVpn 'full')) { Write-Output 'Not started.'; break }
                        if (Test-IsAdmin) { Invoke-UserMode 'full' } else { Trigger-Task 'full' } }

@@ -4181,7 +4181,7 @@ class StartWithWindowsTests(unittest.TestCase):
 
     def test_repair_never_lifts_the_kill_switch(self) -> None:
         rep = self._body("Repair-AutostartMode")
-        self.assertIn("Restart-Service -Name $CoreSvc", rep)
+        self.assertIn("Restart-ServiceBounded $CoreSvc", rep)
         for bad in ("Apply-Off", "Disable-KillSwitch", "Apply-Mode"):
             self.assertNotIn(bad, rep, "a tunnel that stops answering must not fall back to the open network")
         wait = self._body("Wait-Autostart")
@@ -4242,17 +4242,204 @@ class StartWithWindowsTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(res.stdout.split(), ["off", "traffic", "off", "traffic", "off", "off", "refused"])
 
+    LOCK_FUNCS = ["Invoke-Exclusive", "Get-AwakeSeconds", "Read-ExclusiveLease", "Step-Exclusive",
+                  "Get-ExclusiveVerdict", "Get-LeaseHolder", "Format-ExclusiveLease", "Protect-AfterAbandonedChange"]
+
+    @staticmethod
+    def _lock_preamble(td: str) -> str:
+        # The lock path itself, without admin rights; the kill switch and the log are stubs.
+        lease = pathlib.Path(td) / "change-lock.json"
+        return (f"$ExclusiveName = 'Local\\SovereignFortressTest-' + [guid]::NewGuid().ToString('N')\n"
+                f"$ExclusiveLease = '{lease}'; $FwBackup = '{pathlib.Path(td) / 'no-fw-backup.json'}'\n"
+                "$TaskFolder = '\\SovereignFortressTest\\'; $Action = '_apply_traffic'; $Value = ''\n"
+                "function Test-IsAdmin { $true }\n"
+                "function Write-AutostartLog([string]$Text) { Write-Output \"log: $Text\" }\n"
+                "function Get-Autostart { 'off' }\n"
+                "function Test-KillSwitchEnabled { $true }\n"
+                "function Get-CurrentMode { 'full' }\n"
+                "function Enable-KillSwitch { 'KS-ON' }\n")
+
     def test_one_change_at_a_time(self) -> None:
         if os.name != "nt":
             self.skipTest("Windows PowerShell")
         call = ("Invoke-Exclusive { 'a'; Invoke-Exclusive { 'b' } }; "
                 "try { Invoke-Exclusive { throw 'boom' } } catch { \"caught $($_.Exception.Message)\" }; "
-                "Invoke-Exclusive { 'again' }")
-        pre = ("$ExclusiveName = 'Local\\SovereignFortressTest-' + [guid]::NewGuid().ToString('N')\n"
-               "function Test-IsAdmin { $true }")   # the lock path itself, without admin rights
-        res = _run_ps_functions(self.PS1, ["Invoke-Exclusive"], call, pre)
+                "Invoke-Exclusive { 'again'; (Read-ExclusiveLease).what; Step-Exclusive 'traffic: check the tunnel'; "
+                "(Read-ExclusiveLease).step }; "
+                "\"lease-left $(Test-Path $ExclusiveLease)\"")
+        with tempfile.TemporaryDirectory() as td:
+            res = _run_ps_functions(self.PS1, self.LOCK_FUNCS, call, self._lock_preamble(td))
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(res.stdout.split(), ["a", "b", "caught", "boom", "again"], "released after an error")
+        self.assertEqual(res.stdout.split("\n")[:8],
+                         ["a", "b", "caught boom", "again", "_apply_traffic", "traffic: check the tunnel", "lease-left False", ""],
+                         "released after an error; the holder's lease names it and its step, and goes with the lock")
+
+    def test_lock_time_limit_counts_awake_time_only(self) -> None:
+        # Live: a switch hung while the laptop slept and kept the lock all night. A holder is
+        # hung once it makes no progress for its limit in AWAKE time: sleeping does not count,
+        # so a switch the PC slept through gets its full time again after waking.
+        if os.name != "nt":
+            self.skipTest("Windows PowerShell")
+        cases = [  # (awake now, seconds of wall clock since the last step) -> stale, stuck, slept
+            ((1010, 10), "False 10 0"),          # moving on normally
+            ((1100, 100), "True 100 0"),         # no progress for 100 s > 90 s limit: hung
+            ((1020, 28820), "False 20 28800"),   # slept 8 h mid-switch, awake 20 s since: still its time
+            ((1200, 28900), "True 200 28700"),   # and still stuck 200 awake seconds after waking: hung
+            ((50, 60), "True -950 1010"),        # awake time went backwards: a lease from before a restart
+        ]
+        lines = ["$l = [pscustomobject]@{ limit = 90; beat_awake = 1000.0; since_awake = 990.0; beat_utc = '2026-01-01T00:00:00Z' }",
+                 "$base = ([datetime]'2026-01-01T00:00:00Z').ToUniversalTime()"]
+        for (awake, wall), _ in cases:
+            lines.append(f"$v = Get-ExclusiveVerdict $l {awake} $base.AddSeconds({wall}); "
+                         "\"$($v.stale) $([int]$v.stuck) $([int]$v.slept)\"")
+        lines.append("$v = Get-ExclusiveVerdict $null 5 $base; \"$($v.stale)\"")   # no lease: just wait
+        lines.append("Format-ExclusiveLease ([pscustomobject]@{ what = '_apply_full'; step = 'full: start the tunnel' }) "
+                     "@{ stuck = 20.4; slept = 28800 }")
+        lines.append("Format-ExclusiveLease $null @{ stuck = 0; slept = 0 }")
+        res = _run_ps_functions(self.PS1, ["Get-ExclusiveVerdict", "Format-ExclusiveLease"], "\n".join(lines))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.strip().splitlines(),
+                         [want for _, want in cases] + ["False",
+                          "'_apply_full' (step 'full: start the tunnel', no progress for 20 s; the PC slept 480 min meanwhile)",
+                          "another Fortress change"])
+
+    def _holder_script(self, td: str, name_file: pathlib.Path, age: int, limit: int, hold_sec: int) -> pathlib.Path:
+        # Another Fortress process: takes the lock, writes its lease (last step $age awake
+        # seconds ago), then holds it for $hold_sec and exits WITHOUT releasing it.
+        child = pathlib.Path(td) / "holder.ps1"
+        child.write_text(
+            "$ErrorActionPreference='Stop'\n"
+            f"$ast=[System.Management.Automation.Language.Parser]::ParseFile('{self.PS1}',[ref]$null,[ref]$null)\n"
+            "$fn=$ast.FindAll({param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Get-AwakeSeconds'},$true)|Select-Object -First 1\n"
+            ". ([scriptblock]::Create($fn.Extent.Text))\n"
+            f"$name = (Get-Content -Path '{name_file}' -Raw).Trim(); $created = $false\n"
+            "$m = [System.Threading.Mutex]::new($false, $name, [ref]$created); $null = $m.WaitOne()\n"
+            "$me = [Diagnostics.Process]::GetCurrentProcess(); $now = Get-AwakeSeconds\n"
+            "$lease = [ordered]@{ pid = $me.Id; started = $me.StartTime.ToUniversalTime().ToString('o'); what = '_apply_full';\n"
+            f"  step = 'full: start the tunnel'; limit = {limit}; since_awake = $now - {age}; beat_awake = $now - {age};\n"
+            f"  beat_utc = [datetime]::UtcNow.AddSeconds(-{age}).ToString('o') }}\n"
+            f"[IO.File]::WriteAllText('{pathlib.Path(td) / 'change-lock.json'}', ($lease | ConvertTo-Json -Compress))\n"
+            f"Start-Sleep -Seconds {hold_sec}\n"
+            "[Environment]::Exit(0)\n", encoding="utf-8")
+        return child
+
+    def _run_against_holder(self, age: int, limit: int, hold_sec: int, call: str) -> subprocess.CompletedProcess:
+        with tempfile.TemporaryDirectory() as td:
+            name_file = pathlib.Path(td) / "mutex-name.txt"
+            child = self._holder_script(td, name_file, age, limit, hold_sec)
+            pre = self._lock_preamble(td) + (
+                f"Set-Content -Path '{name_file}' -Value $ExclusiveName\n"
+                "$c = Start-Process powershell -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',"
+                f"'\"{child}\"' -PassThru -WindowStyle Hidden\n"
+                "for ($i = 0; $i -lt 150 -and -not (Test-Path $ExclusiveLease); $i++) { Start-Sleep -Milliseconds 200 }\n"
+                "Start-Sleep -Milliseconds 300\n"
+                "$sw = [Diagnostics.Stopwatch]::StartNew()\n")
+            try:
+                return _run_ps_functions(self.PS1, self.LOCK_FUNCS, call + "\nif (-not $c.HasExited) { $c.Kill() }", pre)
+            finally:
+                time.sleep(0.5)   # the child's files are released before the folder goes
+
+    def test_a_hung_holder_is_ended_and_the_kill_switch_comes_back_first(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows PowerShell")
+        call = ("Invoke-Exclusive { 'BODY' }\n"
+                "\"took $([int]$sw.Elapsed.TotalSeconds)\"; \"holder-alive $(-not $c.HasExited)\"; "
+                "\"lease-left $(Test-Path $ExclusiveLease)\"")
+        res = self._run_against_holder(age=100, limit=30, hold_sec=120, call=call)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        out = res.stdout.splitlines()
+        self.assertIn("KS-ON", out, res.stdout)
+        self.assertIn("BODY", out)
+        self.assertLess(out.index("KS-ON"), out.index("BODY"), "the kill switch is back before the next change runs")
+        self.assertTrue(any(l.startswith("log: ended a hung change: '_apply_full' (step 'full: start the tunnel'")
+                            for l in out), res.stdout)
+        self.assertTrue(any("was hung and has been ended" in l and l.startswith("log: change lock taken over")
+                            for l in out), res.stdout)
+        self.assertIn("holder-alive False", out)
+        self.assertIn("lease-left False", out)
+        took = int(next(l for l in out if l.startswith("took ")).split()[1])
+        self.assertLess(took, 30, "taken over at once, not after 300 s")
+
+    def test_a_holder_that_died_is_taken_over_with_the_kill_switch_on(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows PowerShell")
+        call = "Invoke-Exclusive { 'BODY' }"
+        res = self._run_against_holder(age=0, limit=600, hold_sec=4, call=call)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        out = res.stdout.splitlines()
+        self.assertTrue(any("ended without finishing" in l for l in out), res.stdout)
+        self.assertLess(out.index("KS-ON"), out.index("BODY"))
+
+    def test_a_waiter_gives_up_quickly_and_clearly(self) -> None:
+        # A holder that is still making progress is never ended; a waiter does not queue for long.
+        if os.name != "nt":
+            self.skipTest("Windows PowerShell")
+        call = ("try { Invoke-Exclusive { 'BODY' } 4 } catch { \"refused: $($_.Exception.Message)\" }\n"
+                "\"took $([int]$sw.Elapsed.TotalSeconds)\"; \"holder-alive $(-not $c.HasExited)\"")
+        res = self._run_against_holder(age=0, limit=600, hold_sec=60, call=call)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        out = res.stdout.splitlines()
+        self.assertNotIn("BODY", out)
+        self.assertNotIn("KS-ON", out)
+        refused = next(l for l in out if l.startswith("refused: "))
+        self.assertIn("Another Fortress change is still running: '_apply_full' (step 'full: start the tunnel'", refused)
+        self.assertIn("Nothing was changed; try again in a minute.", refused)
+        self.assertIn("holder-alive True", out)
+        took = int(next(l for l in out if l.startswith("took ")).split()[1])
+        self.assertLess(took, 20)
+
+    def test_a_service_that_never_stops_is_ended(self) -> None:
+        # Stop-Service waits for ever; the bounded stop ends the service's process instead.
+        if os.name != "nt":
+            self.skipTest("Windows PowerShell")
+        pre = ("$script:killed = $false; $script:log = New-Object System.Collections.ArrayList\n"
+               "$svc = [pscustomobject]@{ Status = 'Running' }\n"
+               "$svc | Add-Member ScriptMethod Stop { [void]$script:log.Add('stop-asked') }\n"
+               "$svc | Add-Member ScriptMethod WaitForStatus { param($s, $t) if (-not $script:killed) { throw 'timeout' } }\n"
+               "function Get-Service { $svc }\n"
+               "function Get-CimInstance { [pscustomobject]@{ ProcessId = 4242 } }\n"
+               "function Stop-Process { [CmdletBinding()] param([int]$Id, [switch]$Force) "
+               "[void]$script:log.Add(\"killed $Id\"); $script:killed = $true }\n")
+        call = ("Stop-ServiceBounded 'FortressSingBox' 1\n"
+                "$script:killed = $false\n"
+                "function Stop-Process { [CmdletBinding()] param([int]$Id, [switch]$Force) [void]$script:log.Add('kill-failed') }\n"
+                "try { Stop-ServiceBounded 'FortressSingBox' 1 } catch { [void]$script:log.Add($_.Exception.Message) }\n"
+                "$script:log")
+        res = _run_ps_functions(self.PS1, ["Stop-ServiceBounded"], call, pre)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.strip().splitlines(),
+                         ["stop-asked", "killed 4242", "stop-asked", "kill-failed", "Service FortressSingBox did not stop within 11 s."])
+
+    def test_every_step_has_a_time_limit(self) -> None:
+        src = self.SRC
+        calls = re.findall(r"\b(?:Stop|Start|Restart)-Service\s+(?:-Name\s+)?[$'\"]", src)
+        self.assertEqual(calls, [], "Stop/Start/Restart-Service can wait for ever while holding the change lock")
+        apply = self._body("Apply-Mode")
+        for step in ("Step-Exclusive \"${Mode}: stop the old tunnel\"", "Step-Exclusive \"${Mode}: start the tunnel\"",
+                     "Step-Exclusive \"${Mode}: check the tunnel\"", "Step-Exclusive \"${Mode}: kill switch and status\""):
+            self.assertIn(step, apply)
+        self.assertIn("Step-Exclusive 'dns-only: check DNS'", self._body("Apply-DnsOnly"))
+        self.assertIn("Step-Exclusive 'off: stop the tunnel'", self._body("Apply-Off"))
+        lock = self._body("Invoke-Exclusive")
+        self.assertIn("[int]$WaitSec = 120, [int]$HoldSec = 90", lock)
+        self.assertIn("$m.WaitOne(1000)", lock, "waits in short slices, so it can see a hung holder")
+        self.assertLess(lock.index("Step-Exclusive 'begin'"), lock.index("Protect-AfterAbandonedChange $why"))
+        self.assertLess(lock.index("Protect-AfterAbandonedChange $why"), lock.rindex("& $Body"),
+                        "after a takeover the kill switch is back before the next change starts")
+        protect = self._body("Protect-AfterAbandonedChange")
+        self.assertIn("Enable-KillSwitch", protect)
+        for bad in ("Disable-KillSwitch", "Apply-Off", "Restore-PreFortressState"):
+            self.assertNotIn(bad, protect, "a takeover never opens the kill switch")
+        self.assertIn("QueryUnbiasedInterruptTime", self._body("Get-AwakeSeconds"), "sleep does not count")
+        self.assertIn("ProcessName -notmatch '^(powershell|pwsh)$'", self._body("Get-LeaseHolder"))
+        self.assertIn("-gt 2) { return $null }", self._body("Get-LeaseHolder"), "a reused process number is never ended")
+        install = self._body("Install-Fortress")
+        self.assertIn("$switchSet = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries "
+                      "-ExecutionTimeLimit (New-TimeSpan -Minutes 15)", install)
+        self.assertIn("-Principal $principalSys -Settings $switchSet -Force", install, "mode and protocol tasks: 15 min at most")
+        self.assertIn("-Principal $principalSys -Settings $bootSet", install, "the start-up task runs for ever, as before")
+        self.assertIn("-Action $yAct -Principal $uPrin -Settings $settings", install, "YogaDNS is never ended")
+        self.assertIn("'install'        { Invoke-Exclusive { Install-Fortress } 600 900 }", src)
 
 
 class DnsProviderTests(_VaultStateCase):
@@ -5063,7 +5250,7 @@ class WireGuardChoiceTests(unittest.TestCase):
         ws = body("Get-WstunnelArgs")
         self.assertIn("--tls-sni-override $domain --tls-verify-certificate wss://${ip}:$port", ws,
                       "by address: in Full mode a name lookup would need the tunnel it carries; certificate checked")
-        self.assertIn("Restart-Service -Name $WsSvc", body("Repair-AutostartMode"))
+        self.assertIn("Restart-ServiceBounded $WsSvc", body("Repair-AutostartMode"))
         self.assertIn("'SovereignFortress KS - wstunnel client'; Program = \"$InstallDir\\wstunnel.exe\"; Core = $true",
                       body("Get-KillSwitchRuleSpecs"), "the kill switch lets wstunnel out")
 
