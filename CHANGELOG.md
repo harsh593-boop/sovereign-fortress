@@ -72,6 +72,7 @@ Run `deploy.sh` again with the same arguments: every key is kept. Afterwards:
 - No invented ACME contact address.
 
 ### Features
+- IPv6 through every protocol, WireGuard included, when the VPS has its own public IPv6 address (`ipv6 = "auto"`, the default; `FORTRESS_IPV6=off` keeps IPv4 only). IPv6-only sites load and see the server's IPv6 address over TCP and UDP; clients still reach the server over IPv4. Without an IPv6 address nothing changes: IPv6 is refused inside the tunnel. Re-sync every client, and re-import the WireGuard profiles, to get it.
 - One DNS address for every tunnel.
 - Full mode sends every DNS lookup to Fortress AdGuard.
 - Fortress DNS (DoH, DoT, DoQ, DoH3) on its own name, for registered devices only, usable without the VPN.

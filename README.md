@@ -19,7 +19,7 @@ A self-hosted VPN and private DNS on one small cloud server, built to keep worki
 7. [Upgrade](#upgrade)
 8. [Uninstall](#uninstall)
 9. [Troubleshooting](#troubleshooting)
-10. [Reference](#reference): modes, protocol choice, devices, Fortress DNS, backup route through a CDN, Reality target, DNS providers, Oracle ingress rules, keeping the address, IPv4 only, how it is built, verification
+10. [Reference](#reference): modes, protocol choice, devices, Fortress DNS, backup route through a CDN, Reality target, DNS providers, Oracle ingress rules, keeping the address, IPv6, how it is built, verification
 
 For the complete design (every component, the rule order of the profiles, the threat model, the alternatives considered and why they were not chosen, failure handling and the verification strategy), read **[Architecture and design](docs/ARCHITECTURE.md)**.
 
@@ -81,7 +81,7 @@ A "leak" is anything that goes around the tunnel and shows your real address or 
 
 - **Plain DNS** to any address is answered by Fortress AdGuard, so an app with a hard-coded resolver cannot ask elsewhere.
 - **Other encrypted DNS** cannot get around it either: DNS over TLS/QUIC (port 853) is refused; for DNS over HTTPS, the well-known public services in `client/common/doh-providers.json` are refused three ways: their names are not even resolved (so a browser's own "secure DNS" cannot start), connections that show their name are refused, and their fixed addresses are refused on port 443. The browser then falls back to normal DNS, which AdGuard answers. Browsers' DoH policies are set as well, and put back on Off.
-- **IPv6** is refused inside the tunnel, at once, so a site's IPv6 address can neither leak nor hang; the browser moves on to IPv4. See [IPv4 only](#ipv4-only).
+- **IPv6** goes through the tunnel and leaves from the server's own IPv6 address when the server has one; otherwise it is refused inside the tunnel, at once, so a site's IPv6 address can neither leak nor hang and the browser moves on to IPv4. See [IPv6](#ipv6).
 - **WebRTC and other UDP** (video calls, QUIC/HTTP3, STUN) go through the tunnel like everything else, so a website's WebRTC check sees the server's address.
 - **`strict_route`** adds Windows Firewall rules so programs cannot pick another network adapter on their own.
 - **The kill switch** (below) covers the moments when the tunnel itself is down.
@@ -304,7 +304,7 @@ The same texts are on each device's portal page and under the picker in the Fort
 - **`wg-tcp` on Windows.** Fortress starts its wstunnel service (`FortressWstunnel`) when this choice is used and stops it when another protocol, DNS only or Off is chosen. wstunnel connects to the server's **address** (with the DNS name only as the TLS name, and the certificate checked), because in Full mode a name lookup would need the very tunnel it carries; its connection leaves directly, outside the tunnel. sing-box sends WireGuard to wstunnel on `127.0.0.1:51820` through the loopback interface. Phones have no wstunnel, so `wg-tcp` is Windows-only.
 - **Post-quantum protection.** Every device has its own WireGuard pre-shared key (256 random bits), used on both ends and in every profile. WireGuard mixes it into each handshake, so recorded traffic stays secret even if X25519 is broken one day by a quantum computer (see [Cryptography](#cryptography)).
 
-**The WireGuard app** remains possible on any device with the portal's `?format=wg` (UDP) or `?format=wg&wstunnel=1` (over TCP, with the wstunnel command the portal page shows) profiles. They send **all** traffic into the tunnel, IPv6 included (`AllowedIPs = 0.0.0.0/0, ::/0`, with a private IPv6 address); the server drops the IPv6, so on a network that has IPv6 nothing leaves around WireGuard. Their DNS is `10.255.255.53`, Fortress AdGuard inside the tunnel. The WireGuard app has no Fortress modes, so prefer the `wg` choice in sing-box. On Windows, the WireGuard app and the Fortress client are two separate VPNs: use one at a time.
+**The WireGuard app** remains possible on any device with the portal's `?format=wg` (UDP) or `?format=wg&wstunnel=1` (over TCP, with the wstunnel command the portal page shows) profiles. They send **all** traffic into the tunnel, IPv6 included (`AllowedIPs = 0.0.0.0/0, ::/0`, with a private IPv6 address); the server carries that IPv6 to the internet when it has an IPv6 address of its own and drops it otherwise, so on a network that has IPv6 nothing leaves around WireGuard. Their DNS is `10.255.255.53`, Fortress AdGuard inside the tunnel. The WireGuard app has no Fortress modes, so prefer the `wg` choice in sing-box. On Windows, the WireGuard app and the Fortress client are two separate VPNs: use one at a time.
 
 Only VLESS-Reality and the backup route are in `stealth`: Hysteria 2 and TUIC are recognisable QUIC, SS-2022 and Salamander are random-looking bytes that strict firewalls flag, and WireGuard has a well-known handshake.
 
@@ -425,8 +425,14 @@ If the address does change anyway:
 - Hysteria 2, Salamander and TUIC dial the DuckDNS name, so they keep working. They already send the name as their TLS server name, so dialing it reveals nothing new. VLESS-Reality and SS-2022 keep dialing the IP, so the client never looks the name up for them and Reality's borrowed name stays the only one they show.
 - `sudo fortressctl status` prints a warning with the new address: run `FORTRESS_APPLY_SETTINGS=1 ./deploy.sh` with it (the address is a setting clients depend on, so deploy asks for that confirmation) and re-sync the clients.
 
-### IPv4 only
-Fortress is IPv4-only for now. The server's firewall drops all unsolicited IPv6, AdGuard answers with IPv4 addresses only, the profiles resolve with `ipv4_only` and refuse IPv6 inside the tunnel, so nothing leaks around the VPN over IPv6. The refusal comes while the connection is being set up (a TCP reset or ICMP unreachable, before any other route rule), so a browser that finds a site's IPv6 address, as Chrome's own DNS client does in Traffic mode, moves on to IPv4 at once instead of failing. The WireGuard profiles get the same protection by routing all IPv6 into the tunnel, where the server drops it ([Which protocol?](#which-protocol)). On an IPv6-only network the VPN cannot connect. Optional IPv6 may come later.
+### IPv6
+With `ipv6 = "auto"` (the default) and a public IPv6 address on the VPS, IPv6 works through every protocol, WireGuard included: IPv6-only sites load and see the server's own IPv6 address, over TCP and UDP. Clients still reach the server over IPv4. AdGuard then answers with IPv6 addresses too, and the profiles resolve with `prefer_ipv4`, so most dual-stack sites stay on IPv4. WireGuard devices get a private address in `fdfe:dcba:9876:8::/64`, which the server translates to its own; the tunnel cannot reach private, link-local, multicast or IPv4-mapped addresses, and from outside the server still accepts no IPv6 except SSH, DHCPv6 replies and ICMPv6.
+
+At Oracle (all Always Free): give the VCN an Oracle-allocated IPv6 prefix and the subnet a /64; add a `::/0` route to the internet gateway in the subnet's route table; add security rules for `::/0` (SSH and ICMPv6 in, everything out; the VPN ports are reached over IPv4); then assign an IPv6 address on the instance's VNIC (Attached VNICs → IPv6 addresses). If the VPS does not pick the address up, turn on `dhcp6: true` and `accept-ra: true` for its interface in netplan. Run `./deploy.sh` again, which detects the address on every run, and re-sync every client.
+
+Without a public IPv6 address, or with `ipv6 = "off"` (`FORTRESS_IPV6=off`), Fortress is IPv4-only: the server forwards no IPv6, AdGuard answers with IPv4 addresses only, and the profiles resolve with `ipv4_only` and refuse IPv6 inside the tunnel, so nothing leaks around the VPN over IPv6. The refusal comes while the connection is being set up (a TCP reset or ICMP unreachable, before any other route rule), so a browser that finds a site's IPv6 address, as Chrome's own DNS client does in Traffic mode, moves on to IPv4 at once instead of failing. The WireGuard profiles route all IPv6 into the tunnel, where the server drops it ([Which protocol?](#which-protocol)).
+
+Either way, the VPN cannot connect from an IPv6-only network.
 
 ### How it is built
 **Server**
