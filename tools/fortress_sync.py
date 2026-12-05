@@ -483,9 +483,10 @@ def load_traffic_settings(cfg_path: pathlib.Path) -> dict:
 # <config folder>\hooks\<name>.ps1, turned on with <name> = true under [client.hooks].
 HOOK_NAME_RE = re.compile(r"[a-z][a-z0-9_]{0,31}")
 # F7: what the profiles' "proxy" group starts with (fortress.ps1 protocol <name> changes it).
-# WireGuard ("wg" over UDP, "wg-tcp" through wstunnel) is picked by hand only, never by auto.
-PROTOCOL_CHOICES = ("auto", "stealth", "quantum-safe", "vless-reality", "hy2-std", "tuic-v5", "ss2022", "hy2-sal", "cdn-vmess",
-                    "wg", "wg-tcp")
+# WireGuard ("wg" over UDP, "wg-tcp" through wstunnel) is picked by hand, or by quantum-safe as
+# its last resort; never by auto.
+PROTOCOL_CHOICES = ("auto", "stealth", "quantum-safe", "vless-reality", "hy2-std", "tuic-v5", "ss2022", "hy2-sal", "anytls",
+                    "cdn-vmess", "wg", "wg-tcp")
 WG_CHOICES = ("wg", "wg-tcp")
 
 
@@ -513,7 +514,8 @@ def load_start_on_boot(cfg_path: pathlib.Path) -> bool:
 def effective_protocol(choice: str, params: dict) -> str:
     """A choice the profile really has (the backup route only while the server has it on)."""
     if choice not in PROTOCOL_CHOICES or (choice == "cdn-vmess" and not params.get("cdn_host")) \
-            or (choice in WG_CHOICES and wireguard_endpoint(params, choice) is None):
+            or (choice in WG_CHOICES and wireguard_endpoint(params, choice) is None) \
+            or (choice == "anytls" and not params.get("anytls_host")):
         return "auto"
     return choice
 
@@ -539,8 +541,13 @@ def expand_ipv6_placeholders(txt: str, params: dict) -> str:
 def wireguard_endpoint(params: dict, tag: str, loopback_if: str = LOOPBACK_IF) -> dict | None:
     """WireGuard as a sing-box endpoint, only in a profile that uses it (the same key in two
     endpoints at once would break both). "wg-tcp" goes to the local wstunnel client, so it must
-    leave on the loopback interface, not the one auto_detect_interface picks. Same as the
-    portal's wireguard_endpoint and fortress.ps1's Format-WgEndpoint."""
+    leave on the loopback interface, not the one auto_detect_interface picks. "quantum-safe"
+    gets the UDP one as its last resort, without keepalive (while another member is in use it
+    sends only the group's checks). Same as the portal's wireguard_endpoint and fortress.ps1's
+    Format-WgEndpoint."""
+    spare = tag == "quantum-safe"
+    if spare:
+        tag = "wg"
     priv, pub = str(params.get("wg_client_private_key") or ""), str(params.get("wg_server_public_key") or "")
     ip = str(params.get("wg_client_ip") or "").split("/")[0]
     if tag not in WG_CHOICES or not (WG_KEY_RE.fullmatch(priv) and WG_KEY_RE.fullmatch(pub)) \
@@ -551,7 +558,9 @@ def wireguard_endpoint(params: dict, tag: str, loopback_if: str = LOOPBACK_IF) -
     address = [f"{ip}/32", *([f"{WG_V6_PREFIX}{ip.rsplit('.', 1)[1]}/128"] if v6 else [])]
     ep = {"type": "wireguard", "tag": tag, "mtu": 1380, "address": address, "private_key": priv,
           "peers": [{"address": "127.0.0.1" if tcp else params["server_ipv4"], "port": 51820, "public_key": pub,
-                     "allowed_ips": ["0.0.0.0/0", *(["::/0"] if v6 else [])], "persistent_keepalive_interval": 25}]}
+                     "allowed_ips": ["0.0.0.0/0", *(["::/0"] if v6 else [])]}]}
+    if not spare:
+        ep["peers"][0]["persistent_keepalive_interval"] = 25
     psk = str(params.get("wg_preshared_key") or "")
     if WG_KEY_RE.fullmatch(psk):
         ep["peers"][0]["pre_shared_key"] = psk   # post-quantum protection of the handshake
@@ -561,12 +570,43 @@ def wireguard_endpoint(params: dict, tag: str, loopback_if: str = LOOPBACK_IF) -
 
 
 def expand_wg_placeholders(txt: str, params: dict, protocol: str) -> str:
-    """The chosen WireGuard endpoint and its picker entry, or neither."""
+    """The chosen WireGuard endpoint and its picker entry, or neither. "quantum-safe" gets the
+    UDP one as its last resort ("wg" itself is then in that group too)."""
     choice = effective_protocol(protocol, params)
-    ep = wireguard_endpoint(params, choice) if choice in WG_CHOICES else None
+    ep = wireguard_endpoint(params, choice) if choice in (*WG_CHOICES, "quantum-safe") else None
     if ep is None:
-        return re.sub(r',\s*"__WG_MEMBER__"', "", txt).replace('"__WG_ENDPOINT__"', "")
-    return txt.replace('"__WG_MEMBER__"', json.dumps(choice)).replace('"__WG_ENDPOINT__"', json.dumps(ep))
+        txt = re.sub(r',\s*"__WG_MEMBER__"', "", txt).replace('"__WG_ENDPOINT__"', "")
+    else:
+        txt = txt.replace('"__WG_MEMBER__"', json.dumps(ep["tag"])).replace('"__WG_ENDPOINT__"', json.dumps(ep))
+        if ep["tag"] == "wg":
+            txt = txt.replace('"__WG_PQ_MEMBER__"', '"wg"')
+    return re.sub(r',\s*"__WG_PQ_MEMBER__"', "", txt)
+
+
+ANYTLS_TAG = "anytls"
+
+
+def anytls_outbound(params: dict) -> dict | None:
+    """The post-quantum route over TCP 443 (AnyTLS: ordinary TLS 1.3 to the server's random
+    AnyTLS name, dialled by address), or None on a server without it. Same as the portal's
+    anytls_outbound and fortress.ps1's Format-AnyTlsOutbound."""
+    host, pw = str(params.get("anytls_host") or ""), str(params.get("anytls_password") or "")
+    if not host:
+        return None
+    if not re.fullmatch(r"[a-z0-9]{16}\.[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+", host) \
+            or not re.fullmatch(r"[A-Za-z0-9_-]{16,64}", pw) \
+            or not re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", str(params.get("server_ipv4") or "")):
+        raise ConfigError("the server sent a malformed anytls_host, anytls_password or server_ipv4")
+    return {"type": "anytls", "tag": ANYTLS_TAG, "server": params["server_ipv4"], "server_port": 443, "password": pw,
+            "tls": {"enabled": True, "server_name": host, "min_version": "1.3"}}
+
+
+def expand_anytls_placeholders(txt: str, params: dict) -> str:
+    """The post-quantum TCP route in the picker and in the post-quantum group, or nowhere."""
+    out = anytls_outbound(params)
+    if out is None:
+        return re.sub(r',\s*"__ANYTLS_(MEMBER|OUTBOUND)__"', "", txt)
+    return txt.replace('"__ANYTLS_MEMBER__"', json.dumps(ANYTLS_TAG)).replace('"__ANYTLS_OUTBOUND__"', json.dumps(out))
 
 
 def hooks_dir_for(cfg_path: pathlib.Path) -> pathlib.Path:
@@ -763,6 +803,7 @@ def render_configs_local(params: dict, out_dir: pathlib.Path, dns_path: str = "d
         txt = txt.replace("__CLASH_SECRET__", clash_secret)                          # F8
         txt = expand_list_placeholders(txt, doh)
         txt = expand_cdn_placeholders(txt, p)   # with the -traffic login's UUID in tunnel mode
+        txt = expand_anytls_placeholders(txt, p)
         txt = expand_wg_placeholders(txt, p, protocol)
         txt = expand_ipv6_placeholders(txt, p)
         (out_dir / f"{mode}.json").write_text(txt, encoding="utf-8")

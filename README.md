@@ -19,7 +19,7 @@ A self-hosted VPN and private DNS on one small cloud server, built to keep worki
 7. [Upgrade](#upgrade)
 8. [Uninstall](#uninstall)
 9. [Troubleshooting](#troubleshooting)
-10. [Reference](#reference): modes, protocol choice, devices, Fortress DNS, backup route through a CDN, Reality target, DNS providers, Oracle ingress rules, keeping the address, IPv6, how it is built, verification
+10. [Reference](#reference): modes, protocol choice, devices, Fortress DNS, backup route through a CDN, post-quantum route over TCP (AnyTLS), Reality target, DNS providers, Oracle ingress rules, keeping the address, IPv6, how it is built, verification
 
 For the complete design (every component, the rule order of the profiles, the threat model, the alternatives considered and why they were not chosen, failure handling and the verification strategy), read **[Architecture and design](docs/ARCHITECTURE.md)**.
 
@@ -33,7 +33,7 @@ flowchart LR
     subgraph dev["Your device"]
         app["Browser and apps"] --> tun["sing-box<br/>(TUN adapter: catches all traffic)"]
     end
-    tun -- "encrypted tunnel<br/>(one of six protocols)" --> sni
+    tun -- "encrypted tunnel<br/>(one of seven protocols)" --> sni
     tun -. "backup route when the<br/>server's address is blocked" .-> cdn["Amazon CloudFront"] -.-> sni
     subgraph srv["Your cloud server"]
         sni["nginx on TCP 443<br/>(reads only the TLS name)"] --> sb["sing-box<br/>(VPN server)"]
@@ -64,7 +64,7 @@ This is what happens in **Full** mode when you open `example.com`:
 3. **The connection.** The browser connects to the address. The packets enter `fortress0`, sing-box wraps them in the chosen protocol (VLESS-Reality, Hysteria 2 ...) and sends them to the server. sing-box on the server unwraps them and opens the real connection to `example.com`.
 4. **The way back.** The site answers the server; the server sends the answer back through the tunnel; sing-box hands it to the browser.
 
-Every new connection takes the same path. If the protocol in use stops working, the automatic choice moves to the next one that works (it tests all of them every minute), and the kill switch, when on, makes sure nothing goes out unprotected meanwhile.
+Every new connection takes the same path. If the protocol in use stops working, the automatic choice moves to another post-quantum one that works, over UDP or TCP, and only when none of them gets through to VLESS-Reality and then the backup route (it tests them every minute); and the kill switch, when on, makes sure nothing goes out unprotected meanwhile.
 
 ### DNS in each mode
 | Mode | Traffic | DNS questions answered by | Encrypted? | Changes this PC's DNS settings? |
@@ -103,11 +103,12 @@ Why: a copy of the server's disk (a backup, a snapshot, a disk the provider re-u
 ### Cryptography
 No connection uses RSA, either for key exchange or for Fortress's own certificates. Every certificate of the server is **ECDSA P-256** (Let's Encrypt), the data ciphers are **AES-GCM** or **ChaCha20-Poly1305**, and every TLS connection Fortress's clients make is **TLS 1.3** with forward secrecy (the portal accepts nothing older; Fortress DNS and wstunnel also accept TLS 1.2, see [below](#not-post-quantum-yet-and-why)). The one RSA certificate on the way is CloudFront's own (Amazon's), on the optional backup route.
 
-A future quantum computer threatens the key exchange (X25519, ECDH) and signatures (ECDSA, RSA), not AES-256 or ChaCha20. The practical risk today is "record now, decrypt later", which only the **key exchange** of a connection can prevent. Modern TLS does that with the hybrid **X25519MLKEM768** (X25519 plus the NIST ML-KEM standard). Measured against the live server on Ubuntu 26.04 (the client offered X25519MLKEM768, and the handshake was checked; `tests/verify_live.py` repeats this for the portal, wstunnel and Fortress DNS on every server check):
+A future quantum computer threatens the key exchange (X25519, ECDH) and signatures (ECDSA, RSA), not AES-256 or ChaCha20. The practical risk today is "record now, decrypt later", which only the **key exchange** of a connection can prevent. Modern TLS does that with the hybrid **X25519MLKEM768** (X25519 plus the NIST ML-KEM standard). Measured against the live server on Ubuntu 26.04 (the client offered X25519MLKEM768, and the handshake was checked; `tests/verify_live.py` repeats this for the portal, wstunnel, Fortress DNS and AnyTLS on every server check):
 
 | Connection | Key exchange | Data encryption | Post-quantum |
 | --- | --- | --- | --- |
 | Hysteria 2, Hysteria 2 Salamander, TUIC v5 (QUIC) | X25519MLKEM768 | AES-GCM / ChaCha20-Poly1305 | **yes** |
+| AnyTLS (TCP 443) | X25519MLKEM768 only: the server refuses a client that offers anything else | AES-GCM / ChaCha20-Poly1305, TLS 1.3 only | **yes** |
 | Backup route (phone/PC to CloudFront) | X25519MLKEM768 | AES-GCM, VMess inside | **yes** |
 | Fortress DNS: DoT, DoH, DoH on 443 (AdGuard) | X25519MLKEM768 | AES-GCM | **yes** |
 | wstunnel (TCP 8080) | X25519MLKEM768 | AES-GCM | **yes** (and WireGuard inside) |
@@ -119,7 +120,7 @@ A future quantum computer threatens the key exchange (X25519, ECDH) and signatur
 | Vault on disk | none (passphrase, PBKDF2 600 000 rounds) | AES-256-GCM | yes |
 
 What that means:
-- For traffic that must stay secret for many years, pick **`quantum-safe`** (Hysteria 2, TUIC or Salamander, whichever is fastest) or **WireGuard**, not VLESS-Reality (`stealth`). `auto` uses only protocols with forward secrecy (never Shadowsocks-2022), but may pick VLESS-Reality or the backup route, which are not post-quantum inside. The Windows window shows the protection of the protocol in use ("Protection": post-quantum, forward secrecy, or neither). Most traffic inside the tunnel is HTTPS, which modern browsers already protect with X25519MLKEM768 end to end; the VPN layer protects which sites you visit.
+- `auto` already tries the post-quantum protocols first (Hysteria 2, TUIC, Salamander over UDP and AnyTLS over TCP, whichever is fastest on the network) and falls back to VLESS-Reality or the backup route, which are not post-quantum inside, only when none of them gets through; the Windows window then says so. For traffic that must stay secret for many years, pick **`quantum-safe`**: the same post-quantum protocols, then WireGuard with its pre-shared key, and never anything else. `stealth` (VLESS-Reality) is not post-quantum. `auto` never uses Shadowsocks-2022 (no forward secrecy). The Windows window shows the protection of the protocol in use ("Protection": post-quantum, forward secrecy, or neither). Most traffic inside the tunnel is HTTPS, which modern browsers already protect with X25519MLKEM768 end to end; the VPN layer protects which sites you visit.
 - Shadowsocks-2022, the VMess layer of the backup route and the WireGuard pre-shared key are only as safe as the way their keys reached the device: through the portal or SSH, both classic on Ubuntu 24.04 and post-quantum on Ubuntu 26.04. Someone who recorded that download and could later break it could read recorded Shadowsocks traffic (or WireGuard traffic, with its pre-shared key). Rotating keys (`fortressctl rotate`) after the server moves to Ubuntu 26.04 closes this.
 - Signatures (certificates, Reality's key, SSH host keys) matter only at the moment of connecting; a future quantum computer cannot use them against traffic recorded today. Public CAs do not issue post-quantum certificates yet.
 
@@ -138,10 +139,11 @@ What that means:
 | **sing-box** (client and server) | One small program that speaks every protocol used here, runs the same configuration on Windows, Android and iOS, and has a TUN mode that captures all of a device's traffic, DNS included. |
 | **VLESS + Reality** | Needs no certificate of its own: it borrows the TLS handshake of a real, popular website, so to a network it looks like a visit to that site. A prober who connects without the key gets the real site. The hardest protocol to recognise, so it is the first choice. |
 | **Hysteria 2 and TUIC** | Built on QUIC (UDP) with BBR congestion control: much faster than TCP protocols on lossy, far-away or mobile connections. |
+| **AnyTLS** | A plain TLS 1.3 connection on TCP 443 with the server's own certificate, so it can insist on post-quantum key exchange (Reality cannot). The post-quantum route for networks that block UDP. |
 | **Shadowsocks-2022** | Very light and simple, a good spare on networks that only block known VPN apps. |
 | **WireGuard** | Simple, fast and light on the battery. A protocol choice inside Fortress (run by sing-box itself), and the standard WireGuard app on any device; over TCP through wstunnel where UDP is blocked. |
 | **AdGuard Home** | Ad, tracker and malware blocking for every device, DNSSEC checks, encrypted upstreams, and per-device IDs, so only your devices get answers. |
-| **nginx (stream SNI router)** | Lets VLESS-Reality, DNS over HTTPS and the backup route share TCP 443. It reads only the TLS server name and holds no certificate. |
+| **nginx (stream SNI router)** | Lets VLESS-Reality, AnyTLS, DNS over HTTPS and the backup route share TCP 443. It reads only the TLS server name and holds no certificate. |
 | **Let's Encrypt through lego, DuckDNS** | Free trusted certificates, proven through DNS records (DNS-01), so no web server or port 80 is needed; DuckDNS gives a free name. |
 | **Amazon CloudFront** (optional) | A CDN whose free plan and terms allow this use; the censor sees a connection to Amazon, so blocking the server's address does not cut you off. (Cloudflare's terms forbid VPN use.) |
 | **Oracle Cloud Always Free** (reference) | A server that costs nothing. Any VPS with a supported OS works. |
@@ -279,10 +281,12 @@ Every profile's `proxy` group is a picker. The sing-box apps on phones show it a
 
 | Choice | What it does |
 | --- | --- |
-| `auto` (default) | The fastest protocol that works, checked every minute. It uses only protocols with forward secrecy, so never Shadowsocks-2022. |
+| `auto` (default) | Post-quantum first: the fastest of Hysteria 2, TUIC, Hysteria 2 Salamander (UDP) and [AnyTLS](#post-quantum-route-over-tcp-anytls) (TCP 443) that works on this network, checked every minute. Only when none of them gets through: VLESS-Reality, then the backup route; the Fortress window then says the connection is not post-quantum. Never Shadowsocks-2022 (no forward secrecy). |
 | `stealth` | Only the two protocols that look like an ordinary HTTPS website: VLESS-Reality while it works, then the [backup route](#backup-route-through-a-cdn) (when it is on). It never falls back to the others, because they are easier to recognise; on a network that blocks both, there is no connection, so use `auto` there. |
-| `quantum-safe` | The fastest of Hysteria 2, TUIC and Hysteria 2 Salamander: the protocols whose key exchange is post-quantum (X25519MLKEM768) and makes new keys for every connection (forward secrecy); see [Cryptography](#cryptography). All three use UDP, so on a network that blocks UDP pick `auto` or `wg-tcp`. |
-| one protocol | `vless-reality`, `hy2-std`, `tuic-v5`, `ss2022`, `hy2-sal`, `cdn-vmess` (the backup route, only while it is on), `wg` (WireGuard), or `wg-tcp` (WireGuard over TCP, Windows only). A single protocol that gets blocked stays blocked. |
+| `quantum-safe` | Only post-quantum routes: the same fastest-of Hysteria 2, TUIC, Salamander and AnyTLS as `auto`, so it also works where UDP is blocked; then WireGuard (post-quantum through its pre-shared key) when none of them gets through. Never anything that is not post-quantum: if all of these are blocked, there is no connection. See [Cryptography](#cryptography). |
+| one protocol | `vless-reality`, `hy2-std`, `tuic-v5`, `ss2022`, `hy2-sal`, `anytls`, `cdn-vmess` (the backup route, only while it is on), `wg` (WireGuard), or `wg-tcp` (WireGuard over TCP, Windows only). A single protocol that gets blocked stays blocked. |
+
+`auto` and `quantum-safe` work as priority lists: they stay on a route while it works. After a fall-back (say to VLESS-Reality on a network that blocked the post-quantum ones), they move back when that route fails or the VPN is turned off and on again.
 
 #### Which protocol?
 The same texts are on each device's portal page and under the picker in the Fortress window ([Set up Windows](#set-up-windows)).
@@ -294,19 +298,20 @@ The same texts are on each device's portal page and under the picker in the Fort
 | TUIC v5 (`tuic-v5`) | UDP 443 | Another fast QUIC protocol, on the HTTP/3 port; a spare when Hysteria 2 is blocked. |
 | Shadowsocks-2022 (`ss2022`) | TCP + UDP 10443 | Simple and light on battery and CPU. Its traffic is random-looking bytes, which strict firewalls notice, so it suits networks that only block known VPN apps. Picked by hand only, never by `auto`: one fixed key, so no forward secrecy. |
 | Hysteria 2 Salamander (`hy2-sal`) | UDP 9444 | Hysteria 2 with scrambled packets, for networks that recognise and block QUIC but let other UDP through. |
+| AnyTLS (`anytls`) | TCP 443 | An ordinary TLS 1.3 connection to your server's own name, post-quantum (the server accepts nothing else), for networks that block UDP. Easier to spot than VLESS-Reality, which borrows another website's name. |
 | Backup route (`cdn-vmess`) | TCP 443 via Amazon CloudFront | You connect to Amazon, not to your server, so it still works when the server's address is blocked. The slowest; the free plan has a monthly allowance (1 million requests, 100 GB), and going over can make it slower but never costs money. |
 | WireGuard (`wg`) | UDP 51820 | Plain WireGuard: simple, fast and light on the battery, but the easiest to recognise and block. Picked by hand only, never by Automatic. Works in Full and Traffic like the others. |
 | WireGuard over TCP (`wg-tcp`) | TCP 8080 | WireGuard inside an HTTPS WebSocket (wstunnel), for networks that block UDP. Windows only: Fortress starts wstunnel for it. Slower than plain WireGuard. |
 
 **WireGuard inside Fortress.** `wg` and `wg-tcp` are choices in the same picker, so Full and Traffic mode, the kill switch, DNS handling and leak protection work exactly as with the other protocols: sing-box runs WireGuard itself (a userspace WireGuard endpoint with this device's own WireGuard key), no WireGuard app or adapter is needed.
 
-- **Picked by hand only.** WireGuard is never in `auto` or `stealth`: it has a well-known handshake, and the same device key must never be used by two WireGuard connections at once. The phone profiles contain `wg` without a keepalive, so they send nothing over WireGuard unless it is picked. A Windows profile contains only the WireGuard variant that is chosen.
+- **Picked by hand, or as `quantum-safe`'s last resort.** WireGuard is never in `auto` or `stealth`: it has a well-known handshake, and the same device key must never be used by two WireGuard connections at once. The phone profiles contain `wg` without a keepalive, so they send nothing over WireGuard unless it is in use. A Windows profile contains only the WireGuard variant that is chosen (`wg` for `quantum-safe`, also without a keepalive).
 - **`wg-tcp` on Windows.** Fortress starts its wstunnel service (`FortressWstunnel`) when this choice is used and stops it when another protocol, DNS only or Off is chosen. wstunnel connects to the server's **address** (with the DNS name only as the TLS name, and the certificate checked), because in Full mode a name lookup would need the very tunnel it carries; its connection leaves directly, outside the tunnel. sing-box sends WireGuard to wstunnel on `127.0.0.1:51820` through the loopback interface. Phones have no wstunnel, so `wg-tcp` is Windows-only.
 - **Post-quantum protection.** Every device has its own WireGuard pre-shared key (256 random bits), used on both ends and in every profile. WireGuard mixes it into each handshake, so recorded traffic stays secret even if X25519 is broken one day by a quantum computer (see [Cryptography](#cryptography)).
 
 **The WireGuard app** remains possible on any device with the portal's `?format=wg` (UDP) or `?format=wg&wstunnel=1` (over TCP, with the wstunnel command the portal page shows) profiles. They send **all** traffic into the tunnel, IPv6 included (`AllowedIPs = 0.0.0.0/0, ::/0`, with a private IPv6 address); the server carries that IPv6 to the internet when it has an IPv6 address of its own and drops it otherwise, so on a network that has IPv6 nothing leaves around WireGuard. Their DNS is `10.255.255.53`, Fortress AdGuard inside the tunnel. The WireGuard app has no Fortress modes, so prefer the `wg` choice in sing-box. On Windows, the WireGuard app and the Fortress client are two separate VPNs: use one at a time.
 
-Only VLESS-Reality and the backup route are in `stealth`: Hysteria 2 and TUIC are recognisable QUIC, SS-2022 and Salamander are random-looking bytes that strict firewalls flag, and WireGuard has a well-known handshake.
+Only VLESS-Reality and the backup route are in `stealth`: Hysteria 2 and TUIC are recognisable QUIC, SS-2022 and Salamander are random-looking bytes that strict firewalls flag, AnyTLS shows a name under your own server name (a censor who knows that name can block it), and WireGuard has a well-known handshake.
 
 - **Windows:** `fortress.ps1 protocol <choice>` needs no admin rights. Each choice runs as its own fixed scheduled task, and a VPN mode that is on restarts with the new choice. If the choice does not connect on this network, the previous one comes back, so a choice never leaves the PC without internet. `fortress.ps1 protocol` alone shows the current choice. The starting choice is `[client] protocol` in `fortress.toml`; an install resets to it.
 - **Phones:** pick in the app, or add `&protocol=<choice>` to a portal profile link to start with it.
@@ -340,7 +345,7 @@ AdGuard can get its own name, so any phone, PC, browser or router can use Fortre
 
 How it is kept closed:
 - AdGuard's `allowed_clients` lists only the internal addresses (loopback, the DNS VIP, the WireGuard pool) and the device IDs. The VPS's own address is not in it, so everything from the internet needs a device ID.
-- DoH on 443 uses an nginx `stream` SNI router: the DNS name and its sub-names go to AdGuard, every other name to VLESS-Reality (moved to `127.0.0.1:4443`; with the [backup route](#backup-route-through-a-cdn) on, the main name goes to that route). nginx only reads the TLS server name and holds no certificate. It connects to AdGuard from `127.0.0.2`, which is not allowlisted, and AdGuard trusts no `X-Forwarded-For` header (`trusted_proxies: []`). Without that setting, a forged header sent through port 443 got answers with an unknown device ID; `tests/lab_f3.sh xff` shows it.
+- DoH on 443 uses an nginx `stream` SNI router: the DNS name and its sub-names go to AdGuard, every other name to VLESS-Reality (moved to `127.0.0.1:4443`; with the [backup route](#backup-route-through-a-cdn) on, the main name goes to that route, and the [AnyTLS](#post-quantum-route-over-tcp-anytls) name to AnyTLS). nginx only reads the TLS server name and holds no certificate. It connects to AdGuard from `127.0.0.2`, which is not allowlisted, and AdGuard trusts no `X-Forwarded-For` header (`trusted_proxies: []`). Without that setting, a forged header sent through port 443 got answers with an unknown device ID; `tests/lab_f3.sh xff` shows it.
 - TLS 1.2+ with forward-secrecy ciphers only; 5 wrong passwords block that address for 30 minutes; plain DNS (53) and AdGuard's plain HTTP port (3001) are never opened.
 - `tests/lab_f3.sh` (Linux, root) runs the real rendered AdGuard + nginx configs in a throwaway network namespace and checks all of the above.
 
@@ -370,6 +375,17 @@ Limits:
 - CloudFront's Free plan includes 1 million requests and 100 GB a month. Each new connection through the backup route is one request, and the automatic choice tests it once a minute.
 - Some networks block `cloudfront.net` names. A name of your own on CloudFront (an alternate domain name with an AWS certificate) avoids that; deploy with it as `FORTRESS_CDN_HOST`. A DuckDNS name cannot be used, because DuckDNS points straight at the server.
 - `tests/verify_live.py --phase server` checks the route from outside when it is on, and the offline suite runs the real sing-box client and server with a CDN-like relay between them on localhost.
+
+### Post-quantum route over TCP (AnyTLS)
+Hysteria 2, TUIC and Salamander are post-quantum but use UDP, which some networks block. AnyTLS is the post-quantum route over TCP: an ordinary TLS 1.3 connection on TCP 443 with the server's own Let's Encrypt certificate. It is on by default (`pq_tcp = true` in `[server]`; `FORTRESS_PQ_TCP=false` on a deploy turns it off).
+
+- **Post-quantum or nothing.** The server accepts only X25519MLKEM768 for the key exchange on this route, so a client (or an attacker in the middle) that offers only classical X25519 gets no connection at all. Every sing-box client offers X25519MLKEM768 first.
+- **Its own random name.** The route uses a random name under the main one (`<16 random letters and digits>.<main name>`), made at deploy. The SNI router sends that exact name to AnyTLS (`127.0.0.1:4445`) and every other name where it went before. The main certificate covers it through its wildcard (`*.<main name>`, ordered with the main name), so the random name never appears in public certificate logs. Clients dial the server's address, so the name needs no DNS record.
+- **Per device**, like the other protocols: each device and its `-traffic` twin has its own AnyTLS password. `fortressctl rotate --protocol anytls` renews them; `--protocol tokens` gives the route a new name.
+- **Clients:** in every profile (phones, the 1.12 variant, Windows) and as an `anytls://` link in the NekoBox subscription. Re-sync after the deploy that adds it (Windows: `fortress_sync.py sync`, then `fortress.ps1 install`; phones: import the profile again).
+- No new port: it arrives on TCP 443, which is already open.
+- `tests/verify_live.py --phase server` checks from outside that a post-quantum client agrees on X25519MLKEM768, a classical one is refused, the route carries traffic, and a wrong password gets nothing; the offline suite runs the real sing-box client and server on localhost.
+
 ### Choosing a Reality target
 Reality borrows the TLS handshake of a real site. A famous name served from a small cloud IP (an Apple hostname on an Oracle address, say) is an easy mismatch for a censor to spot, so there is no default target:
 1. On the VPS, scan nearby addresses with [XTLS RealiTLScanner](https://github.com/XTLS/RealiTLScanner) and prefer a site on the same provider or region as your VPS.

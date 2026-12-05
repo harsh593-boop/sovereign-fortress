@@ -52,6 +52,7 @@
         "tuic-v5",
         "ss2022",
         "hy2-sal",
+        "__ANYTLS_MEMBER__",
         "__CDN_MEMBER__",
         "__WG_MEMBER__"
       ],
@@ -62,15 +63,13 @@
       "type": "urltest",
       "tag": "auto",
       "outbounds": [
+        "pq-fastest",
         "vless-reality",
-        "hy2-std",
-        "tuic-v5",
-        "hy2-sal",
         "__CDN_MEMBER__"
       ],
       "url": "https://www.gstatic.com/generate_204",
       "interval": "1m",
-      "tolerance": 80
+      "tolerance": 30000
     },
     {
       "type": "urltest",
@@ -87,9 +86,21 @@
       "type": "urltest",
       "tag": "quantum-safe",
       "outbounds": [
+        "pq-fastest",
+        "__WG_PQ_MEMBER__"
+      ],
+      "url": "https://www.gstatic.com/generate_204",
+      "interval": "1m",
+      "tolerance": 30000
+    },
+    {
+      "type": "urltest",
+      "tag": "pq-fastest",
+      "outbounds": [
         "hy2-std",
         "tuic-v5",
-        "hy2-sal"
+        "hy2-sal",
+        "__ANYTLS_MEMBER__"
       ],
       "url": "https://www.gstatic.com/generate_204",
       "interval": "1m",
@@ -173,6 +184,7 @@
         ]
       }
     },
+    "__ANYTLS_OUTBOUND__",
     "__CDN_OUTBOUND__",
     {
       "type": "direct",

@@ -42,6 +42,8 @@
 #                              empty keeps the stored one, off disables
 #   FORTRESS_IPV6              auto (default): IPv6 sites through every tunnel when this VPS has a
 #                              public IPv6 address | off (empty = keep)
+#   FORTRESS_PQ_TCP            true (default) | false: the post-quantum route over TCP 443 (AnyTLS,
+#                              through the nginx SNI router) for networks that block UDP (empty = keep)
 #   FORTRESS_SKIP_REALITY_CHECK=1
 set -euo pipefail
 
@@ -138,7 +140,7 @@ SETTING_ARGS=(--domain "$DOMAIN" --ipv4 "$SERVER_IPV4" --sni "$REALITY_SNI" --ne
               --admin-access "${FORTRESS_ADMIN_ACCESS:-}" --reality-target "${FORTRESS_REALITY_TARGET:-}"
               --dnscrypt "${FORTRESS_DNSCRYPT:-}" --devices "${FORTRESS_DEVICES:-}"
               --duckdns-follow-ip "${FORTRESS_DUCKDNS_FOLLOW_IP:-}" --dns-provider "$DNS_PROVIDER"
-              --dns-resolver "${FORTRESS_DNS_RESOLVER:-}" --ipv6 "${FORTRESS_IPV6:-}"
+              --dns-resolver "${FORTRESS_DNS_RESOLVER:-}" --ipv6 "${FORTRESS_IPV6:-}" --pq-tcp "${FORTRESS_PQ_TCP:-}"
               --acme-email "${FORTRESS_ACME_EMAIL:-}" --cdn-host "${FORTRESS_CDN_HOST:-}" "${APPLY_FLAG[@]}")
 
 # B3: on an existing deployment, prove the passphrase opens the vault and the settings match
@@ -237,7 +239,7 @@ PUBLIC_DNS=0; PUBLIC_DOH=0; DOH_443=0; NGINX_WANTED=0; CDN_ON=0; UNBOUND_WANTED=
 feature public_dns && PUBLIC_DNS=1
 feature public_doh && PUBLIC_DOH=1
 feature doh_on_443 && DOH_443=1
-# The SNI router owns TCP 443 for DoH on 443 (F3) and for the backup route (F6).
+# The SNI router owns TCP 443 for DoH on 443 (F3), the backup route (F6) and AnyTLS.
 feature nginx && NGINX_WANTED=1
 feature cdn && CDN_ON=1
 feature dns_recursive && UNBOUND_WANTED=1

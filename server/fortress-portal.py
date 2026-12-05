@@ -196,19 +196,42 @@ def cdn_outbound(p: dict) -> dict | None:
     }
 
 
+ANYTLS_TAG = "anytls"
+_ANYTLS_HOST_RE = r"[a-z0-9]{16}\.[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+"
+
+
+def anytls_outbound(p: dict) -> dict | None:
+    """The post-quantum route over TCP: AnyTLS, an ordinary TLS 1.3 connection to TCP 443 with
+    the server's random AnyTLS name, or None on a server without it. Dialled by address (no
+    name lookup needed); the server accepts only X25519MLKEM768 on it, which every sing-box
+    offers first. Keep in step with tools/fortress_sync.py and fortress.ps1 (Format-AnyTlsOutbound)."""
+    host, pw = str(p.get("anytls_host") or ""), str(p.get("anytls_password") or "")
+    if not host:
+        return None
+    if not re.fullmatch(_ANYTLS_HOST_RE, host) or not re.fullmatch(r"[A-Za-z0-9_-]{16,64}", pw):
+        raise ValueError("anytls_host or anytls_password is malformed")
+    return {"type": "anytls", "tag": ANYTLS_TAG, "server": p["server_ipv4"], "server_port": 443, "password": pw,
+            "tls": {"enabled": True, "server_name": host, "min_version": "1.3"}}
+
+
 # F7: the protocol picker. "proxy" is a selector (the sing-box apps show it as a list to pick
-# from); "auto" picks the fastest working protocol (B20), "stealth" uses only the protocols
-# that look like an ordinary HTTPS website: VLESS-Reality, then the backup route (F6).
-PROTOCOLS = ("vless-reality", "hy2-std", "tuic-v5", "ss2022", "hy2-sal")
-# WireGuard as sing-box's own endpoint: picked by hand only, never by auto or stealth (it is
-# the easiest to recognise, and the same key must never be used by two endpoints at once).
+# from); "auto" puts post-quantum first (below), "stealth" uses only the protocols that look like
+# an ordinary HTTPS website: VLESS-Reality, then the backup route (F6).
+PROTOCOLS = ("vless-reality", "hy2-std", "tuic-v5", "ss2022", "hy2-sal", ANYTLS_TAG)
+# WireGuard as sing-box's own endpoint: picked by hand, or by "quantum-safe" as its last resort;
+# never by auto or stealth (it is the easiest to recognise).
 WG_TAG, WG_TCP_TAG = "wg", "wg-tcp"
-# "quantum-safe": only protocols whose key exchange is post-quantum (X25519MLKEM768) and forward
-# secret per connection: the three QUIC ones. Not VLESS-Reality (X25519 only), not
+# Post-quantum with forward secrecy per connection (X25519MLKEM768): the three QUIC protocols
+# over UDP and AnyTLS over TCP 443. "pq-fastest" uses the fastest of them that works on this
+# network, so a network that blocks UDP still gets AnyTLS. Not VLESS-Reality (X25519 only), not
 # Shadowsocks-2022 (one static key, no forward secrecy), not the backup route (static VMess key
-# inside), not WireGuard (picked by hand only; a group would probe it every minute).
+# inside).
+PQ_FAST_TAG = "pq-fastest"
+PQ_PROTOCOLS = ("hy2-std", "tuic-v5", "hy2-sal", ANYTLS_TAG)
+# "quantum-safe": only post-quantum routes. The ones above first; WireGuard (post-quantum through
+# its pre-shared key, a fixed key rather than new keys per connection) only when none of them
+# gets through. Never anything that is not post-quantum.
 QUANTUM_TAG = "quantum-safe"
-QUANTUM_PROTOCOLS = ("hy2-std", "tuic-v5", "hy2-sal")
 # Picked by hand only, never by "auto": Shadowsocks-2022 encrypts with one fixed key, so a key
 # stolen later would decrypt recorded traffic (no forward secrecy). Every protocol "auto" uses
 # has forward secrecy on the wire (the backup route through its two TLS connections).
@@ -220,21 +243,26 @@ STEALTH_PROTOCOLS = ("vless-reality", CDN_TAG)
 URLTEST_URL = "https://www.gstatic.com/generate_204"
 # sing-box's urltest keeps its current member while it works and otherwise takes the first
 # member, in list order, that beats the best so far by more than `tolerance` ms. With a
-# tolerance far above any real delay (but below uint16 overflow) that is a priority list:
-# VLESS-Reality while it works, then the backup route, never "the fastest".
+# tolerance far above any real delay (but below uint16 overflow) that is a priority list, never
+# "the fastest": stealth = VLESS-Reality, then the backup route; auto = post-quantum, then
+# VLESS-Reality, then the backup route. Once it has fallen back, a group stays on the member
+# that works until that one fails or the VPN reconnects.
 STEALTH_TOLERANCE = 30000
+PRIORITY_TOLERANCE = STEALTH_TOLERANCE
 
 # F7/F8: what each choice is for, in plain words. The portal page shows this; the Windows
 # window has the same texts (client/windows/fortress_app.py), kept equal by a test.
 PROTOCOL_HELP = {
-    "auto": ("The fastest one that works right now, checked every minute. Best for everyday use. Uses only "
-             "protocols with forward secrecy, so never Shadowsocks-2022."),
+    "auto": ("Post-quantum first: the fastest of Hysteria 2, TUIC, Salamander (UDP) and AnyTLS (TCP 443) that works "
+             "on this network, checked every minute. Only when none of them gets through: VLESS-Reality, then the "
+             "backup route. Best for everyday use. Never Shadowsocks-2022 (no forward secrecy)."),
     "stealth": ("Only the two that look like an ordinary HTTPS website: VLESS-Reality, and the backup route "
                 "when the server's address is blocked. For networks that watch or block VPNs (campus, work, "
                 "censored countries). It never falls back to the others, so if both are blocked, pick Automatic."),
-    QUANTUM_TAG: ("The fastest of Hysteria 2, TUIC and Hysteria 2 Salamander: the ones whose encryption is safe "
-                  "against future quantum computers and uses new keys for every connection. All three use UDP, so "
-                  "on a network that blocks UDP pick Automatic or WireGuard over TCP."),
+    QUANTUM_TAG: ("Only routes that are safe against future quantum computers: the fastest of Hysteria 2, TUIC, "
+                  "Salamander (UDP) and AnyTLS (TCP 443) that works on this network, so it also works where UDP is "
+                  "blocked; WireGuard (post-quantum through its pre-shared key) only when none of them gets through. "
+                  "Never falls back to anything that is not post-quantum."),
     "vless-reality": ("TCP 443. Looks like a visit to a real, well-known website, so it is the hardest to spot. "
                       "Fast. The first choice on filtered networks."),
     "hy2-std": ("UDP 8443 (QUIC). The fastest on slow, lossy or far-away connections such as mobile data or weak "
@@ -245,6 +273,9 @@ PROTOCOL_HELP = {
                "never by Automatic: one fixed key, so no forward secrecy."),
     "hy2-sal": ("UDP 9444. Hysteria 2 with scrambled packets, for networks that recognise and block QUIC but let "
                 "other UDP through."),
+    ANYTLS_TAG: ("TCP 443. An ordinary TLS 1.3 connection to your server's own name, post-quantum (the server "
+                 "accepts nothing else), for networks that block UDP. Easier to spot than VLESS-Reality, which "
+                 "borrows another website's name."),
     CDN_TAG: ("TCP 443 through Amazon CloudFront. You connect to Amazon, not to your server, so it still works "
               "when the server's address is blocked. The slowest, and the free plan has a monthly allowance "
               "(1 million requests, 100 GB); going over can make it slower, never costs money."),
@@ -257,6 +288,7 @@ PROTOCOL_HELP = {
 
 PROTOCOL_NAMES = {"auto": "auto", "stealth": "stealth", QUANTUM_TAG: "quantum-safe", "vless-reality": "VLESS-Reality", "hy2-std": "Hysteria 2",
                   "tuic-v5": "TUIC v5", "ss2022": "Shadowsocks-2022", "hy2-sal": "Hysteria 2 Salamander",
+                  ANYTLS_TAG: "AnyTLS",
                   CDN_TAG: "Backup route", WG_TAG: "WireGuard", WG_TCP_TAG: "WireGuard over TCP"}
 
 
@@ -269,9 +301,10 @@ def protocol_guide_html(has_cdn: bool) -> str:
     return f'<div class="card"><h3>Which protocol?</h3><ul>{items}</ul></div>'
 
 
-def effective_protocol(choice: str, has_cdn: bool, has_wg: bool = True) -> str:
+def effective_protocol(choice: str, has_cdn: bool, has_wg: bool = True, has_anytls: bool = True) -> str:
     """The selector's default: a known choice that this profile actually has, else auto."""
-    if choice not in PROTOCOL_CHOICES or (choice == CDN_TAG and not has_cdn) or (choice == WG_TAG and not has_wg):
+    if choice not in PROTOCOL_CHOICES or (choice == CDN_TAG and not has_cdn) or (choice == WG_TAG and not has_wg) \
+            or (choice == ANYTLS_TAG and not has_anytls):
         return "auto"
     return choice
 
@@ -328,10 +361,12 @@ def build_singbox_client_config(p: dict, mode: str, dns_path: str = "direct", pr
     ipv4 = p["server_ipv4"]
     domain = p["domain"]
     cdn = cdn_outbound(p)
+    anytls = anytls_outbound(p)
     # F6: the backup route is last everywhere. It is slower than a direct protocol, so "auto"
     # picks it only when the server's own address no longer answers.
-    members = [*PROTOCOLS, *([CDN_TAG] if cdn else [])]
+    members = [*(m for m in PROTOCOLS if m != ANYTLS_TAG or anytls), *([CDN_TAG] if cdn else [])]
     stealth = [m for m in STEALTH_PROTOCOLS if m in members]
+    pq = [m for m in PQ_PROTOCOLS if m in members]
     wg = wireguard_endpoint(p)
 
     outbounds = [
@@ -339,16 +374,20 @@ def build_singbox_client_config(p: dict, mode: str, dns_path: str = "direct", pr
             "type": "selector",
             "tag": "proxy",
             "outbounds": ["auto", "stealth", QUANTUM_TAG, *members, *([WG_TAG] if wg else [])],
-            "default": effective_protocol(protocol, bool(cdn), bool(wg)),
+            "default": effective_protocol(protocol, bool(cdn), bool(wg), bool(anytls)),
             "interrupt_exist_connections": True,
         },
-        # B20: every transport, checked every minute, so failover is quick.
-        {"type": "urltest", "tag": "auto", "outbounds": [m for m in members if m not in NOT_IN_AUTO], "url": URLTEST_URL,
-         "interval": "1m", "tolerance": 80},
+        # B20: checked every minute, so failover is quick. Post-quantum first (whichever of
+        # them is fastest on this network, UDP or TCP), then Reality, then the backup route.
+        {"type": "urltest", "tag": "auto",
+         "outbounds": [PQ_FAST_TAG, *(m for m in members if m not in PQ_PROTOCOLS and m not in NOT_IN_AUTO)],
+         "url": URLTEST_URL, "interval": "1m", "tolerance": PRIORITY_TOLERANCE},
         {"type": "urltest", "tag": "stealth", "outbounds": stealth, "url": URLTEST_URL, "interval": "1m",
          "tolerance": STEALTH_TOLERANCE},
-        {"type": "urltest", "tag": QUANTUM_TAG, "outbounds": list(QUANTUM_PROTOCOLS), "url": URLTEST_URL,
-         "interval": "1m", "tolerance": 80},
+        {"type": "urltest", "tag": QUANTUM_TAG, "outbounds": [PQ_FAST_TAG, *([WG_TAG] if wg else [])],
+         "url": URLTEST_URL, "interval": "1m", "tolerance": PRIORITY_TOLERANCE},
+        {"type": "urltest", "tag": PQ_FAST_TAG, "outbounds": pq, "url": URLTEST_URL, "interval": "1m",
+         "tolerance": 80},
         {
             "type": "vless",
             "tag": "vless-reality",
@@ -408,6 +447,8 @@ def build_singbox_client_config(p: dict, mode: str, dns_path: str = "direct", pr
         },
         {"type": "direct", "tag": "direct"},
     ]
+    if anytls:
+        outbounds.insert(-1, anytls)
     if cdn:
         outbounds.insert(-1, cdn)
     endpoints = {"endpoints": [wg]} if wg else {}
@@ -537,6 +578,10 @@ def build_uris(p: dict) -> list[str]:
     # reject the base64 form).
     ss = f"ss://2022-blake3-aes-256-gcm:{urllib.parse.quote(p['ss2022_password'], safe='')}@{ipv4}:10443#Fortress-SS2022"
     uris = [vless, hy2, tuic, ss, hy2_sal]
+    anytls = anytls_outbound(p)
+    if anytls:
+        uris.append(f"anytls://{urllib.parse.quote(anytls['password'], safe='')}@{ipv4}:443/"
+                    f"?sni={anytls['tls']['server_name']}#Fortress-AnyTLS")
     cdn = cdn_outbound(p)
     if cdn:
         # F6: the v2rayN-style link NekoBox imports (base64 JSON). Same settings as the profile.

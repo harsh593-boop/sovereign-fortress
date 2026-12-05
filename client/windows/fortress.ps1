@@ -38,8 +38,8 @@ param(
 
     # on|off for killswitch and wstunnel; a protocol choice (F7) for 'protocol'.
     [Parameter(Position = 1)]
-    [ValidateSet('on', 'off', 'auto', 'stealth', 'quantum-safe', 'vless-reality', 'hy2-std', 'tuic-v5', 'ss2022', 'hy2-sal', 'cdn-vmess',
-                 'wg', 'wg-tcp')]
+    [ValidateSet('on', 'off', 'auto', 'stealth', 'quantum-safe', 'vless-reality', 'hy2-std', 'tuic-v5', 'ss2022', 'hy2-sal', 'anytls',
+                 'cdn-vmess', 'wg', 'wg-tcp')]
     [string]$Value,
 
     [string]$StageDir = "$env:LOCALAPPDATA\SovereignFortress\staging",
@@ -74,10 +74,12 @@ $ActiveConfig   = "$DataDir\active.json"
 $PreStateFile   = "$DataDir\pre-state.json"
 $DnsOnlyBackup  = "$DataDir\dnsonly-backup.json"
 $DnsOnlyRegDir  = "$DataDir\dnsonly-reg"
-# F7: which member of the profiles' "proxy" group is used: auto (fastest), stealth (VLESS-Reality,
-# then the backup route; nothing else), quantum-safe (the fastest of the post-quantum QUIC ones) or one protocol. 'fortress.ps1 protocol <name>' sets it.
-# WireGuard ('wg' over UDP, 'wg-tcp' through the local wstunnel client) is picked by hand only.
-$ProtocolChoices = @('auto', 'stealth', 'quantum-safe', 'vless-reality', 'hy2-std', 'tuic-v5', 'ss2022', 'hy2-sal', 'cdn-vmess', 'wg', 'wg-tcp')
+# F7: which member of the profiles' "proxy" group is used: auto (post-quantum first, then
+# VLESS-Reality, then the backup route), stealth (VLESS-Reality, then the backup route; nothing
+# else), quantum-safe (only post-quantum routes: the fastest of Hysteria 2, TUIC, Salamander and
+# AnyTLS, WireGuard as the last resort) or one protocol. 'fortress.ps1 protocol <name>' sets it.
+# WireGuard ('wg' over UDP, 'wg-tcp' through the local wstunnel client) is otherwise picked by hand.
+$ProtocolChoices = @('auto', 'stealth', 'quantum-safe', 'vless-reality', 'hy2-std', 'tuic-v5', 'ss2022', 'hy2-sal', 'anytls', 'cdn-vmess', 'wg', 'wg-tcp')
 $ProtocolFile    = "$DataDir\protocol.txt"
 # Set while Fortress itself runs the wstunnel service for 'wg-tcp' (not a manual 'wstunnel on').
 $WsAutoFlag      = "$DataDir\wstunnel-for-wg-tcp.txt"
@@ -537,6 +539,20 @@ function Format-CdnOutbound($p) {
         $path + '", "headers": {"Host": "' + $h + '"}}}')
 }
 
+function Format-AnyTlsOutbound($p) {
+    # The post-quantum route over TCP 443 (AnyTLS: ordinary TLS 1.3 to the server's random AnyTLS
+    # name, dialled by address), as JSON for the template, or '' on a server without it. Same
+    # settings as the portal's anytls_outbound and tools/fortress_sync.py; every value is checked.
+    $h = [string]$p.anytls_host; $pw = [string]$p.anytls_password; $ip = [string]$p.server_ipv4
+    if ([string]::IsNullOrEmpty($h)) { return '' }
+    if ($h -cnotmatch '^[a-z0-9]{16}\.[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$' -or
+        $pw -cnotmatch '^[A-Za-z0-9_-]{16,64}$' -or $ip -notmatch '^\d{1,3}(\.\d{1,3}){3}$') {
+        throw "params.json has a malformed anytls_host, anytls_password or server_ipv4. Nothing was changed: sync again."
+    }
+    return ('{"type": "anytls", "tag": "anytls", "server": "' + $ip + '", "server_port": 443, "password": "' + $pw +
+        '", "tls": {"enabled": true, "server_name": "' + $h + '", "min_version": "1.3"}}')
+}
+
 function Test-WgParams($p) {
     # This PC's WireGuard key, address and the server's key, as the server sends them.
     $k = '^[A-Za-z0-9+/]{43}=$'
@@ -554,6 +570,10 @@ function Get-LoopbackInterfaceName {
 function Format-WgEndpoint($p, [string]$Tag) {
     # WireGuard as a sing-box endpoint, only in a profile that uses it: the same key in two
     # endpoints at once would break both. Same as tools/fortress_sync.py's wireguard_endpoint.
+    # 'quantum-safe' gets the UDP one as its last resort, without keepalive: while another
+    # member is in use it sends only the group's checks.
+    $spare = $Tag -eq 'quantum-safe'
+    if ($spare) { $Tag = 'wg' }
     if ($Tag -cnotin @('wg', 'wg-tcp') -or -not (Test-WgParams $p)) { return '' }
     $tcp = $Tag -eq 'wg-tcp'
     $peer = if ($tcp) { '127.0.0.1' } else { [string]$p.server_ipv4 }
@@ -564,7 +584,8 @@ function Format-WgEndpoint($p, [string]$Tag) {
     $allowed = '"0.0.0.0/0"' + $(if ($v6) { ', "::/0"' } else { '' })
     $ep = '{"type": "wireguard", "tag": "' + $Tag + '", "mtu": 1380, "address": [' + $addr +
           '], "private_key": "' + $p.wg_client_private_key + '", "peers": [{"address": "' + $peer +
-          '", "port": 51820, "public_key": "' + $p.wg_server_public_key + '", "allowed_ips": [' + $allowed + '], "persistent_keepalive_interval": 25'
+          '", "port": 51820, "public_key": "' + $p.wg_server_public_key + '", "allowed_ips": [' + $allowed + ']'
+    if (-not $spare) { $ep += ', "persistent_keepalive_interval": 25' }
     # Post-quantum protection of the handshake (a server from before has no pre-shared key).
     if ([string]$p.wg_preshared_key -cmatch '^[A-Za-z0-9+/]{43}=$') { $ep += ', "pre_shared_key": "' + $p.wg_preshared_key + '"' }
     $ep += '}]'
@@ -631,10 +652,10 @@ function Expand-Ipv6Rules([string]$Raw, [bool]$Ipv6) {
         '"__IPV6_REJECT_RULE__"', '{"ip_version": 6, "action": "reject"}')
 }
 
-function Resolve-Protocol([string]$Choice, [bool]$HasCdn, [bool]$HasWg = $true) {
+function Resolve-Protocol([string]$Choice, [bool]$HasCdn, [bool]$HasWg = $true, [bool]$HasAnyTls = $true) {
     # F7: a choice the profile really has, else auto (sing-box refuses an unknown default).
     if ($Choice -cnotin $ProtocolChoices -or ($Choice -eq 'cdn-vmess' -and -not $HasCdn) -or
-        ($Choice -in @('wg', 'wg-tcp') -and -not $HasWg)) { return 'auto' }
+        ($Choice -in @('wg', 'wg-tcp') -and -not $HasWg) -or ($Choice -eq 'anytls' -and -not $HasAnyTls)) { return 'auto' }
     return $Choice
 }
 
@@ -658,7 +679,10 @@ function Render-Config([string]$Mode, [string]$OutPath = $ActiveConfig, [bool]$S
     if ($Mode -eq 'traffic' -and (Get-ClientSettings).dns_path -eq 'tunnel') {
         if (-not $p.traffic_login) { throw "dns_path = tunnel needs a server with per-device logins (P8): update the server, then sync again." }
         $dnsOutbound = 'proxy'
-        foreach ($k in @('uuid', 'hy2_password', 'tuic_password', 'ss2022_password')) { $p.$k = $p.traffic_login.$k }
+        foreach ($k in @('uuid', 'hy2_password', 'tuic_password', 'anytls_password', 'ss2022_password')) {
+            # A server from before the AnyTLS route has no anytls_password in either login.
+            if ($p.traffic_login.PSObject.Properties[$k]) { $p | Add-Member -NotePropertyName $k -NotePropertyValue $p.traffic_login.$k -Force }
+        }
     }
     $map = @{
         '__DNS_OUTBOUND__'        = $dnsOutbound
@@ -678,7 +702,7 @@ function Render-Config([string]$Mode, [string]$OutPath = $ActiveConfig, [bool]$S
         # F3: AdGuard's DoT certificate is for the DNS name once the server has one.
         '__DNS_TLS_NAME__'        = $(if ($p.dns_domain) { $p.dns_domain } else { $p.domain })
         # F7: what the "proxy" group starts with; the backup route only while the server has it on.
-        '__DEFAULT_PROTOCOL__'    = $(Resolve-Protocol (Get-ProtocolChoice) ([bool][string]$p.cdn_host) (Test-WgParams $p))
+        '__DEFAULT_PROTOCOL__'    = $(Resolve-Protocol (Get-ProtocolChoice) ([bool][string]$p.cdn_host) (Test-WgParams $p) ([bool][string]$p.anytls_host))
         '__CLASH_SECRET__'        = $(Get-ClashSecret)   # F8: the window's local status API
     }
     foreach ($k in $map.Keys) {
@@ -692,13 +716,24 @@ function Render-Config([string]$Mode, [string]$OutPath = $ActiveConfig, [bool]$S
     } else {
         $raw = [regex]::Replace($raw, ',\s*"__CDN_(MEMBER|OUTBOUND)__"', '')
     }
-    # WireGuard: the chosen endpoint and its picker entry, or neither.
+    # The post-quantum TCP route: in the picker and in the post-quantum group, or nowhere.
+    $anytls = Format-AnyTlsOutbound $p
+    if ($anytls) {
+        $raw = $raw.Replace('"__ANYTLS_MEMBER__"', '"anytls"').Replace('"__ANYTLS_OUTBOUND__"', $anytls)
+    } else {
+        $raw = [regex]::Replace($raw, ',\s*"__ANYTLS_(MEMBER|OUTBOUND)__"', '')
+    }
+    # WireGuard: the chosen endpoint and its picker entry, or neither. 'quantum-safe' gets the
+    # UDP one as its last resort ('wg' itself is then in that group too).
     $wg = Format-WgEndpoint $p $map['__DEFAULT_PROTOCOL__']
     if ($wg) {
-        $raw = $raw.Replace('"__WG_MEMBER__"', '"' + $map['__DEFAULT_PROTOCOL__'] + '"').Replace('"__WG_ENDPOINT__"', $wg)
+        $wgTag = if ($map['__DEFAULT_PROTOCOL__'] -eq 'wg-tcp') { 'wg-tcp' } else { 'wg' }
+        $raw = $raw.Replace('"__WG_MEMBER__"', '"' + $wgTag + '"').Replace('"__WG_ENDPOINT__"', $wg)
+        if ($wgTag -eq 'wg') { $raw = $raw.Replace('"__WG_PQ_MEMBER__"', '"wg"') }
     } else {
         $raw = [regex]::Replace($raw, ',\s*"__WG_MEMBER__"', '').Replace('"__WG_ENDPOINT__"', '')
     }
+    $raw = [regex]::Replace($raw, ',\s*"__WG_PQ_MEMBER__"', '')
     $raw = Expand-Ipv6Rules $raw ($p.ipv6 -eq $true)
     if ($Mode -eq 'traffic') {
         $extra = (Get-LocalDnsServerRoutes ([string]$p.server_ipv4) | ForEach-Object { ', "' + $_ + '"' }) -join ''
@@ -1835,7 +1870,7 @@ function Get-Status {
     $startup = if ($pub -and [string]$pub.startup_mode) { [string]$pub.startup_mode } else { 'off' }
     Write-Output "Start-up    : $(if ($startup -ne 'off') { "$startup (starts with Windows; 'off' ends it)" } else { "off (Windows starts with Fortress off)" })"
     $proto =if ($pub -and [string]$pub.protocol) { [string]$pub.protocol } else { Get-ProtocolChoice }
-    Write-Output "Protocol    : $proto$(if ($proto -eq 'auto') { ' (fastest that works)' } elseif ($proto -eq 'stealth') { ' (VLESS-Reality, then the backup route)' } elseif ($proto -eq 'quantum-safe') { ' (Hysteria 2, TUIC or Salamander: post-quantum)' } elseif ($proto -eq 'wg-tcp') { ' (WireGuard through wstunnel, TCP)' })"
+    Write-Output "Protocol    : $proto$(if ($proto -eq 'auto') { ' (post-quantum first, then VLESS-Reality, then the backup route)' } elseif ($proto -eq 'stealth') { ' (VLESS-Reality, then the backup route)' } elseif ($proto -eq 'quantum-safe') { ' (only post-quantum: Hysteria 2, TUIC, Salamander or AnyTLS; WireGuard last)' } elseif ($proto -eq 'anytls') { ' (TCP 443, post-quantum)' } elseif ($proto -eq 'wg-tcp') { ' (WireGuard through wstunnel, TCP)' })"
     if ($ws) { Write-Output "wstunnel    : $($ws.Status)" }
     Write-Output "sing-box    : $(if ($sb) { "RUNNING (PID $(($sb | Select-Object -ExpandProperty Id) -join ','))" } else { 'STOPPED' })"
     Write-Output "TUN fortress0: $(if ($tun) { "$($tun.Status) (ifIndex $($tun.ifIndex))" } else { 'ABSENT' })"

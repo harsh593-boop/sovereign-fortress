@@ -601,6 +601,7 @@ class CredentialHandlingTests(unittest.TestCase):
                                   "duckdns_follow_ip": True,   # B11
                                   "dns_provider": "duckdns",   # P5
                                   "ipv6": "auto",   # IPv6 in the tunnels once the VPS has it
+                                  "pq_tcp": True,   # AnyTLS: post-quantum over TCP 443
                                   # F3: public DNS off until a second name is set
                                   "dns_domain": "", "doh_on_443": True, "admin_access": "public",
                                   "reality_target": "external", "dnscrypt_enabled": False,
@@ -902,7 +903,8 @@ class PerServiceIsolationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             vault, ram, sec = self._render(td, "fortress_vault_s10a")
             portal = json.loads((ram / "portal.json").read_text(encoding="utf-8"))
-            self.assertEqual(set(portal) - {"device", "traffic_login", "device_params"}, {*vault.CLIENT_KEYS, "ipv6", "server_ipv6"})  # P8
+            self.assertEqual(set(portal) - {"device", "traffic_login", "device_params"},
+                             {*vault.CLIENT_KEYS, "ipv6", "server_ipv6", "anytls_host"})  # P8
             for k in self.SERVER_ONLY:
                 self.assertNotIn(k, portal)
             master = json.loads((ram / "secrets.json").read_text(encoding="utf-8"))
@@ -1805,7 +1807,7 @@ class RebootUnlockTests(_VaultStateCase):
         self.assertEqual(self.vault.unseal_vault(self.PW, self.vault.VAULT_PATH)["secrets"], self.secrets())
 
     def test_unlock_and_lock_manage_marker_and_ram_key(self) -> None:
-        self.init()
+        self.init("--pq-tcp", "false")
         self.reboot()
         self.run_cmd("unlock", "--start")
         self.assertTrue((self.ram / ".unlocked").exists())
@@ -2507,8 +2509,9 @@ class PublicDnsTests(unittest.TestCase):
                     vault.validate_feature_settings(bad)
 
     def test_off_by_default_matches_phase3(self) -> None:
+        # Without the post-quantum TCP route (pq_tcp = false) nothing needs the SNI router.
         with tempfile.TemporaryDirectory() as td:
-            _, ram, cfg = _render_server(td, "fortress_vault_f3c")
+            _, ram, cfg = _render_server(td, "fortress_vault_f3c", {**MOCK_PARAMS, "pq_tcp": False})
             agh = (ram / "adguard" / "AdGuardHome.yaml").read_text(encoding="utf-8")
             self.assertFalse((ram / "nginx" / "nginx.conf").exists())
         for line in ("  address: 127.0.0.1:3001\n", "  allowed_clients: []\n", "  port_https: 0\n",
@@ -2542,7 +2545,9 @@ class PublicDnsTests(unittest.TestCase):
             vault, _, _, nginx = self._render(td, "fortress_vault_f3e")
         body = "\n".join(ln for ln in nginx.splitlines() if not ln.lstrip().startswith("#"))
         self.assertIn("load_module /usr/lib/nginx/modules/ngx_stream_module.so;", body)
-        self.assertIn("        hostnames;\n        .example-dns.duckdns.org 127.0.0.1:8445;\n        default 127.0.0.1:4443;", body)
+        self.assertRegex(body, r"        hostnames;\n        \.example-dns\.duckdns\.org 127\.0\.0\.1:8445;\n"
+                               r"        [0-9a-f]{16}\.example-portal\.duckdns\.org 127\.0\.0\.1:4445;\n"
+                               r"        default 127\.0\.0\.1:4443;")
         for line in ("listen 0.0.0.0:443;", "ssl_preread on;", "proxy_bind 127.0.0.2;", "error_log stderr warn;", "daemon off;"):
             self.assertIn(line, body)
         self.assertNotRegex(body, r"(?m)^\s*pid\b", "a root-run nginx -t would leave a root-owned pid file")
@@ -2552,7 +2557,7 @@ class PublicDnsTests(unittest.TestCase):
     def test_doh_on_443_off_or_vpn_only_admin_keeps_vless_on_443(self) -> None:
         for extra, http in (({"doh_on_443": False}, "0.0.0.0:3001"), ({"admin_access": "vpn-only"}, "10.255.255.53:3001")):
             with self.subTest(extra=extra), tempfile.TemporaryDirectory() as td:
-                _, agh, sb, nginx = self._render(td, "fortress_vault_f3f", **extra)
+                _, agh, sb, nginx = self._render(td, "fortress_vault_f3f", pq_tcp=False, **extra)
                 self.assertIsNone(nginx)
                 self.assertEqual(self._vless(sb), ("0.0.0.0", 443))
                 self.assertIn(f"  address: {http}\n", agh)
@@ -2652,15 +2657,20 @@ class PublicDnsStateTests(_VaultStateCase):
                     self.init("--dns-domain", value)
         self.init("--dns-domain", "off", "--apply-settings")
         self.assertEqual(self.secrets()["dns_domain"], "")
+        nginx = (self.ram / "nginx" / "nginx.conf").read_text(encoding="utf-8")
+        self.assertNotIn("8445", nginx, "no DoH route once public DNS is off (the AnyTLS route stays)")
+        self.init("--pq-tcp", "false")
         self.assertFalse((self.ram / "nginx" / "nginx.conf").exists())
 
     def test_server_only_settings_need_no_flag(self) -> None:
         self.init(*self.DNS)
         self.assertTrue((self.ram / "nginx" / "nginx.conf").exists())
-        self.init("--doh-on-443", "false", "--admin-access", "vpn-only")
+        self.init("--doh-on-443", "false", "--admin-access", "vpn-only", "--pq-tcp", "false")
         sec = self.secrets()
-        self.assertEqual((sec["doh_on_443"], sec["admin_access"]), (False, "vpn-only"))
+        self.assertEqual((sec["doh_on_443"], sec["admin_access"], sec["pq_tcp"]), (False, "vpn-only", False))
         self.assertFalse((self.ram / "nginx" / "nginx.conf").exists())
+        self.init("--pq-tcp", "true")   # back on without --apply-settings: it only adds a profile member
+        self.assertTrue((self.ram / "nginx" / "nginx.conf").exists())
         for bad in (["--reality-target", "self"], ["--dnscrypt", "true"]):
             with self.subTest(bad=bad):
                 with self.assertRaises(SystemExit):
@@ -2731,7 +2741,7 @@ class PublicDnsStateTests(_VaultStateCase):
             self.vault.cmd_features(self.vault.build_parser().parse_args(["features"]))
         self.assertEqual(buf.getvalue().split(), ["public_dns=1", "public_doh=1", "doh_on_443=1",
                                                   "dns_domain=example-dns.duckdns.org", "dns_recursive=0",
-                                                  "cdn=0", "nginx=1", "ipv6=0"])
+                                                  "anytls=1", "cdn=0", "nginx=1", "ipv6=0"])
 
 
 class PublicDnsDeployTests(unittest.TestCase):
@@ -3078,11 +3088,15 @@ class ClientProfileFixTests(unittest.TestCase):
             for o in cfg["outbounds"]:
                 self.assertNotIn("up_mbps", o, label)
                 self.assertNotIn("down_mbps", o, label)
-            ut = next(o for o in cfg["outbounds"] if o["tag"] == "auto")   # F7: "proxy" is the picker now
+            groups = {o["tag"]: o for o in cfg["outbounds"] if o["type"] == "urltest"}
+
+            def members(tag: str) -> set:   # through groups inside groups ("pq-fastest")
+                return set().union(*(members(m) if m in groups else {m} for m in groups[tag]["outbounds"]))
             proxies = {o["tag"] for o in cfg["outbounds"] if o["type"] not in ("urltest", "selector", "direct")}
             # every transport except Shadowsocks-2022 (no forward secrecy: picked by hand only)
-            self.assertEqual(set(ut["outbounds"]), proxies - {"ss2022"}, f"{label}: every transport in the urltest group")
-            self.assertEqual(ut["interval"], "1m", label)
+            self.assertEqual(members("auto"), proxies - {"ss2022"}, f"{label}: every transport in the automatic choice")
+            for g in groups.values():
+                self.assertEqual(g["interval"], "1m", label)
 
     def test_quic_transports_dial_the_name_and_tcp_ones_keep_the_ip(self) -> None:
         # B11: Hysteria 2 / TUIC follow a changed address through DuckDNS; VLESS and SS-2022
@@ -4634,6 +4648,8 @@ class OciOpenPortsTests(unittest.TestCase):
 
 CDN_HOST = "d1234abcdef8.cloudfront.net"
 CDN_PARAMS = {**MOCK_PARAMS, "cdn_host": CDN_HOST, "cdn_path": "/" + "c" * 24}
+ANYTLS_HOST = "0123456789abcdef.example-portal.duckdns.org"
+ANYTLS_PARAMS = {**MOCK_PARAMS, "anytls_host": ANYTLS_HOST, "anytls_password": "test_anytls_password"}
 
 
 def _cdn_expected(uuid: str, host: str = CDN_HOST, path: str = "/" + "c" * 24) -> dict:
@@ -4649,7 +4665,9 @@ class CdnFallbackTests(unittest.TestCase):
     address is blocked: VMess over WebSocket + TLS, arriving on TCP 443 through the SNI router."""
 
     def _render(self, td: str, name: str, base: dict | None = None, **extra) -> tuple:
-        vault, ram, sb = _render_server(td, name, {**(base or MOCK_PARAMS), "cdn_host": CDN_HOST, **extra})
+        # The post-quantum TCP route off, so the SNI router holds only what these tests look at
+        # (AnyTlsRouteTests checks all routes together).
+        vault, ram, sb = _render_server(td, name, {**(base or MOCK_PARAMS), "cdn_host": CDN_HOST, "pq_tcp": False, **extra})
         nginx = ram / "nginx" / "nginx.conf"
         sec = json.loads((ram / "secrets.json").read_text(encoding="utf-8"))
         return vault, ram, sb, (nginx.read_text(encoding="utf-8") if nginx.exists() else None), sec
@@ -4673,7 +4691,7 @@ class CdnFallbackTests(unittest.TestCase):
 
     def test_off_by_default(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            vault, ram, sb = _render_server(td, "fortress_vault_f6a")
+            vault, ram, sb = _render_server(td, "fortress_vault_f6a", {**MOCK_PARAMS, "pq_tcp": False})
             sec = json.loads((ram / "secrets.json").read_text(encoding="utf-8"))
             self.assertFalse((ram / "nginx" / "nginx.conf").exists())
         self.assertIsNone(self._inbound(sb))
@@ -4754,9 +4772,12 @@ class CdnFallbackTests(unittest.TestCase):
                 # The picker lists WireGuard (picked by hand only) after it.
                 members = [m for m in g["outbounds"] if m not in ("wg", "wg-tcp")]
                 self.assertEqual(members[-1], "cdn-vmess", f"{label}: last in {group}")
-            ut = next(o for o in cfg["outbounds"] if o["tag"] == "auto")
+            groups = {o["tag"]: o for o in cfg["outbounds"] if o["type"] == "urltest"}
+
+            def inside(tag: str) -> set:
+                return set().union(*(inside(m) if m in groups else {m} for m in groups[tag]["outbounds"]))
             proxies = {o["tag"] for o in cfg["outbounds"] if o["type"] not in ("urltest", "selector", "direct")}
-            self.assertEqual(set(ut["outbounds"]), proxies - {"ss2022"}, label)
+            self.assertEqual(inside("auto"), proxies - {"ss2022"}, label)
             cdn = next(o for o in cfg["outbounds"] if o["tag"] == "cdn-vmess")
             self.assertEqual(cdn, _cdn_expected(MOCK_PARAMS["uuid"]), label)
             self.assertNotIn(MOCK_PARAMS["server_ipv4"], json.dumps(cdn), f"{label}: never the blocked address")
@@ -4844,7 +4865,7 @@ class CdnFallbackTests(unittest.TestCase):
                 self.assertNotEqual(res.returncode, 0, f"{bad}: {res.stdout}")
         render = ps1.read_text(encoding="utf-8")
         body = render[render.index("function Render-Config"):]
-        self.assertLess(body.index("$p.$k = $p.traffic_login.$k"), body.index("Format-CdnOutbound $p"),
+        self.assertLess(body.index("-NotePropertyValue $p.traffic_login.$k"), body.index("Format-CdnOutbound $p"),
                         "the tunnel variant's UUID is in place first")
 
     def test_every_profile_passes_singbox_check(self) -> None:
@@ -5060,26 +5081,42 @@ class ProtocolPickerTests(unittest.TestCase):
 
     def test_groups_in_every_profile(self) -> None:
         portal = _load_mod("fortress_portal_f7a", ROOT / "server" / "fortress-portal.py")
-        for params, members in ((MOCK_PARAMS, self.MEMBERS), (CDN_PARAMS, [*self.MEMBERS, "cdn-vmess"])):
+        cases = ((MOCK_PARAMS, self.MEMBERS), (CDN_PARAMS, [*self.MEMBERS, "cdn-vmess"]),
+                 (ANYTLS_PARAMS, [*self.MEMBERS, "anytls"]), ({**CDN_PARAMS, **ANYTLS_PARAMS}, [*self.MEMBERS, "anytls", "cdn-vmess"]))
+        for params, members in cases:
             cfgs = [(f"portal {m}", portal.build_singbox_client_config(params, m)) for m in ("full", "traffic")]
             cfgs += [(f"{l} 1.12", portal.for_core(c, "1.12")) for l, c in list(cfgs)]
             for label, cfg in cfgs + self._windows(params, "auto"):
+                label = f"{label} {sorted(set(members) - set(self.MEMBERS))}"
                 g = self._groups(cfg)
+                phone = label.startswith("portal")
                 # Phones always have WireGuard to pick; Windows only the WireGuard chosen.
-                picker = [*members, *(["wg"] if label.startswith("portal") else [])]
+                picker = [*members, *(["wg"] if phone else [])]
                 self.assertEqual(g["proxy"], {"type": "selector", "tag": "proxy", "outbounds": ["auto", "stealth", "quantum-safe", *picker],
                                               "default": "auto", "interrupt_exist_connections": True}, label)
-                # auto: only forward-secret protocols, so never Shadowsocks-2022 (one fixed key)
+                # pq-fastest: the post-quantum protocols, UDP and TCP, the fastest that works here
+                pq = ["hy2-std", "tuic-v5", "hy2-sal", *(["anytls"] if "anytls" in members else [])]
+                self.assertEqual((g["pq-fastest"]["outbounds"], g["pq-fastest"]["tolerance"], g["pq-fastest"]["interval"]),
+                                 (pq, 80, "1m"), label)
+                # auto: post-quantum first, then Reality, then the backup route; never Shadowsocks-2022
                 self.assertEqual((g["auto"]["outbounds"], g["auto"]["tolerance"], g["auto"]["interval"]),
-                                 ([m for m in members if m != "ss2022"], 80, "1m"), label)
+                                 (["pq-fastest", "vless-reality", *(["cdn-vmess"] if "cdn-vmess" in members else [])],
+                                  portal.PRIORITY_TOLERANCE, "1m"), label)
                 # stealth: only what looks like ordinary HTTPS, VLESS-Reality first, the backup route next
                 want = ["vless-reality", *(["cdn-vmess"] if "cdn-vmess" in members else [])]
                 self.assertEqual(g["stealth"]["outbounds"], want, label)
                 self.assertEqual(g["stealth"]["tolerance"], portal.STEALTH_TOLERANCE, label)
-                # quantum-safe: only post-quantum, forward-secret protocols, the fastest of them
+                # quantum-safe: only post-quantum; WireGuard (pre-shared key) only as the last resort
                 self.assertEqual((g["quantum-safe"]["outbounds"], g["quantum-safe"]["tolerance"]),
-                                 (["hy2-std", "tuic-v5", "hy2-sal"], 80), label)
+                                 (["pq-fastest", *(["wg"] if phone else [])], portal.PRIORITY_TOLERANCE), label)
                 self.assertTrue(cfg["route"]["final"] == "proxy", f"{label}: everything goes through the picker")
+        # Windows renders WireGuard only when it is chosen, or as quantum-safe's last resort.
+        for label, cfg in self._windows(MOCK_PARAMS, "quantum-safe"):
+            g = self._groups(cfg)
+            self.assertEqual(g["quantum-safe"]["outbounds"], ["pq-fastest", "wg"], label)
+            self.assertEqual(g["proxy"]["default"], "quantum-safe", label)
+            wg = next(e for e in cfg.get("endpoints", []) if e["tag"] == "wg")
+            self.assertNotIn("persistent_keepalive_interval", json.dumps(wg), f"{label}: a spare sends nothing while unused")
 
     def test_stealth_tolerance_is_a_priority_list_without_overflow(self) -> None:
         portal = _load_mod("fortress_portal_f7b", ROOT / "server" / "fortress-portal.py")
@@ -5132,9 +5169,9 @@ class ProtocolPickerTests(unittest.TestCase):
     def test_windows_command_tasks_and_fallback(self) -> None:
         src = self.PS1.read_text(encoding="utf-8")
         params = src[:src.index("$ErrorActionPreference")]
-        for choice in ("auto", "stealth", "quantum-safe", *self.MEMBERS, "cdn-vmess"):
+        for choice in ("auto", "stealth", "quantum-safe", *self.MEMBERS, "anytls", "cdn-vmess"):
             self.assertIn(f"'{choice}'", params, f"{choice} is an accepted value")
-        self.assertIn("$ProtocolChoices = @('auto', 'stealth', 'quantum-safe', 'vless-reality', 'hy2-std', 'tuic-v5', 'ss2022', 'hy2-sal', 'cdn-vmess', 'wg', 'wg-tcp')", src)
+        self.assertIn("$ProtocolChoices = @('auto', 'stealth', 'quantum-safe', 'vless-reality', 'hy2-std', 'tuic-v5', 'ss2022', 'hy2-sal', 'anytls', 'cdn-vmess', 'wg', 'wg-tcp')", src)
         self.assertIn('$protoTasks = @($ProtocolChoices | ForEach-Object { @{ N = "proto_$_"; A = "_apply_protocol $_" } })', src)
         self.assertIn("foreach ($tn in @('full', 'traffic', 'dnsonly', 'off', 'yogadns') + @($protoTasks", src,
                       "users may start the protocol tasks without admin rights")
@@ -5145,17 +5182,18 @@ class ProtocolPickerTests(unittest.TestCase):
         self.assertLess(rollback.index("Set-Content -Path $ProtocolFile -Value $prev"), rollback.index("Apply-Mode $mode"),
                         "a choice that does not work here gives the previous one back")
         render = src[src.index("function Render-Config"):src.index("\nfunction ", src.index("function Render-Config") + 1)]
-        self.assertIn("'__DEFAULT_PROTOCOL__'    = $(Resolve-Protocol (Get-ProtocolChoice) ([bool][string]$p.cdn_host) (Test-WgParams $p))", render)
+        self.assertIn("'__DEFAULT_PROTOCOL__'    = $(Resolve-Protocol (Get-ProtocolChoice) ([bool][string]$p.cdn_host) (Test-WgParams $p) ([bool][string]$p.anytls_host))", render)
 
     def test_resolve_protocol_in_powershell(self) -> None:
         if os.name != "nt":
             self.skipTest("Windows PowerShell")
-        pre = "$ProtocolChoices = @('auto', 'stealth', 'quantum-safe', 'vless-reality', 'hy2-std', 'tuic-v5', 'ss2022', 'hy2-sal', 'cdn-vmess', 'wg', 'wg-tcp')"
+        pre = "$ProtocolChoices = @('auto', 'stealth', 'quantum-safe', 'vless-reality', 'hy2-std', 'tuic-v5', 'ss2022', 'hy2-sal', 'anytls', 'cdn-vmess', 'wg', 'wg-tcp')"
         res = _run_ps_function(self.PS1, "Resolve-Protocol",
                                "@((Resolve-Protocol 'stealth' $false), (Resolve-Protocol 'cdn-vmess' $false), "
-                               "(Resolve-Protocol 'cdn-vmess' $true), (Resolve-Protocol 'Stealth' $false), (Resolve-Protocol 'x' $true)) -join ','", pre)
+                               "(Resolve-Protocol 'cdn-vmess' $true), (Resolve-Protocol 'Stealth' $false), (Resolve-Protocol 'x' $true), "
+                               "(Resolve-Protocol 'anytls' $false $true $false), (Resolve-Protocol 'anytls' $false $true $true)) -join ','", pre)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(res.stdout.strip(), "stealth,auto,cdn-vmess,auto,auto")
+        self.assertEqual(res.stdout.strip(), "stealth,auto,cdn-vmess,auto,auto,auto,anytls")
 
     def test_every_choice_passes_singbox_check(self) -> None:
         sb = _find_singbox()
@@ -5438,7 +5476,7 @@ class CdnFallbackStateTests(_VaultStateCase):
         return buf.getvalue().split()
 
     def test_on_kept_and_off(self) -> None:
-        self.init()
+        self.init("--pq-tcp", "false")   # the SNI router then runs for the backup route alone
         self.assertEqual(self.secrets().get("cdn_host", ""), "")
         path = self.secrets()["cdn_path"]
         self.assertEqual(self.features()[-3:-1], ["cdn=0", "nginx=0"])
@@ -5474,6 +5512,310 @@ class CdnFallbackStateTests(_VaultStateCase):
         sb = json.loads((self.ram / "sing-box.json").read_text(encoding="utf-8"))
         inbound = next(i for i in sb["inbounds"] if i["tag"] == "cdn-vmess-in")
         self.assertEqual(inbound["transport"]["path"], self.secrets()["cdn_path"])
+
+
+class AnyTlsRouteTests(unittest.TestCase):
+    """Post-quantum over TCP: AnyTLS on 443 under a random sub-name of the main name, behind the
+    SNI router; the server accepts only X25519MLKEM768. "auto" and "quantum-safe" try it with the
+    QUIC protocols, so a network that blocks UDP still gets a post-quantum route."""
+
+    @staticmethod
+    def _inbound(sb: dict) -> dict | None:
+        return next((i for i in sb["inbounds"] if i["tag"] == "anytls-in"), None)
+
+    def test_server_inbound_users_and_sni_route(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vault, ram, sb = _render_server(td, "fortress_vault_at1")
+            sec = json.loads((ram / "secrets.json").read_text(encoding="utf-8"))
+            nginx = (ram / "nginx" / "nginx.conf").read_text(encoding="utf-8")
+            tls = (ram / "tls").as_posix()
+        self.assertRegex(sec["anytls_label"], r"^[a-z0-9]{16}$", "a random name nobody can guess")
+        host = f"{sec['anytls_label']}.{MOCK_PARAMS['domain']}"
+        inbound = self._inbound(sb)
+        self.assertEqual((inbound["type"], inbound["listen"], inbound["listen_port"]), ("anytls", "127.0.0.1", 4445))
+        self.assertEqual(inbound["tls"], {"enabled": True, "server_name": host, "min_version": "1.3",
+                                          "curve_preferences": ["X25519MLKEM768"],
+                                          "certificate_path": f"{tls}/fullchain.pem", "key_path": f"{tls}/privkey.pem"})
+        want = {n: lg["anytls_password"] for n, lg in vault.vpn_users(sec)}
+        self.assertEqual({u["name"]: u["password"] for u in inbound["users"]}, want, "every device and its -traffic twin")
+        self.assertEqual(sorted(want), ["pc", "pc-traffic", "phone", "phone-traffic"])
+        self.assertEqual(len(set(want.values())), 4, "each login its own password")
+        self.assertEqual(PublicDnsTests._vless(sb), ("127.0.0.1", 4443), "nginx owns 443")
+        body = "\n".join(ln for ln in nginx.splitlines() if not ln.lstrip().startswith("#"))
+        self.assertIn(f"        {host} 127.0.0.1:4445;\n        default 127.0.0.1:4443;", body)
+        p = vault.client_params(sec, "phone")
+        self.assertEqual((p["anytls_host"], p["anytls_password"]), (host, sec["device_logins"]["phone"]["anytls_password"]))
+        self.assertEqual(p["traffic_login"]["anytls_password"], sec["device_logins"]["phone"]["traffic"]["anytls_password"])
+
+    def test_off_when_switched_off(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vault, ram, sb = _render_server(td, "fortress_vault_at2", {**MOCK_PARAMS, "pq_tcp": False})
+            sec = json.loads((ram / "secrets.json").read_text(encoding="utf-8"))
+            self.assertFalse((ram / "nginx" / "nginx.conf").exists())
+        self.assertIsNone(self._inbound(sb))
+        self.assertEqual(vault.client_params(sec)["anytls_host"], "", "no route reaches clients while it is off")
+        self.assertRegex(sec["anytls_label"], r"^[a-z0-9]{16}$", "ready before it is switched on")
+        with self.assertRaises(SystemExit):
+            vault.validate_feature_settings({"pq_tcp": "maybe"})
+
+    def test_older_secrets_are_upgraded(self) -> None:
+        vault = _vault_module(pathlib.Path(tempfile.gettempdir()) / "unused", "fortress_vault_at3")
+        sec = {**MOCK_PARAMS, "devices": {"pc": "pc-0123456789abcdef", "phone": "phone-0123456789abcdef"}}
+        vault.ensure_device_logins(sec)
+        for lg in sec["device_logins"].values():   # logins made before AnyTLS
+            lg.pop("anytls_password")
+            lg["traffic"].pop("anytls_password")
+        old = json.loads(json.dumps(sec["device_logins"]))
+        _quiet(vault.upgrade_secrets, sec)
+        self.assertRegex(sec["anytls_label"], r"^[a-z0-9]{16}$")
+        self.assertRegex(sec["anytls_password"], r"^[A-Za-z0-9_-]{32}$")
+        for name, lg in sec["device_logins"].items():
+            for login in (lg, lg["traffic"]):
+                self.assertRegex(login["anytls_password"], r"^[A-Za-z0-9_-]{32}$", name)
+            self.assertEqual({k: v for k, v in lg.items() if k not in ("anytls_password", "traffic")},
+                             {k: v for k, v in old[name].items() if k != "traffic"}, f"{name}: nothing else changes")
+        label = sec["anytls_label"]
+        _quiet(vault.upgrade_secrets, sec)
+        self.assertEqual(sec["anytls_label"], label, "kept on every later deploy")
+        # Rotation renews every AnyTLS password; "tokens" renews the name.
+        before = json.loads(json.dumps(sec["device_logins"]))
+        vault.rotate_device_logins(sec, "anytls")
+        for name, lg in sec["device_logins"].items():
+            self.assertNotEqual(lg["anytls_password"], before[name]["anytls_password"], name)
+            self.assertNotEqual(lg["traffic"]["anytls_password"], before[name]["traffic"]["anytls_password"], name)
+            self.assertEqual(lg["uuid"], before[name]["uuid"])
+        self.assertIn("anytls", vault.ROTATION_GROUPS)
+        self.assertRegex(vault.ROTATION_GROUPS["tokens"]()["anytls_label"], r"^[a-z0-9]{16}$")
+
+    def test_client_profiles_everywhere(self) -> None:
+        portal = _load_mod("fortress_portal_at4", ROOT / "server" / "fortress-portal.py")
+        sync = _load_mod("fortress_sync_at4", ROOT / "tools" / "fortress_sync.py")
+        want = {"type": "anytls", "tag": "anytls", "server": MOCK_PARAMS["server_ipv4"], "server_port": 443,
+                "password": ANYTLS_PARAMS["anytls_password"],
+                "tls": {"enabled": True, "server_name": ANYTLS_HOST, "min_version": "1.3"}}
+        self.assertEqual(portal.anytls_outbound(ANYTLS_PARAMS), want)
+        self.assertEqual(sync.anytls_outbound(ANYTLS_PARAMS), want)
+        self.assertIsNone(portal.anytls_outbound(MOCK_PARAMS))
+        cfgs = [(f"portal {m}", portal.build_singbox_client_config(ANYTLS_PARAMS, m)) for m in ("full", "traffic")]
+        cfgs += ProtocolPickerTests._windows(self, ANYTLS_PARAMS, "anytls")
+        for label, cfg in cfgs:
+            self.assertEqual(next(o for o in cfg["outbounds"] if o["tag"] == "anytls"), want, label)
+        for label, cfg in ProtocolPickerTests._windows(self, MOCK_PARAMS, "anytls"):
+            self.assertNotIn("anytls", json.dumps(cfg), f"{label}: no route the server does not have")
+            self.assertEqual(next(o for o in cfg["outbounds"] if o["tag"] == "proxy")["default"], "auto", label)
+        for bad in ({"anytls_host": "short.example-portal.duckdns.org"}, {"anytls_host": ANYTLS_HOST + '"'},
+                    {"anytls_password": "short"}, {"anytls_password": 'x' * 20 + '"'}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    portal.anytls_outbound({**ANYTLS_PARAMS, **bad})
+                with self.assertRaises(sync.ConfigError):
+                    sync.anytls_outbound({**ANYTLS_PARAMS, **bad})
+        uri = [u for u in portal.build_uris(ANYTLS_PARAMS) if u.startswith("anytls://")]
+        self.assertEqual(uri, [f"anytls://{ANYTLS_PARAMS['anytls_password']}@{MOCK_PARAMS['server_ipv4']}:443/"
+                               f"?sni={ANYTLS_HOST}#Fortress-AnyTLS"])
+        self.assertEqual(portal.effective_protocol("anytls", False, True, False), "auto")
+
+    def test_powershell_renderer_matches(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows PowerShell")
+        ps1 = ROOT / "client" / "windows" / "fortress.ps1"
+        sync = _load_mod("fortress_sync_at5", ROOT / "tools" / "fortress_sync.py")
+
+        def obj(**kw) -> str:
+            v = {"anytls_host": ANYTLS_HOST, "anytls_password": ANYTLS_PARAMS["anytls_password"],
+                 "server_ipv4": MOCK_PARAMS["server_ipv4"], **kw}
+            return "([pscustomobject]@{" + "; ".join(f"{k}='{x}'" for k, x in v.items()) + "})"
+
+        res = _run_ps_function(ps1, "Format-AnyTlsOutbound", f"Format-AnyTlsOutbound {obj()}")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(res.stdout), sync.anytls_outbound(ANYTLS_PARAMS))
+        res = _run_ps_function(ps1, "Format-AnyTlsOutbound", "'[' + (Format-AnyTlsOutbound " + obj(anytls_host="") + ") + ']'")
+        self.assertEqual(res.stdout.strip(), "[]", "off: nothing to splice")
+        for bad in ({"anytls_host": "ABCDEF0123456789.example.org"}, {"anytls_host": ANYTLS_HOST + '\\"'},
+                    {"anytls_password": "short"}, {"anytls_password": "x" * 20 + '\\"'}, {"server_ipv4": "a.b"}):
+            with self.subTest(bad=bad):
+                res = _run_ps_function(ps1, "Format-AnyTlsOutbound", f"Format-AnyTlsOutbound {obj(**bad)}")
+                self.assertNotEqual(res.returncode, 0, f"{bad}: {res.stdout}")
+        src = ps1.read_text(encoding="utf-8")
+        body = src[src.index("function Render-Config"):]
+        self.assertLess(body.index("-NotePropertyValue $p.traffic_login.$k"), body.index("Format-AnyTlsOutbound $p"),
+                        "the tunnel variant's password is in place first")
+        self.assertIn("foreach ($k in @('uuid', 'hy2_password', 'tuic_password', 'anytls_password', 'ss2022_password'))", body)
+
+    def test_window_shows_the_protocol_inside_a_group(self) -> None:
+        app = _load_mod("fortress_app_at6", ROOT / "client" / "windows" / "fortress_app.py")
+        portal = _load_mod("fortress_portal_at6", ROOT / "server" / "fortress-portal.py")
+        now = {"/proxies/proxy": "auto", "/proxies/auto": "pq-fastest", "/proxies/pq-fastest": "anytls"}
+        app.api_get = lambda st, secret, path, timeout: {"now": now[path]} if path in now else None
+        self.assertEqual(app.in_use({}, "ab" * 32), "anytls")
+        now.update({"/proxies/proxy": "quantum-safe", "/proxies/quantum-safe": "wg"})
+        self.assertEqual(app.in_use({}, "ab" * 32), "wg")
+        now["/proxies/proxy"] = "hy2-sal"
+        self.assertEqual(app.in_use({}, "ab" * 32), "hy2-sal")
+        self.assertIn("anytls", app.PROTOCOLS)
+        self.assertEqual(app.HELP["anytls"], portal.PROTOCOL_HELP["anytls"])
+        self.assertEqual(app.HELP["quantum-safe"], portal.PROTOCOL_HELP["quantum-safe"])
+        self.assertTrue(app.PROTECTION["anytls"].startswith("Post-quantum"))
+
+    def test_certificate_covers_the_random_name(self) -> None:
+        acme = (ROOT / "server" / "acme-duckdns.sh").read_text(encoding="utf-8")
+        self.assertIn('order "$DOMAIN" "" "$DOMAIN" "*.${DOMAIN}"', acme, "one order: the main name and every sub-name")
+        order = acme[acme.index("order() {"):]
+        self.assertIn("lacks_names", order, "a certificate without the new name is ordered again at once")
+        self.assertIn("--renew-force", order)
+
+    def test_end_to_end_only_post_quantum_gets_in(self) -> None:
+        import http.server
+        import ssl
+        import urllib.request
+
+        sb = _find_singbox()
+        if not sb:
+            _skip_unless_ci(self, "sing-box binary not found locally")
+
+        def free_port() -> int:
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", 0))
+                return s.getsockname()[1]
+
+        class Page(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", "14")
+                self.end_headers()
+                self.wfile.write(b"through-anytls")
+
+            def log_message(self, *a):
+                return
+
+        portal = _load_mod("fortress_portal_at7", ROOT / "server" / "fortress-portal.py")
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            vault, ram, srv = _render_server(td, "fortress_vault_at7")
+            sec = json.loads((ram / "secrets.json").read_text(encoding="utf-8"))
+            host = vault.anytls_host(sec)
+            (tdp / "own").mkdir()
+            cert, key = _make_test_cert(tdp / "own", (host,))
+            port = free_port()
+            inbound = {**self._inbound(srv), "listen_port": port}
+            inbound["tls"] = {**inbound["tls"], "certificate_path": str(cert), "key_path": str(key)}
+            server_cfg = {"log": {"level": "error"}, "inbounds": [inbound], "outbounds": [{"type": "direct", "tag": "direct"}]}
+            web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Page)
+            threading.Thread(target=web.serve_forever, daemon=True).start()
+            mixed = free_port()
+            out = portal.anytls_outbound(vault.client_params(sec, "phone"))
+            out = {**out, "server": "127.0.0.1", "server_port": port, "tls": {**out["tls"], "certificate_path": str(cert)}}
+
+            def client(o: dict) -> dict:
+                return {"log": {"level": "error"},
+                        "inbounds": [{"type": "mixed", "tag": "in", "listen": "127.0.0.1", "listen_port": mixed}],
+                        "outbounds": [o], "route": {"final": "anytls"}}
+
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": f"http://127.0.0.1:{mixed}"}))
+            url = f"http://127.0.0.1:{web.server_address[1]}/"
+            procs: list = []
+
+            def start_client(o: dict) -> None:
+                if len(procs) > 1:
+                    procs[1].terminate()
+                    procs[1].wait(timeout=5)
+                    procs.pop()
+                (tdp / "client.json").write_text(json.dumps(client(o)), encoding="utf-8")
+                procs.append(subprocess.Popen([sb, "run", "-c", str(tdp / "client.json")], stdout=subprocess.DEVNULL,
+                                              stderr=subprocess.DEVNULL))
+                time.sleep(1.5)
+
+            try:
+                (tdp / "server.json").write_text(json.dumps(server_cfg), encoding="utf-8")
+                procs.append(subprocess.Popen([sb, "run", "-c", str(tdp / "server.json")], stdout=subprocess.DEVNULL,
+                                              stderr=subprocess.DEVNULL))
+                start_client(out)
+                body = b""
+                for _ in range(5):
+                    try:
+                        with opener.open(url, timeout=10) as r:
+                            body = r.read()
+                        break
+                    except OSError:
+                        time.sleep(1)
+                self.assertEqual(body, b"through-anytls", "a sing-box client gets in (it offers X25519MLKEM768)")
+                # A classical TLS client (no ML-KEM) is refused in the handshake (an alert or a reset).
+                ctx = ssl.create_default_context(cafile=str(cert))
+                with self.assertRaises(OSError):
+                    with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
+                        ctx.wrap_socket(raw, server_hostname=host).close()
+                # The live checker's own probes (tests/verify_live.py) see the same.
+                sys.path.insert(0, str(ROOT / "tests"))
+                try:
+                    import verify_live
+                finally:
+                    sys.path.pop(0)
+                self.assertEqual(verify_live.tls13_group("127.0.0.1", port, host), "X25519MLKEM768")
+                try:
+                    got = verify_live.tls13_group("127.0.0.1", port, host, post_quantum=False)
+                except OSError:
+                    got = "no answer"
+                self.assertIn(got, ("alert", "no answer"))
+                for bad in ({**out, "tls": {**out["tls"], "curve_preferences": ["X25519"]}},   # classical only
+                            {**out, "password": "x" * 32}):                                     # not a registered device
+                    with self.subTest(bad=bad.get("password") == out["password"]):
+                        start_client(bad)
+                        with self.assertRaises(OSError):
+                            with opener.open(url, timeout=8) as r:
+                                r.read()
+            finally:
+                for p in procs:
+                    p.terminate()
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        p.wait(timeout=5)
+                web.shutdown()
+                web.server_close()
+
+    def test_rendered_profiles_pass_singbox_check(self) -> None:
+        sb = _find_singbox()
+        if not sb:
+            _skip_unless_ci(self, "sing-box binary not found locally for schema check")
+        portal = _load_mod("fortress_portal_at8", ROOT / "server" / "fortress-portal.py")
+        cfgs = [(f"portal {m} {c}", portal.build_singbox_client_config(ANYTLS_PARAMS, m, "direct", c))
+                for m in ("full", "traffic") for c in ("auto", "quantum-safe", "anytls")]
+        for c in ("auto", "quantum-safe", "anytls"):
+            cfgs += [(f"{l} {c}", cfg) for l, cfg in ProtocolPickerTests._windows(self, ANYTLS_PARAMS, c)]
+        with tempfile.TemporaryDirectory() as td:
+            for i, (label, cfg) in enumerate(cfgs):
+                path = pathlib.Path(td) / f"c{i}.json"
+                path.write_text(json.dumps(cfg), encoding="utf-8")
+                res = subprocess.run([sb, "check", "-c", str(path)], capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, f"{label}: {res.stdout}{res.stderr}")
+
+
+class AnyTlsStateTests(_VaultStateCase):
+    """The post-quantum TCP route through init/deploy: on by default, off and on again, rotated."""
+
+    def features(self) -> list[str]:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.vault.cmd_features(self.vault.build_parser().parse_args(["features"]))
+        return buf.getvalue().split()
+
+    def test_on_by_default_off_and_rotated(self) -> None:
+        self.init()
+        self.assertIn("anytls=1", self.features())
+        self.assertIn("nginx=1", self.features())
+        label = self.secrets()["anytls_label"]
+        self.assertIn(f"{label}.{self.secrets()['domain']} 127.0.0.1:4445;",
+                      (self.ram / "nginx" / "nginx.conf").read_text(encoding="utf-8"))
+        self.init()
+        self.assertEqual(self.secrets()["anytls_label"], label, "kept across deploys")
+        self.run_cmd("rotate", "--protocol", "tokens", "--no-restart")
+        self.assertNotEqual(self.secrets()["anytls_label"], label, "a new name with the other tokens")
+        first = {n: lg["anytls_password"] for n, lg in self.secrets()["device_logins"].items()}
+        self.run_cmd("rotate", "--protocol", "anytls", "--no-restart")
+        for n, lg in self.secrets()["device_logins"].items():
+            self.assertNotEqual(lg["anytls_password"], first[n], n)
+        self.init("--pq-tcp", "false")
+        self.assertIn("anytls=0", self.features())
+        self.assertIsNone(next((i for i in json.loads((self.ram / "sing-box.json").read_text(encoding="utf-8"))["inbounds"]
+                                if i["tag"] == "anytls-in"), None))
 
 
 if __name__ == "__main__":

@@ -69,7 +69,7 @@ SECRETS_FILE = "secrets.json"
 # profile ID either: no client uses it since Traffic mode leaves DNS to each device.
 CLIENT_KEYS = (
     "version", "server_ipv4", "domain", "reality_sni", "uuid", "reality_public_key",
-    "reality_short_id", "hy2_password", "salamander_password", "tuic_password", "ss2022_password",
+    "reality_short_id", "hy2_password", "salamander_password", "tuic_password", "anytls_password", "ss2022_password",
     "wg_server_public_key", "wg_client_private_key", "wg_client_ip", "wg_preshared_key", "sub_token", "doh_token",
     "portal_port", "doh_port", "wstunnel_port", "wstunnel_path_prefix", "dns_vip",
     "dns_domain", "devices", "doh_on_443", "admin_access", "cdn_host", "cdn_path",
@@ -100,6 +100,14 @@ NGINX_STREAM_MODULE = "/usr/lib/nginx/modules/ngx_stream_module.so"  # Debian/Ub
 CDN_PORT = 4444
 CDN_INBOUND_TAG = "cdn-vmess-in"
 _CDN_PATH_RE = r"/[A-Za-z0-9_-]{16,64}"
+# The post-quantum route over TCP: AnyTLS (an ordinary TLS 1.3 connection) on TCP 443, for
+# networks that block UDP (where Hysteria 2 and TUIC cannot pass). The SNI router hands it a
+# random name under the main one (<anytls_label>.<domain>), covered by the main certificate's
+# wildcard, so the name never appears in Certificate Transparency logs. The server accepts only
+# the post-quantum X25519MLKEM768 key exchange on it: a classical-only client is refused.
+ANYTLS_PORT = 4445
+ANYTLS_INBOUND_TAG = "anytls-in"
+_ANYTLS_LABEL_RE = r"[a-z0-9]{16}"
 # Cloudflare's Self-Serve Subscription Agreement 2.2.1(j): you may not "use the Services to
 # provide a virtual private network or other similar proxy services" (free plans included).
 CLOUDFLARE_SUFFIXES = (".workers.dev", ".pages.dev", ".trycloudflare.com")
@@ -246,9 +254,21 @@ def cdn_active(sec: dict) -> bool:
     return bool(sec.get("cdn_host"))
 
 
+def anytls_active(sec: dict) -> bool:
+    """The post-quantum TCP route (setting pq_tcp, default on) with its random name."""
+    return (parse_bool(sec.get("pq_tcp", True), "pq_tcp")
+            and bool(re.fullmatch(_ANYTLS_LABEL_RE, str(sec.get("anytls_label") or ""))))
+
+
+def anytls_host(sec: dict) -> str:
+    """The name clients send for the post-quantum TCP route (empty while it is off)."""
+    return f"{sec['anytls_label']}.{sec['domain']}" if anytls_active(sec) else ""
+
+
 def nginx_wanted(sec: dict) -> bool:
-    """The SNI router owns TCP 443 for DoH on 443 (F3) and for the backup route (F6)."""
-    return doh_on_443_active(sec) or cdn_active(sec)
+    """The SNI router owns TCP 443 for DoH on 443 (F3), the backup route (F6) and the
+    post-quantum TCP route (AnyTLS)."""
+    return doh_on_443_active(sec) or cdn_active(sec) or anytls_active(sec)
 
 
 def validate_feature_settings(sec: dict) -> None:
@@ -261,6 +281,7 @@ def validate_feature_settings(sec: dict) -> None:
     if parse_bool(sec.get("dnscrypt_enabled", False), "dnscrypt_enabled"):
         raise SystemExit("dnscrypt_enabled=true is not built yet; leave it false")
     parse_bool(sec.get("doh_on_443", True), "doh_on_443")
+    parse_bool(sec.get("pq_tcp", True), "pq_tcp")
     parse_bool(sec.get("duckdns_follow_ip", True), "duckdns_follow_ip")
     validate_dns_provider(sec.get("dns_provider", DEFAULT_DNS_PROVIDER))
     if sec.get("cdn_host"):
@@ -292,7 +313,7 @@ WG_SERVER_IP = "10.8.0.1"
 
 def _new_login() -> dict:
     return {"uuid": str(uuid.uuid4()), "hy2_password": secrets.token_urlsafe(24),
-            "tuic_password": secrets.token_urlsafe(24),
+            "tuic_password": secrets.token_urlsafe(24), "anytls_password": secrets.token_urlsafe(24),
             "ss2022_key": base64.b64encode(secrets.token_bytes(32)).decode("ascii")}  # = sing-box rand --base64 32
 
 
@@ -350,6 +371,9 @@ def ensure_device_logins(sec: dict) -> list[str]:
     for login in logins.values():   # devices from before pre-shared keys get one now
         if not login.get("wg_psk"):
             login["wg_psk"] = _wg_psk()
+        for lg in (login, login.get("traffic") or {}):   # and from before the AnyTLS route
+            if not lg.get("anytls_password"):
+                lg["anytls_password"] = secrets.token_urlsafe(24)
     sec["device_logins"] = logins
     return added
 
@@ -358,7 +382,8 @@ def ensure_device_logins(sec: dict) -> list[str]:
 # WireGuard peers and portal tokens come from device_logins, rotating only the shared keys
 # would leave every device's old credentials working.
 _DEVICE_ROTATION = {"uuid": ("uuid",), "hysteria2": ("hy2_password",), "tuic": ("tuic_password",),
-                    "shadowsocks": ("ss2022_key",), "wireguard": ("wg",), "tokens": ("sub_token",)}
+                    "anytls": ("anytls_password",), "shadowsocks": ("ss2022_key",), "wireguard": ("wg",),
+                    "tokens": ("sub_token",)}
 
 
 def rotate_device_logins(sec: dict, group: str) -> None:
@@ -398,12 +423,14 @@ def device_params(sec: dict, name: str) -> dict:
         raise SystemExit(f"No device '{name}'")
     lg, tr, psk = logins[name], logins[name]["traffic"], sec["ss2022_password"]
     return {"device": name, "uuid": lg["uuid"], "hy2_password": lg["hy2_password"],
-            "tuic_password": lg["tuic_password"], "ss2022_password": f"{psk}:{lg['ss2022_key']}",
+            "tuic_password": lg["tuic_password"], "anytls_password": lg.get("anytls_password", ""),
+            "ss2022_password": f"{psk}:{lg['ss2022_key']}",
             "wg_client_private_key": lg["wg_private_key"], "wg_client_ip": f"{lg['wg_ip']}/24",
             "wg_preshared_key": lg.get("wg_psk", ""),
             "sub_token": lg["sub_token"],
             "traffic_login": {"uuid": tr["uuid"], "hy2_password": tr["hy2_password"],
-                              "tuic_password": tr["tuic_password"], "ss2022_password": f"{psk}:{tr['ss2022_key']}"}}
+                              "tuic_password": tr["tuic_password"], "anytls_password": tr.get("anytls_password", ""),
+                              "ss2022_password": f"{psk}:{tr['ss2022_key']}"}}
 
 
 def device_endpoints(sec: dict, name: str) -> dict:
@@ -572,6 +599,7 @@ def client_params(sec: dict, device: str = "") -> dict:
     # F6: the backup route reaches clients only while it is on (empty = no such profile).
     p["cdn_host"] = sec.get("cdn_host", "") if cdn_active(sec) else ""
     p["cdn_path"] = sec.get("cdn_path", "") if cdn_active(sec) else ""
+    p["anytls_host"] = anytls_host(sec)   # the post-quantum TCP route (empty = none)
     if sec.get("device_logins"):
         name = device or default_device(sec)
         p.update(device_params(sec, name))
@@ -736,6 +764,11 @@ def new_cdn_path() -> str:
     return "/" + secrets.token_urlsafe(18)
 
 
+def new_anytls_label() -> str:
+    """The random first label of the post-quantum TCP route's name (64 bits, DNS-safe)."""
+    return secrets.token_hex(8)
+
+
 # B3: rotation is explicit and per group; everything else is reused on every deploy.
 ROTATION_GROUPS = {
     "uuid": lambda: {"uuid": str(uuid.uuid4())},  # shared by VLESS and TUIC
@@ -743,10 +776,12 @@ ROTATION_GROUPS = {
     "hysteria2": lambda: {"hy2_password": secrets.token_urlsafe(24),
                           "salamander_password": secrets.token_urlsafe(24)},
     "tuic": lambda: {"tuic_password": secrets.token_urlsafe(24)},
+    "anytls": lambda: {"anytls_password": secrets.token_urlsafe(24)},
     "shadowsocks": _gen_shadowsocks,
     "wireguard": _gen_wireguard,
     "tokens": lambda: {"sub_token": "ft_sec_" + secrets.token_hex(16), "doh_token": "doh_" + secrets.token_hex(12),
-                       "wstunnel_path_prefix": secrets.token_urlsafe(18), "cdn_path": new_cdn_path()},
+                       "wstunnel_path_prefix": secrets.token_urlsafe(18), "cdn_path": new_cdn_path(),
+                       "anytls_label": new_anytls_label()},
 }
 SETTING_KEYS = ("domain", "server_ipv4", "reality_sni", "nextdns_id")
 
@@ -803,6 +838,16 @@ def upgrade_secrets(sec: dict) -> bool:
         changed = True
     if not re.fullmatch(_CDN_PATH_RE, str(sec.get("cdn_path") or "")):
         sec["cdn_path"] = new_cdn_path()  # F6: ready before the backup route is first switched on
+        changed = True
+    if not re.fullmatch(_ANYTLS_LABEL_RE, str(sec.get("anytls_label") or "")):
+        sec["anytls_label"] = new_anytls_label()  # the post-quantum TCP route
+        changed = True
+    if not sec.get("anytls_password"):
+        sec["anytls_password"] = secrets.token_urlsafe(24)
+        changed = True
+    if any(not lg.get("anytls_password") or not (lg.get("traffic") or {}).get("anytls_password")
+           for lg in (sec.get("device_logins") or {}).values()):
+        ensure_device_logins(sec)  # every device (and its -traffic twin) gets an AnyTLS password
         changed = True
     if not sec.get("dns_vip"):
         sec["dns_vip"] = DEFAULT_DNS_VIP  # F1
@@ -909,7 +954,8 @@ def adguard_settings(sec: dict) -> dict:
 def render_nginx(sec: dict) -> str | None:
     """F3: nginx `stream` owns TCP 443 and routes on the TLS SNI without decrypting anything:
     the DNS name and its sub-names go to AdGuard (DoH on 443), the main name to the backup
-    route's inbound (F6), everything else to VLESS-Reality."""
+    route's inbound (F6), the AnyTLS name to the post-quantum TCP route, everything else to
+    VLESS-Reality."""
     if not nginx_wanted(sec):
         return None
     routes = []
@@ -922,6 +968,10 @@ def render_nginx(sec: dict) -> str | None:
         # 443 (Reality shows its own server name). An exact name: sub-names still go to Reality.
         main = validate_main_domain(sec["domain"], sec.get("dns_provider", DEFAULT_DNS_PROVIDER))
         routes.append(f"        {main} 127.0.0.1:{CDN_PORT};")
+    if anytls_active(sec):
+        # An exact name, so it wins over any `.name` entry; every other sub-name still goes to Reality.
+        validate_main_domain(sec["domain"], sec.get("dns_provider", DEFAULT_DNS_PROVIDER))
+        routes.append(f"        {anytls_host(sec)} 127.0.0.1:{ANYTLS_PORT};")
     route_lines = "\n".join(routes)
     return f"""# Rendered by fortress-vault.py (F3 DoH on TCP 443, F6 backup route). No secrets in this file.
 load_module {NGINX_STREAM_MODULE};
@@ -1224,6 +1274,21 @@ def render_configs(sec: dict) -> None:
                     "certificate_path": f"{tls_dir}/fullchain.pem", "key_path": f"{tls_dir}/privkey.pem"},
             "transport": {"type": "ws", "path": sec["cdn_path"]},
         })
+    if anytls_active(sec):
+        # The post-quantum route over TCP, behind the SNI router. TLS 1.3 only, and only the
+        # hybrid X25519MLKEM768 key exchange: a client that cannot do it is refused instead of
+        # being let in with classical X25519 (no silent downgrade). The main certificate covers
+        # the name through its wildcard.
+        tls_dir = (RAM_DIR / "tls").as_posix()
+        anytls_users = ([{"name": n, "password": lg["anytls_password"]} for n, lg in users]
+                        or [{"name": "fortress", "password": sec["anytls_password"]}])
+        sb_cfg["inbounds"].append({
+            "type": "anytls", "tag": ANYTLS_INBOUND_TAG, "listen": "127.0.0.1", "listen_port": ANYTLS_PORT,
+            "users": anytls_users,
+            "tls": {"enabled": True, "server_name": anytls_host(sec), "min_version": "1.3",
+                    "curve_preferences": ["X25519MLKEM768"],
+                    "certificate_path": f"{tls_dir}/fullchain.pem", "key_path": f"{tls_dir}/privkey.pem"},
+        })
     if nginx_wanted(sec):
         # F3/F6: nginx owns TCP 443 and hands every other SNI to Reality here.
         vless = next(i for i in sb_cfg["inbounds"] if i.get("tag") == "vless-reality-in")
@@ -1445,6 +1510,8 @@ def _feature_settings(args: argparse.Namespace) -> dict:
         out["dns_resolver"] = validate_dns_resolver(args.dns_resolver)
     if getattr(args, "ipv6", ""):
         out["ipv6"] = validate_ipv6_mode(args.ipv6)
+    if getattr(args, "pq_tcp", ""):  # the post-quantum TCP route (AnyTLS); adds or removes one member
+        out["pq_tcp"] = parse_bool(args.pq_tcp, "pq_tcp")
     if getattr(args, "cdn_host", ""):  # F6; "off" switches the backup route off again
         out["cdn_host"] = "" if args.cdn_host == "off" else validate_cdn_host(args.cdn_host, {"domain": args.domain})
     validate_feature_settings(out)
@@ -1676,8 +1743,9 @@ def cmd_features(args: argparse.Namespace) -> None:
     print(f"doh_on_443={int(doh_on_443_active(sec))}")
     print(f"dns_domain={sec.get('dns_domain', '') if public else ''}")
     print(f"dns_recursive={int(validate_dns_resolver(sec.get('dns_resolver', 'spread')) == 'recursive')}")
+    print(f"anytls={int(anytls_active(sec))}")   # the post-quantum TCP route
     print(f"cdn={int(cdn_active(sec))}")         # F6 backup route
-    print(f"nginx={int(nginx_wanted(sec))}")     # the SNI router owns TCP 443 (F3 and/or F6)
+    print(f"nginx={int(nginx_wanted(sec))}")     # the SNI router owns TCP 443 (F3, F6 and/or AnyTLS)
     print(f"ipv6={int(ipv6_active(sec))}")       # IPv6 through the tunnels (forwarding, NAT for WireGuard)
 
 
@@ -1798,6 +1866,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help="auto (default): IPv6 through the tunnels when this server has an IPv6 address; off")
         p.add_argument("--acme-email", dest="acme_email", default="",
                        help="Let's Encrypt contact (P14); empty keeps the stored one, 'none' registers without one")
+        p.add_argument("--pq-tcp", dest="pq_tcp", default="", choices=["", "true", "false"],
+                       help="The post-quantum route over TCP 443 (AnyTLS; default true); empty keeps the stored value")
         p.add_argument("--cdn-host", dest="cdn_host", default="",
                        help="F6 backup route: the CDN name clients dial (e.g. a CloudFront distribution's "
                             "<id>.cloudfront.net); empty keeps the stored one, 'off' disables")

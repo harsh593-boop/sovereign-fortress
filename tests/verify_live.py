@@ -350,6 +350,12 @@ def verify_server(p: dict, admin_lockout: bool = False) -> list[str]:
     else:
         print("  [SKIP] Backup route through the CDN relay: no cdn_host on this server (F6 off)")
 
+    # 3c. The post-quantum TCP route (AnyTLS on 443)
+    if p.get("anytls_host"):
+        failures += verify_anytls(p)
+    else:
+        print("  [SKIP] Post-quantum route over TCP (AnyTLS): no anytls_host on this server (pq_tcp off)")
+
     # 4. TCP reachability of VPN listeners
     listeners = [(443, "VLESS-Reality / SNI router"), (8443, "HTTPS-Portal"), (8080, "WSTunnel"), (10443, "SS2022")]
     if p.get("dns_domain") and p.get("admin_access", "public") == "public":
@@ -382,20 +388,23 @@ def mlkem768_encapsulation_key() -> bytes:
     return bytes(packed) + os.urandom(32)
 
 
-def tls13_client_hello(sni: str) -> bytes:
+def tls13_client_hello(sni: str, post_quantum: bool = True) -> bytes:
     """A TLS 1.3 ClientHello that offers X25519MLKEM768 (with a key share) and X25519 (without):
-    a post-quantum server answers at once; a classical one asks again for X25519."""
+    a post-quantum server answers at once; a classical one asks again for X25519.
+    post_quantum=False offers X25519 alone (with its key share), as a classical client does."""
     def ext(kind: int, body: bytes) -> bytes:
         return struct.pack("!HH", kind, len(body)) + body
     name = sni.encode()
-    share = mlkem768_encapsulation_key() + os.urandom(32)
+    group = 0x11EC if post_quantum else 0x001D
+    share = mlkem768_encapsulation_key() + os.urandom(32) if post_quantum else os.urandom(32)
+    groups = struct.pack("!HHH", 4, 0x11EC, 0x001D) if post_quantum else struct.pack("!HH", 2, 0x001D)
     exts = b"".join((
         ext(0x0000, struct.pack("!HBH", len(name) + 3, 0, len(name)) + name),
-        ext(0x000A, struct.pack("!HHH", 4, 0x11EC, 0x001D)),
+        ext(0x000A, groups),
         ext(0x000D, struct.pack("!H9H", 18, 0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601, 0x0807)),
         ext(0x002B, b"\x02\x03\x04"),
         ext(0x002D, b"\x01\x01"),
-        ext(0x0033, struct.pack("!HHH", len(share) + 4, 0x11EC, len(share)) + share),
+        ext(0x0033, struct.pack("!HHH", len(share) + 4, group, len(share)) + share),
     ))
     body = (b"\x03\x03" + os.urandom(32) + b"\x20" + os.urandom(32) + struct.pack("!H3H", 6, 0x1301, 0x1302, 0x1303)
             + b"\x01\x00" + struct.pack("!H", len(exts)) + exts)
@@ -427,9 +436,9 @@ def parse_server_hello(data: bytes) -> str:
     return "no key share"
 
 
-def tls13_group(ip: str, port: int, sni: str, timeout: float = 8.0) -> str:
+def tls13_group(ip: str, port: int, sni: str, timeout: float = 8.0, post_quantum: bool = True) -> str:
     with socket.create_connection((ip, port), timeout=timeout) as s:
-        s.sendall(tls13_client_hello(sni))
+        s.sendall(tls13_client_hello(sni, post_quantum))
         data, deadline = b"", time.time() + timeout
         while len(data) < 5 or len(data) < 5 + struct.unpack("!H", data[3:5])[0]:
             if time.time() > deadline:
@@ -491,6 +500,45 @@ def verify_post_quantum(p: dict) -> list[str]:
     except (OSError, ssl.SSLError) as e:
         print(f"  [FAIL] portal session-ticket check: {e}")
         failures.append("portal session-ticket check")
+    return failures
+
+
+def verify_anytls(p: dict) -> list[str]:
+    """The post-quantum TCP route: TLS 1.3 on 443 under the random AnyTLS name agrees on
+    X25519MLKEM768, refuses a client that offers only classical X25519, and carries traffic to
+    the server's own exit (also with the -traffic login); a wrong password gets nothing."""
+    failures: list[str] = []
+    ip, host = p["server_ipv4"], p["anytls_host"]
+    print("\n  --- Post-quantum route over TCP (AnyTLS on 443) ---")
+
+    def check(label: str, ok: bool, detail: str) -> None:
+        print(f"  [{'PASS' if ok else 'FAIL'}] {label}: {detail}")
+        if not ok:
+            failures.append(f"AnyTLS: {label}")
+
+    for pq, label, want in ((True, "a post-quantum client agrees on X25519MLKEM768", ("X25519MLKEM768",)),
+                            (False, "a classical-only client (X25519) is refused", ("alert", "no answer"))):
+        try:
+            got = tls13_group(ip, 443, host, post_quantum=pq)
+        except OSError as e:
+            got = "no answer" if not pq else f"error: {e}"
+        check(label, got in want, got)
+    sb = find_singbox()
+    if not sb:
+        print("  [SKIP] the AnyTLS route alone: no sing-box binary found")
+        return failures
+    import live_singbox_probe as lsp
+
+    st, exit_ip = lsp.anytls(sb, p)
+    check("the AnyTLS route alone exits at the server", st == 200 and exit_ip == ip,
+          f"HTTP {st}, exit " + ("= server" if exit_ip == ip else (exit_ip or "unknown")))
+    if (p.get("traffic_login") or {}).get("anytls_password"):
+        st, exit_ip = lsp.anytls(sb, {**p, **p["traffic_login"]})
+        check("the -traffic login works on the AnyTLS route too", st == 200 and exit_ip == ip, f"HTTP {st}")
+    st, _ = lsp.anytls(sb, p, classical=True)
+    check("sing-box offering only X25519 gets nothing", st == 0, f"HTTP {st}")
+    st, _ = lsp.anytls(sb, {**p, "anytls_password": os.urandom(16).hex()})
+    check("a wrong password gets nothing", st == 0, f"HTTP {st}")
     return failures
 
 

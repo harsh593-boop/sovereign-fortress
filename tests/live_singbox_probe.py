@@ -14,6 +14,8 @@ tests/verify_live.py (F3 gate):
          the resolver itself for its "-traffic" login (P8, F4 tunnel variant)
   cdn    the F6 backup route alone (VMess over WebSocket through the CDN relay), with the very
          outbound the portal hands out; returns the HTTP status and the exit address
+  anytls the post-quantum TCP route alone (AnyTLS on 443), the same way; and with a client that
+         offers only classical X25519, which the server must refuse
 """
 from __future__ import annotations
 
@@ -135,9 +137,7 @@ def plain_dns_through(singbox: str, p: dict, uuid: str, resolver: str = "1.1.1.1
                     name, extra_outbounds=[vl])
 
 
-def cdn(singbox: str, p: dict, url: str = "https://cloudflare.com/cdn-cgi/trace") -> tuple[int, str]:
-    """F6: (HTTP status, exit IPv4) of `url` fetched through the backup route alone. The outbound
-    comes from the portal's own cdn_outbound, so this tests exactly what clients get."""
+def _portal():
     import importlib.util
     import pathlib
 
@@ -145,9 +145,29 @@ def cdn(singbox: str, p: dict, url: str = "https://cloudflare.com/cdn-cgi/trace"
         "fortress_portal_probe", pathlib.Path(__file__).resolve().parent.parent / "server" / "fortress-portal.py")
     portal = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(portal)
-    status, body = _fetch_body_through(singbox, portal.cdn_outbound(p), url)
+    return portal
+
+
+def _status_and_exit_ip(singbox: str, outbound: dict, url: str) -> tuple[int, str]:
+    status, body = _fetch_body_through(singbox, outbound, url)
     ip = next((ln[3:] for ln in body.decode("utf-8", "replace").splitlines() if ln.startswith("ip=")), "")
     return status, ip
+
+
+def cdn(singbox: str, p: dict, url: str = "https://cloudflare.com/cdn-cgi/trace") -> tuple[int, str]:
+    """F6: (HTTP status, exit IPv4) of `url` fetched through the backup route alone. The outbound
+    comes from the portal's own cdn_outbound, so this tests exactly what clients get."""
+    return _status_and_exit_ip(singbox, _portal().cdn_outbound(p), url)
+
+
+def anytls(singbox: str, p: dict, url: str = "https://cloudflare.com/cdn-cgi/trace", classical: bool = False) -> tuple[int, str]:
+    """(HTTP status, exit IPv4) of `url` through the post-quantum TCP route (AnyTLS on 443) alone,
+    with the very outbound the portal hands out. classical=True offers only X25519, which the
+    server must refuse."""
+    out = _portal().anytls_outbound(p)
+    if classical:
+        out = {**out, "tls": {**out["tls"], "curve_preferences": ["X25519"]}}
+    return _status_and_exit_ip(singbox, out, url)
 
 
 def _fetch_through(singbox: str, outbound: dict, url: str) -> int:

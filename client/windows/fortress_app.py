@@ -33,35 +33,41 @@ TEST_URL = "https://www.gstatic.com/generate_204"
 TRACE_URL = "https://cloudflare.com/cdn-cgi/trace"
 
 MODES = (("full", "Full"), ("traffic", "Traffic"), ("dns-only", "DNS only"), ("off", "Off"))
-PROTOCOLS = ("vless-reality", "hy2-std", "tuic-v5", "ss2022", "hy2-sal", "cdn-vmess")
-# WireGuard is picked by hand; its profile has only the chosen one ("wg-tcp" runs wstunnel).
+PROTOCOLS = ("vless-reality", "hy2-std", "tuic-v5", "ss2022", "hy2-sal", "anytls", "cdn-vmess")
+# WireGuard is picked by hand (or by quantum-safe as its last resort); its profile has only the
+# chosen one ("wg-tcp" runs wstunnel).
 WIREGUARD = ("wg", "wg-tcp")
 CHOICES = ("auto", "stealth", "quantum-safe", *PROTOCOLS, *WIREGUARD)
 GROUPS = ("auto", "stealth", "quantum-safe")   # pickers whose member changes by itself
+# Groups inside those groups: "pq-fastest" is the fastest post-quantum protocol that works.
+INNER_GROUPS = ("pq-fastest",)
 LABELS = {
-    "auto": "Automatic (fastest that works)",
+    "auto": "Automatic (post-quantum first)",
     "stealth": "Stealth (VLESS-Reality, then the backup route)",
-    "quantum-safe": "Quantum-safe (Hysteria 2, TUIC, Salamander)",
+    "quantum-safe": "Quantum-safe (only post-quantum routes)",
     "vless-reality": "VLESS-Reality only",   # not "Stealth": that one adds the backup route
 
     "hy2-std": "Hysteria 2",
     "tuic-v5": "TUIC v5",
     "ss2022": "Shadowsocks-2022",
     "hy2-sal": "Hysteria 2 Salamander",
+    "anytls": "AnyTLS (TCP 443, post-quantum)",
     "cdn-vmess": "Backup route (through the CDN)",
     "wg": "WireGuard (UDP)",
     "wg-tcp": "WireGuard over TCP (wstunnel)",
 }
 # What each choice is for; the same texts as the portal page (a test keeps them equal).
 HELP = {
-    "auto": ("The fastest one that works right now, checked every minute. Best for everyday use. Uses only "
-             "protocols with forward secrecy, so never Shadowsocks-2022."),
+    "auto": ("Post-quantum first: the fastest of Hysteria 2, TUIC, Salamander (UDP) and AnyTLS (TCP 443) that works "
+             "on this network, checked every minute. Only when none of them gets through: VLESS-Reality, then the "
+             "backup route. Best for everyday use. Never Shadowsocks-2022 (no forward secrecy)."),
     "stealth": ("Only the two that look like an ordinary HTTPS website: VLESS-Reality, and the backup route "
                 "when the server's address is blocked. For networks that watch or block VPNs (campus, work, "
                 "censored countries). It never falls back to the others, so if both are blocked, pick Automatic."),
-    "quantum-safe": ("The fastest of Hysteria 2, TUIC and Hysteria 2 Salamander: the ones whose encryption is safe "
-                     "against future quantum computers and uses new keys for every connection. All three use UDP, so "
-                     "on a network that blocks UDP pick Automatic or WireGuard over TCP."),
+    "quantum-safe": ("Only routes that are safe against future quantum computers: the fastest of Hysteria 2, TUIC, "
+                     "Salamander (UDP) and AnyTLS (TCP 443) that works on this network, so it also works where UDP is "
+                     "blocked; WireGuard (post-quantum through its pre-shared key) only when none of them gets through. "
+                     "Never falls back to anything that is not post-quantum."),
     "vless-reality": ("TCP 443. Looks like a visit to a real, well-known website, so it is the hardest to spot. "
                       "Fast. The first choice on filtered networks."),
     "hy2-std": ("UDP 8443 (QUIC). The fastest on slow, lossy or far-away connections such as mobile data or weak "
@@ -72,6 +78,9 @@ HELP = {
                "never by Automatic: one fixed key, so no forward secrecy."),
     "hy2-sal": ("UDP 9444. Hysteria 2 with scrambled packets, for networks that recognise and block QUIC but let "
                 "other UDP through."),
+    "anytls": ("TCP 443. An ordinary TLS 1.3 connection to your server's own name, post-quantum (the server "
+               "accepts nothing else), for networks that block UDP. Easier to spot than VLESS-Reality, which "
+               "borrows another website's name."),
     "cdn-vmess": ("TCP 443 through Amazon CloudFront. You connect to Amazon, not to your server, so it still works "
                   "when the server's address is blocked. The slowest, and the free plan has a monthly allowance "
                   "(1 million requests, 100 GB); going over can make it slower, never costs money."),
@@ -87,7 +96,8 @@ PROTECTION = {
     "hy2-std": "Post-quantum + forward secrecy",
     "tuic-v5": "Post-quantum + forward secrecy",
     "hy2-sal": "Post-quantum + forward secrecy",
-    "wg": "Post-quantum (pre-shared key) + forward secrecy",
+    "anytls": "Post-quantum + forward secrecy",
+    "wg":"Post-quantum (pre-shared key) + forward secrecy",
     "wg-tcp": "Post-quantum (pre-shared key) + forward secrecy",
     "vless-reality": "Forward secrecy, not post-quantum",
     "cdn-vmess": "Forward secrecy + post-quantum to Amazon; inside, one fixed key",
@@ -136,9 +146,13 @@ def in_use(status: dict, secret: str) -> str:
     """The protocol carrying traffic now: the picker's member, and inside a group its member."""
     proxy = api_get(status, secret, "/proxies/proxy", 3) or {}
     now = str(proxy.get("now") or "")
-    if now in GROUPS:
+    for _ in range(3):   # a group, a group inside it ("pq-fastest"), then the protocol
+        if now not in GROUPS and now not in INNER_GROUPS:
+            break
         inner = str((api_get(status, secret, f"/proxies/{now}", 3) or {}).get("now") or "")
-        return inner or now
+        if not inner:
+            break
+        now = inner
     return now
 
 
@@ -339,6 +353,8 @@ def main() -> None:
                 names = [p for p in PROTOCOLS if p != "cdn-vmess" or st.get("backup_route")]
                 if st.get("protocol") in WIREGUARD:   # only the chosen WireGuard is in the profile
                     names.append(str(st["protocol"]))
+                elif st.get("protocol") == "quantum-safe":   # its last resort
+                    names.append("wg")
                 for name in names:
                     ms = delay_ms(st, secret, name)
                     lines.append(f"  {LABELS[name].removesuffix(' only')}: {f'{ms} ms' if ms else 'no answer'}")

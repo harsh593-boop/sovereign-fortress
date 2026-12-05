@@ -15,7 +15,7 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 VAULT=/opt/fortress/server/fortress-vault.py
 RAM_DIR=/mnt/fortress-ram
 SERVICES=(adguardhome sing-box fortress-wg wstunnel fortress-portal fortress-nginx)
-ROTATE_GROUPS="all uuid reality hysteria2 tuic shadowsocks wireguard tokens"
+ROTATE_GROUPS="all uuid reality hysteria2 tuic anytls shadowsocks wireguard tokens"
 
 usage() {
   cat >&2 <<EOF

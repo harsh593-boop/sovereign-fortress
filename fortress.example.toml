@@ -136,6 +136,15 @@ dnscrypt_enabled = false
 # deploy.sh reads FORTRESS_CDN_HOST ("off" switches it off). Re-sync every client afterwards.
 cdn_host = ""
 
+# ---- Post-quantum route over TCP, for networks that block UDP --------------------------
+# Hysteria 2, TUIC and Salamander are post-quantum but use UDP. AnyTLS adds a post-quantum route
+# on TCP 443: an ordinary TLS 1.3 connection to a random name under the main one (covered by
+# the main certificate's wildcard, so it never appears in public certificate logs), through the
+# SNI router. The server accepts only the post-quantum X25519MLKEM768 key exchange on it. The
+# "auto" and "quantum-safe" choices use it when UDP does not get through. No new cloud-firewall
+# rule (TCP 443). deploy.sh reads FORTRESS_PQ_TCP. Re-sync every client after changing it.
+pq_tcp = true
+
 # Devices that get their own ClientID. The public resolver answers only these (and the VPN).
 # Names: 1-20 of a-z, 0-9 and "-". deploy.sh adds names that are missing (FORTRESS_DEVICES,
 # comma-separated) and never removes one; remove with `sudo fortressctl device remove <name>`.
@@ -155,15 +164,16 @@ device = "pc"
 # Which protocol the VPN uses (the profiles' "proxy" group). Read by `fortress_sync.py stage`
 # and `sync`; `fortress.ps1 protocol <name>` (or the Fortress window) changes it until the next
 # install. Phones pick in the sing-box app, or add &protocol=<name> to the portal link.
-#   "auto"     (default) the fastest protocol that works, checked every minute (never ss2022:
-#              it has no forward secrecy, so it is picked by hand only)
+#   "auto"     (default) post-quantum first: the fastest of hy2-std, tuic-v5, hy2-sal (UDP) and
+#              anytls (TCP 443) that works, checked every minute; only when none gets through,
+#              VLESS-Reality, then cdn-vmess. Never ss2022 (no forward secrecy; by hand only).
 #   "stealth"  only the two that look like an ordinary HTTPS website: VLESS-Reality while it
 #              works, then cdn-vmess (the backup route, when cdn_host is set). Never the others,
 #              so on a network that blocks both there is no connection; use "auto" there.
-#   "quantum-safe"  the fastest of hy2-std, tuic-v5 and hy2-sal: post-quantum key exchange and
-#              forward secrecy on every connection. All UDP, so it fails where UDP is blocked.
-#   or one protocol only: "vless-reality", "hy2-std", "tuic-v5", "ss2022", "hy2-sal", or
-#   "cdn-vmess" (the backup route; only while the server has cdn_host set). A single protocol
+#   "quantum-safe"  only post-quantum routes: the fastest of hy2-std, tuic-v5, hy2-sal and
+#              anytls (so it also works where UDP is blocked), WireGuard as the last resort.
+#   or one protocol only: "vless-reality", "hy2-std", "tuic-v5", "ss2022", "hy2-sal", "anytls",
+#   or "cdn-vmess" (the backup route; only while the server has cdn_host set). A single protocol
 #   that gets blocked stays blocked, so "auto" or "stealth" is the safer choice.
 #   What each one is for: README, "Which protocol?" (also on the portal page and in the window).
 protocol = "auto"

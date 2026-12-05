@@ -5,7 +5,8 @@
 # Issue or renew the Let's Encrypt certificates for the DuckDNS names via DNS-01 with lego,
 # directly into /mnt/fortress-ram (private keys never touch the root disk).
 #
-#   main name (VPN, portal, Hysteria 2/TUIC TLS, wstunnel)  -> tls/fullchain.pem, tls/privkey.pem
+#   main name + wildcard (VPN, portal, Hysteria 2/TUIC TLS,
+#   wstunnel, the AnyTLS name under it)                     -> tls/fullchain.pem, tls/privkey.pem
 #   DNS name, apex + wildcard (F3 AdGuard; the wildcard
 #   covers DoT/DoQ ClientIDs in the SNI)                    -> tls/dns/fullchain.pem, privkey.pem
 #
@@ -176,16 +177,33 @@ if [[ -n "$SERVER_IPV4" && "$PROVIDER" == duckdns ]]; then
   duckdns_update "$SUBS"
 fi
 
+lacks_names() {  # lacks_names <certificate file> <name>...: true if it misses one of the names
+  local crt="$1" sans n; shift
+  [[ -f "$crt" ]] || return 1   # no certificate yet: lego orders one anyway
+  sans="$(openssl x509 -in "$crt" -noout -ext subjectAltName 2>/dev/null | tr -d ' \n' || true)"
+  sans=",${sans#*Name:},"
+  for n in "$@"; do
+    [[ "$sans" == *",DNS:${n},"* ]] || return 0
+  done
+  return 1
+}
+
 order() {  # order <cert name> <tls subdir or ""> <domain>...
   local name="$1" sub="$2"; shift 2
   local dest="${TLS_DIR}${sub:+/${sub}}"
   local args=(run --accept-tos --server "$ACME_SERVER" --path "$LEGO_PATH" --dns "$PROVIDER"
               --dns.resolvers 1.1.1.1:53 --renew-days 30)
-  local d
+  local d force="$FORCE"
   for d in "$@"; do args+=(--domains "$d"); done
   (( NO_INSTALL )) || args+=(--deploy-hook "$HOOK")
   [[ -n "$ACME_EMAIL" ]] && args+=(--email "$ACME_EMAIL")
-  (( FORCE )) && args+=(--renew-force)
+  # A certificate that is not due yet but lacks a name now wanted (the main name's wildcard,
+  # added for the post-quantum TCP route) is ordered again at once, not in two months.
+  if (( ! force )) && lacks_names "${LEGO_PATH}/certificates/${name}.crt" "$@"; then
+    echo "  The certificate for ${name} lacks one of: $*; ordering a new one now."
+    force=1
+  fi
+  (( force )) && args+=(--renew-force)
   [[ -t 1 ]] && args+=(--no-random-sleep)  # interactive runs; the timers keep lego's random sleep
 
   echo "[2/3] lego ${ACME_SERVER}: obtain or renew $* (renews when < 30 days left)..."
@@ -200,9 +218,11 @@ order() {  # order <cert name> <tls subdir or ""> <domain>...
   openssl x509 -in "${dest}/fullchain.pem" -noout -subject -enddate
 }
 
-[[ "$ONLY" == dns ]] || order "$DOMAIN" "" "$DOMAIN"
+# The main name with its wildcard: the post-quantum TCP route (AnyTLS) uses a random name under
+# it, which the wildcard covers without ever being listed in Certificate Transparency logs.
 # lego's DuckDNS provider solves one challenge at a time (DuckDNS holds one TXT value per
-# name), so the apex and the wildcard share one order (F3).
+# name), so each apex and its wildcard share one order (F3).
+[[ "$ONLY" == dns ]] || order "$DOMAIN" "" "$DOMAIN" "*.${DOMAIN}"
 if [[ -n "$DNS_DOMAIN" && "$ONLY" != main ]]; then
   order "$DNS_DOMAIN" dns "$DNS_DOMAIN" "*.${DNS_DOMAIN}"
 fi
