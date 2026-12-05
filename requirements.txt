@@ -3,10 +3,12 @@
 # No commercial or corporate use, redistribution or modification without written permission.
 # Client tools (tools/, tests/) on Windows, macOS or Linux: pip install -r requirements.txt
 # Server packages come from apt in server/install-binaries.sh.
-paramiko>=3.2
-cryptography>=42
-keyring>=24
-certifi>=2024.2.2
-qrcode>=7.4
-pyyaml>=6.0
+# Minimums are tested versions with no known vulnerability (checked against osv.dev);
+# certifi 2026.10.18 drops root certificates whose CA keys were compromised.
+paramiko>=5.0.0
+cryptography>=50.0.2
+keyring>=25.7.0
+certifi>=2026.10.18
+qrcode>=8.2
+pyyaml>=6.0.3
 tomli>=2.0; python_version < "3.11"

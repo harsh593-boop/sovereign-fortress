@@ -753,6 +753,11 @@ class CredentialHandlingTests(unittest.TestCase):
         req = (ROOT / "requirements.txt").read_text(encoding="utf-8")
         for pkg in ("paramiko", "keyring", "cryptography", "certifi"):
             self.assertIn(pkg, req)
+        # Minimums without known vulnerabilities; certifi before 2026.10.18 trusts compromised CA keys.
+        floors = dict(re.findall(r"^([A-Za-z0-9_-]+)>=([0-9.]+)", req, re.M))
+        self.assertGreaterEqual(tuple(int(x) for x in floors["certifi"].split(".")), (2026, 10, 18))
+        self.assertGreaterEqual(int(floors["cryptography"].split(".")[0]), 50)
+        self.assertGreaterEqual(int(floors["paramiko"].split(".")[0]), 5)
 
 
 class WindowsClientAclTests(unittest.TestCase):
@@ -4019,10 +4024,11 @@ class DocumentationTests(unittest.TestCase):
 
     def test_security_scans_are_pinned_and_publish_nothing(self) -> None:
         wf = (ROOT / ".github" / "workflows" / "security.yml").read_text(encoding="utf-8")
-        uses = re.findall(r"uses:\s*(\S+)", wf)
-        self.assertTrue(uses)
-        for u in uses:
-            self.assertRegex(u, r"@[0-9a-f]{40}$", f"{u}: pin every action to a commit")
+        for f in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
+            uses = re.findall(r"uses:\s*(\S+)", f.read_text(encoding="utf-8"))
+            self.assertTrue(uses, f.name)
+            for u in uses:
+                self.assertRegex(u, r"@[0-9a-f]{40}$", f"{f.name}: {u}: pin every action to a commit")
         for needle in ("codeql-action/init", "bandit[sarif]==", "ossf/scorecard-action", "publish_results: false",
                        "persist-credentials: false"):
             self.assertIn(needle, wf)
