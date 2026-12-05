@@ -1198,6 +1198,8 @@ class KeyRotationTests(unittest.TestCase):
     def test_pc_refresh_takes_new_keys_and_falls_back(self) -> None:
         """The Windows refresh task: unchanged keys change nothing; new ones restart the running
         mode; keys that fail there put the previous ones back; another server's answer is refused."""
+        if os.name != "nt":
+            self.skipTest("PowerShell on Windows")
         old = {"domain": "example-portal.duckdns.org", "server_ipv4": "203.0.113.10",
                "sub_token": "ft_sec_" + "a" * 64, "portal_port": 8443,
                "uuid": "11111111-1111-4111-8111-111111111111", "wg_client_private_key": "A" * 43 + "=",
