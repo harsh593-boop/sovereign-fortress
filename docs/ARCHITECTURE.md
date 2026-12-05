@@ -39,7 +39,7 @@ flowchart LR
     subgraph client["Client device"]
         apps["Applications"] --> tun["sing-box TUN<br/>(captures all IPv4/IPv6 and DNS)"]
     end
-    tun -- "VLESS-Reality · Hysteria 2 · TUIC · SS-2022 · Salamander" --> edge
+    tun -- "Hysteria 2 · TUIC · Salamander · AnyTLS · VLESS-Reality · SS-2022 · WireGuard" --> edge
     tun -. "VMess over WebSocket + TLS" .-> cf["CDN edge<br/>(CloudFront)"] -.-> edge
     subgraph server["Server (single VM)"]
         edge["Host firewall<br/>(own chains, default DROP)"] --> nginx["nginx stream<br/>SNI router :443"]
@@ -57,12 +57,12 @@ flowchart LR
 
 | Component | Role | Implementation |
 | --- | --- | --- |
-| Tunnel core | All VPN protocols, client and server | sing-box (pinned version, SHA-256 verified) |
+| Tunnel core | All VPN protocols, client and server | sing-box (pinned version, SHA-256 and SHA-512 verified; signed build provenance checked before pinning) |
 | TLS front door | Shares TCP 443 between Reality, DNS over HTTPS and the backup route without terminating TLS | nginx `stream` with `ssl_preread` |
 | DNS | Filtering, caching, DNSSEC validation, encrypted upstreams, per-device access | AdGuard Home; optional Unbound for full recursion |
 | Alternative VPN | Standard WireGuard app support, optionally over a WebSocket | WireGuard, wstunnel |
 | Provisioning | Profiles, QR codes, DNS addresses per device | Python portal (TLS, decoy page, token-gated) |
-| Secrets | Generation, encryption at rest, rendering into RAM | `fortress-vault.py` (AES-256-GCM, PBKDF2-HMAC-SHA256, 600 000 iterations) |
+| Secrets | Generation, encryption at rest, rendering into RAM, scheduled rotation | `fortress-vault.py` (AES-256-GCM, key from Argon2id: 64 MiB, 3 passes, 4 lanes) |
 | Certificates | Trusted certificates without an HTTP listener | lego, ACME DNS-01 (DuckDNS or any lego provider) |
 | Operations | Status, unlock, device management, rotation, renewal | `fortressctl`, systemd units and timers |
 | Windows client | Modes, kill switch, start-up, protocol choice, exact restore | `fortress.ps1`, a WinSW service, SYSTEM scheduled tasks, a Tk window |
@@ -76,9 +76,10 @@ Each service runs under its own system account in a hardened systemd unit and ca
 
 ### 3.2 Secrets lifecycle
 - **Generation.** `deploy.sh` creates every key on the first run: the Reality key pair, per-device UUIDs and passwords, the Shadowsocks server and user keys, the WireGuard keys, portal tokens and DNS client IDs. Later runs **reuse every key**, so clients never need to be reprovisioned after an upgrade. A run that would change a setting clients depend on (address, domain, Reality target) requires an explicit `FORTRESS_APPLY_SETTINGS=1`.
-- **At rest.** The only persistent secret material is `/var/lib/fortress/vault.enc`. It is encrypted with AES-256-GCM, using a key derived from the operator's passphrase with PBKDF2-HMAC-SHA256 (600 000 iterations) and a header bound as associated data. The passphrase is passed on standard input only, never as an argument or environment variable visible to other users.
+- **At rest.** The only persistent secret material is `/var/lib/fortress/vault.enc`. It is encrypted with AES-256-GCM, using a key derived from the operator's passphrase with Argon2id (64 MiB, 3 passes, 4 lanes; RFC 9106's second recommended setting), and a header bound as associated data that stores those parameters. Absurd parameters are refused before any work; a vault sealed earlier with PBKDF2 still opens and is re-sealed with Argon2id at the next deploy. The passphrase is passed on standard input only, never as an argument or environment variable visible to other users.
 - **In use.** On unlock, the vault is decrypted into a 64 MB `tmpfs` at `/mnt/fortress-ram` (mode 0750), and every service configuration is rendered there. Disk swap and core dumps are disabled; compressed RAM swap (zram) replaces swap; the journal is volatile and capped. This keeps secrets from reaching the disk indirectly.
 - **After a reboot.** RAM is empty, so the services stay stopped until the vault is unlocked. The default is a manual unlock; `tpm` (sealed to the VM's TPM2) and `keyfile` modes allow unattended starts at a stated loss of protection.
+- **Scheduled rotation (optional).** With `key_rotation_days` (30–365; off by default) a daily timer gives every device new UUIDs (VLESS, TUIC, the backup route's VMess) and a new WireGuard key pair, pre-shared key and address once the period has passed. The previous credentials stay valid for a 14-day grace period, so devices can fetch the new ones before the old ones stop working. The timer runs only while the vault is unlocked and re-seals it with the key held in RAM; it never needs the passphrase.
 - **Operator changes.** Changes made in the AdGuard dashboard (lists, rules, blocked services) are captured into the vault within seconds by a path unit, and re-applied on every deploy and unlock. Security-relevant AdGuard settings (listeners, authentication, certificates, allowed clients, upstreams, rate limits) always come from Fortress, never from the dashboard.
 
 ### 3.3 Network ingress
@@ -106,7 +107,7 @@ The host firewall lives in its own chains (`FORTRESS-IN`, `FORTRESS-FWD`, `FORTR
 | --- | --- | --- | --- |
 | VLESS + XTLS-Vision + Reality | TCP 443 | Per-device UUID; Reality key and short ID | Primary censorship-resistant transport: the handshake is a genuine TLS 1.3 handshake with a borrowed, popular website, so passive observers see a visit to that site. Active probers without the key are proxied to the real site and see it. No certificate of the server's own is presented. |
 | Hysteria 2 | UDP 8443 | Per-device password; Let's Encrypt certificate | QUIC with BBR: the best throughput on lossy, high-latency or mobile links. Unauthenticated probes receive an ordinary web page. |
-| TUIC v5 | UDP 443 | Per-device UUID and password | A second QUIC transport on the HTTP/3 port, as a fallback when Hysteria is filtered. |
+| TUIC v5 | UDP 443 | Per-device UUID and password | A second QUIC transport on the HTTP/3 port, as a fallback when Hysteria is filtered. Accepts only X25519MLKEM768 (`pq_quic_only`), so a classical-only client is refused. |
 | Shadowsocks-2022 | TCP + UDP 10443 | Server key plus a per-device user key (`2022-blake3-aes-256-gcm`) | Low overhead, minimal CPU and battery cost; suited to networks that only block known VPN signatures. |
 | Hysteria 2 Salamander | UDP 9444 | As Hysteria 2, plus an obfuscation key | Removes QUIC's recognisable framing, for networks that block QUIC but allow UDP. |
 | AnyTLS | TCP 443 (SNI router, random name under the main one) | Per-device password; Let's Encrypt certificate (main name's wildcard) | The post-quantum transport over TCP: TLS 1.3 restricted to X25519MLKEM768, so a client that offers only classical key exchange is refused. For networks that block UDP. The random name is covered by the wildcard and so never appears in Certificate Transparency logs. |
@@ -117,6 +118,8 @@ The host firewall lives in its own chains (`FORTRESS-IN`, `FORTRESS-FWD`, `FORTR
 
 **Automatic selection.** Each client profile contains a `pq-fastest` `urltest` group that measures the post-quantum, forward-secret transports (the three QUIC transports over UDP and AnyTLS over TCP) once a minute and uses the fastest working one, so a network that blocks UDP still gets a post-quantum route. `auto` is a priority list on top of it: `pq-fastest`, then VLESS-Reality, then the backup route (a `urltest` whose tolerance exceeds any real delay, so it keeps the first member that works rather than the fastest). `quantum-safe` is the same priority list with only `pq-fastest` and then WireGuard (post-quantum through its pre-shared key), never a classical transport. Shadowsocks-2022, which has one fixed key, is picked by hand only. A `selector` offers `auto`, `stealth` (VLESS-Reality, then the backup route only), `quantum-safe` or a single transport.
 
+**Returning to post-quantum after a fallback.** sing-box's `urltest` keeps its current member while that member works, so after one failed check of `pq-fastest` the `auto` group can stay on VLESS-Reality long after the post-quantum transports recover. Phones pick again at every reconnect. On Windows, the per-user watchdog corrects it without restarting anything: the Windows `proxy` selector also offers `pq-fastest`, and when `auto` sits on a classical member while `pq-fastest` answers two checks in a row, the watchdog switches the selector to `pq-fastest` through the local sing-box API; after two failed checks it switches back to `auto`, so the fallback is never lost. Each move is logged per user.
+
 ### 3.5 DNS pipeline
 - **One resolver address.** Every tunnel uses the same DNS address, `10.255.255.53`, a virtual IP on the server answered by AdGuard Home.
 - **Filtering.** AdGuard applies its block lists (ads, trackers, malware, phishing, abused domain endings, DNS rebinding protection) and answers blocked names with `0.0.0.0`. The query log and statistics are disabled, so nothing about individual lookups is stored.
@@ -125,9 +128,11 @@ The host firewall lives in its own chains (`FORTRESS-IN`, `FORTRESS-FWD`, `FORTR
 - **Public Fortress DNS (optional).** On its own name, AdGuard offers DoH (HTTP/2 and HTTP/3), DoT and DoQ to registered devices only. Each device has a client ID carried in the DoH path or the DoT/DoQ server name. Unknown or missing IDs receive `REFUSED`. TLS 1.2+ with forward-secret ciphers only (TLS 1.3 with X25519MLKEM768 for current clients); repeated failed logins block the source address.
 
 ### 3.6 Certificates
-Certificates are obtained through ACME DNS-01 with lego, so no HTTP listener is needed. A timer attempts renewal twice a day (renewing 30 days before expiry). A deploy hook re-stages the new certificate into RAM and re-seals the vault.
+Certificates are obtained through ACME DNS-01 with lego, so no HTTP listener is needed. Keys are ECDSA P-256, pinned with `--key-type ec256` (newer lego defaults to P-384, which only makes handshakes larger). A timer attempts renewal twice a day (renewing 30 days before expiry). A deploy hook re-stages the new certificate into RAM and re-seals the vault.
 
-**Cryptographic posture.** No RSA is used: certificates are ECDSA P-256; data ciphers are AES-GCM or ChaCha20-Poly1305. Key exchange was measured per endpoint by offering only the post-quantum hybrid X25519MLKEM768 and by capturing the handshakes: the QUIC transports, AdGuard's DoT/DoH, wstunnel and the CloudFront edge negotiate it. Classic X25519 remains for VLESS-Reality (the sing-box Reality client offers only X25519), the portal (OpenSSL 3.0 on Ubuntu 24.04 has no ML-KEM; on Ubuntu 26.04's OpenSSL 3.5 the same code negotiates X25519MLKEM768) and SSH from the Python tools (they add `mlkem768x25519-sha256` to paramiko in `tools/ssh_pq_kex.py`, verified against OpenSSH 10.2 including rekeying, but Ubuntu 24.04's OpenSSH 9.6 offers only `sntrup761x25519`). WireGuard is protected by its per-device pre-shared key; Shadowsocks-2022 and the VMess layer use pre-shared symmetric keys without forward secrecy, so their protection depends on how the keys were delivered. AdGuard Home and wstunnel offer no setting to refuse TLS 1.2 (with it, RSA key exchange is refused everywhere; AdGuard's `override_tls_ciphers` limits it to ECDHE with AES-GCM or ChaCha20, as wstunnel's rustls already does); it stays for older resolvers (Android 9 Private DNS, routers), current clients negotiate TLS 1.3, and TLS 1.3's downgrade sentinel prevents forcing them down. The only RSA certificate in any path is CloudFront's own on the optional backup route.
+**Cryptographic posture.** No RSA is used: certificates are ECDSA P-256; data ciphers are AES-GCM or ChaCha20-Poly1305. Key exchange was measured per endpoint by offering only the post-quantum hybrid X25519MLKEM768 and by capturing the handshakes: the QUIC transports, AnyTLS, AdGuard's DoT/DoH, wstunnel and the CloudFront edge negotiate it. Where only Fortress's own apps connect it is required: TUIC, AnyTLS and the portal (`portal_pq_only`, on Ubuntu 26.04's OpenSSL 3.5) refuse a client that offers only X25519, and `ssh_pq_only` can do the same for SSH. SSH from the Python tools uses `mlkem768x25519-sha256` (added to paramiko in `tools/ssh_pq_kex.py`, verified against OpenSSH 10.2 including rekeying). On the reference server (Ubuntu 26.04) classic X25519 therefore remains only for VLESS-Reality, whose client offers only X25519; on Ubuntu 24.04 the portal and SSH are classic too (OpenSSL 3.0 has no ML-KEM, OpenSSH 9.6 offers only `sntrup761x25519`). WireGuard is protected by its per-device pre-shared key; Shadowsocks-2022 and the VMess layer use pre-shared symmetric keys without forward secrecy, so their protection depends on how the keys were delivered. AdGuard Home and wstunnel offer no setting to refuse TLS 1.2 (with it, RSA key exchange is refused everywhere; AdGuard's `override_tls_ciphers` limits it to ECDHE with AES-GCM or ChaCha20, as wstunnel's rustls already does); it stays for older resolvers (Android 9 Private DNS, routers), current clients negotiate TLS 1.3, and TLS 1.3's downgrade sentinel prevents forcing them down. The only RSA certificate in any path is CloudFront's own on the optional backup route.
+
+**Waiting on other projects.** Signatures are classical everywhere (ECDSA certificates, Ed25519 SSH host keys, Reality's X25519 authentication). They matter only while a connection is being made, so a future quantum computer cannot use them against recorded traffic, but they are the next step. Each one waits on a release outside this project: ML-KEM Reality in sing-box; post-quantum SSH host keys (`ssh-mldsa44-ed25519`, OpenSSH 10.6, not yet in Ubuntu 26.04 or OpenSSH for Windows); post-quantum key exchange on CloudFront's connection to the origin; and post-quantum certificates from a public CA (Let's Encrypt plans them for 2027). The project's own code needs no change before then.
 
 ### 3.7 Portal and provisioning
 The portal on TCP 8443 shows a neutral decoy page to everyone. Each device's secret token opens that device's page, which offers:
@@ -135,7 +140,7 @@ The portal on TCP 8443 shows a neutral decoy page to everyone. Each device's sec
 - a NekoBox subscription and a WireGuard configuration;
 - QR codes rendered offline, and the device's Fortress DNS addresses.
 
-Tokens are compared in constant time, failed attempts are rate-limited per source, and every TLS handshake has its own thread and time limit.
+Tokens are 256-bit, compared in constant time; failed attempts are rate-limited per source, and every TLS handshake has its own thread and time limit. TLS 1.3 only, with no session tickets, so every connection does its own key exchange. A `format=params` view gives the Windows client its own current parameters, which its daily refresh uses after a key rotation.
 
 ### 3.8 Devices
 Every device has an independent credential set: a VLESS/TUIC UUID, Hysteria 2 and TUIC passwords, a Shadowsocks user key, a WireGuard peer and address, a portal token and a DNS client ID. A second set, `<device>-traffic`, lets Traffic mode optionally send its DNS through the tunnel to a public resolver. `fortressctl device remove` revokes all of them at once. WireGuard peers are changed in place, so other WireGuard devices stay connected.
@@ -159,7 +164,8 @@ The CDN holds no secret and sees only encrypted VMess, never the destinations. C
 | `FortressSingBox` service (WinSW) | Runs sing-box; restarts it 2 seconds after any exit, for every consecutive failure. |
 | SYSTEM scheduled tasks (`\SovereignFortress\`) | One fixed task per mode and per protocol choice, so a standard user can switch without elevation, and no arbitrary command can be passed through. |
 | `autostart` task | Starts the chosen mode at boot, before logon, and supervises it afterwards. |
-| `watchdog` task (per user) | Warns the logged-on user if the tunnel stays down. |
+| `watchdog` task (per user) | Warns the logged-on user if the tunnel stays down, and steers `auto` back to the post-quantum transports after a fallback (section 3.4). |
+| `refresh` task (daily) | Fetches this PC's current parameters from the portal over post-quantum TLS (`sing-box tools fetch`), checks that only rotatable credentials changed, and restarts the running mode with them; if they do not connect, the previous parameters are put back. |
 | `fortress_app.py` | The Fortress window. It reads a public status file and the local sing-box API (loopback, random secret), and triggers the same tasks. |
 
 ### 4.2 Modes and exact restore
@@ -276,6 +282,8 @@ Phones use the official sing-box app (or NekoBox / WireGuard) with profiles down
 | --- | --- |
 | Tunnel core crashes | The service restarts it after 2 s (every time); with the kill switch armed, nothing leaves the PC meanwhile. |
 | Current transport blocked or degraded | Automatic selection moves to the fastest working transport within a minute. |
+| Post-quantum transports recover after a fallback | On Windows the watchdog moves `auto` back to them once they answer twice; phones move back at the next reconnect. |
+| Keys rotated on the server | The old keys keep working for 14 days; the Windows refresh task and the phone app's profile auto-update fetch the new ones; a refresh that does not connect is undone. |
 | Server address blocked | The backup route through the CDN carries the connection (when enabled). |
 | Mode fails to start | Rolled back to Off; retried by the start-up task with back-off if it was the boot mode. |
 | Protocol choice does not connect | The previous choice is restored. |
@@ -294,7 +302,7 @@ Phones use the official sing-box app (or NekoBox / WireGuard) with profiles down
   - tests the vault, the portal, the rule order of every profile and the Windows mode logic;
   - runs a real sing-box client and server through a CDN-like relay on localhost.
 
-  CI also runs shellcheck and gitleaks.
+  The suite runs on Windows and Linux; tests that need Windows PowerShell skip where it does not exist, and a test enforces that they all do. CI also runs the privacy gate, shellcheck and gitleaks.
 - **Network-namespace labs** (`tests/lab_*.sh`, Linux, root): the public DNS hardening (including forged forwarding headers), the firewall migration and per-device logins, run with the real programs in throwaway namespaces.
 - **Live verification** (`tests/verify_live.py`):
   - **Server, from outside:** listeners, certificates, decoy, subscriptions, every Fortress DNS protocol with valid, invalid and missing client IDs, old TLS versions, the backup route and a slow-client flood.
@@ -313,5 +321,6 @@ Phones use the official sing-box app (or NekoBox / WireGuard) with profiles down
 - **One exit address.** All devices share the server's single address, which is not anonymous (section 6).
 - **Throughput is bounded by the VM's network allocation.** On free-tier instances this is typically tens of megabits per second; encryption is not the bottleneck.
 - **CDN limits and blocking.** The backup route is subject to the CDN's free-plan allowance, and some networks block `cloudfront.net` hostnames; a custom domain on the CDN avoids the latter.
-- **Classic key exchange in three places.** VLESS-Reality, the portal and SSH from the Python tools use X25519/curve25519 without a post-quantum component on Ubuntu 24.04 (section 3.6); on Ubuntu 26.04 only VLESS-Reality remains classic. Traffic needing long-term secrecy should use the QUIC transports or WireGuard.
+- **Classic key exchange in one place.** On Ubuntu 26.04 only VLESS-Reality uses X25519 without a post-quantum component; on Ubuntu 24.04 the portal and SSH from the Python tools do too (section 3.6). `auto` uses VLESS-Reality only when no post-quantum transport works; traffic needing long-term secrecy should use `quantum-safe`.
+- **Classical signatures.** Certificates, SSH host keys and Reality's authentication are classical until the releases listed in section 3.6 exist. This is not a "record now, decrypt later" risk.
 - **Manual unlock.** With the default unlock mode, an unattended server reboot interrupts service until someone unlocks the vault.
