@@ -53,6 +53,16 @@ def _skip_unless_ci(case: unittest.TestCase, why: str) -> None:
     case.skipTest(why)
 
 
+def _windows_powershell() -> str:
+    """Windows PowerShell, for the tests that run the Windows client's own code. Where it does not
+    exist (Linux CI has only pwsh, which lacks the Windows cmdlets) the test is skipped, never
+    errored. Every such test calls this; test_windows_powershell_calls_skip_safely enforces it."""
+    exe = shutil.which("powershell")
+    if not exe:
+        raise unittest.SkipTest("Windows PowerShell is not on this machine")
+    return exe
+
+
 def _find_singbox() -> str | None:
     if os.environ.get("FORTRESS_SINGBOX"):   # P12: CI points this at the pinned binary
         return os.environ["FORTRESS_SINGBOX"]
@@ -168,6 +178,14 @@ class OfflineSuiteTests(unittest.TestCase):
             )
             res = subprocess.run([shell, "-NoProfile", "-Command", cmd], capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, f"{ps1.name}: {res.stdout}{res.stderr}")
+
+    def test_windows_powershell_calls_skip_safely(self) -> None:
+        # Two CI runs failed because a test started "powershell" on Linux, where it does not exist.
+        # Every test that runs Windows PowerShell must get it from _windows_powershell(), which skips.
+        src = pathlib.Path(__file__).read_text(encoding="utf-8")
+        bad = [n for n, line in enumerate(src.splitlines(), 1)
+               if re.search(r"""\[\s*["']powershell(\.exe)?["']""", line, re.I) and "assert" not in line]
+        self.assertEqual(bad, [], f"start Windows PowerShell via _windows_powershell() (lines {bad})")
 
     def test_vault_seal_unseal_roundtrip(self) -> None:
         vault = _load_mod("fortress_vault", ROOT / "server" / "fortress-vault.py")
@@ -783,7 +801,7 @@ class WindowsClientAclTests(unittest.TestCase):
             for public in (False, True):
                 target = pathlib.Path(td) / f"dir_{int(public)}"
                 target.mkdir()
-                cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
+                cmd = [_windows_powershell(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
                        "-Ps1", str(self.PS1), "-Dir", str(target)] + (["-AllowUsersRead"] if public else [])
                 try:
                     res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
@@ -1738,7 +1756,7 @@ try {{
 }}
 exit 0
 """
-        res = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+        res = subprocess.run([_windows_powershell(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
                              capture_output=True, text=True, timeout=120)
         self.assertEqual(res.returncode, 0, res.stderr)
         out = json.loads(res.stdout.strip().splitlines()[-1])
@@ -3104,7 +3122,7 @@ def _run_ps_function(ps1: pathlib.Path, function: str, call: str, preamble: str 
         ". ([scriptblock]::Create($fn.Extent.Text))\n"
         f"{call}\n"
     )
-    return subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+    return subprocess.run([_windows_powershell(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
                           capture_output=True, text=True, timeout=120)
 
 
@@ -3122,7 +3140,7 @@ def _run_ps_functions(ps1: pathlib.Path, functions: list[str], call: str, preamb
         "}\n"
         f"{preamble}\n{call}\n"
     )
-    return subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+    return subprocess.run([_windows_powershell(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
                           capture_output=True, text=True, timeout=180)
 
 
