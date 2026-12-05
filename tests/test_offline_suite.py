@@ -4004,7 +4004,7 @@ class DocumentationTests(unittest.TestCase):
         files = [f for pat in ("server/*.sh", "server/*.py", "server/fortressctl", "server/fortress-cert-deployed",
                                "server/AdGuardHome.template.yaml", "server/sudoers.fortress", "tools/*.py",
                                "tools/*.sh", "tests/*.py", "tests/*.sh", "client/windows/*.ps1",
-                               "client/windows/hooks/*.ps1", "fortress.example.toml", ".github/workflows/ci.yml")
+                               "client/windows/hooks/*.ps1", "fortress.example.toml", ".github/workflows/*.yml")
                  for f in ROOT.glob(pat)]
         self.assertGreater(len(files), 25)
         missing = [str(f.relative_to(ROOT)) for f in files if mark not in f.read_text(encoding="utf-8")[:600]]
@@ -4016,6 +4016,17 @@ class DocumentationTests(unittest.TestCase):
         for needle in ("are not licensed", "Contributions:", "No implied rights"):
             self.assertIn(needle, notice)
         self.assertIn("Export controls", (ROOT / "DISCLAIMER.md").read_text(encoding="utf-8"))
+
+    def test_security_scans_are_pinned_and_publish_nothing(self) -> None:
+        wf = (ROOT / ".github" / "workflows" / "security.yml").read_text(encoding="utf-8")
+        uses = re.findall(r"uses:\s*(\S+)", wf)
+        self.assertTrue(uses)
+        for u in uses:
+            self.assertRegex(u, r"@[0-9a-f]{40}$", f"{u}: pin every action to a commit")
+        for needle in ("codeql-action/init", "bandit[sarif]==", "ossf/scorecard-action", "publish_results: false",
+                       "persist-credentials: false"):
+            self.assertIn(needle, wf)
+        self.assertNotIn("id-token: write", wf)   # nothing is published outside this repository
 
     def test_public_pages_carry_no_fix_plan_codes(self) -> None:
         # The owner's request: the fix plan's internal codes (S1, B8, P5, F3...) mean nothing to
