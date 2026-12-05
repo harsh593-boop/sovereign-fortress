@@ -163,6 +163,9 @@ filters:
 whitelist_filters: []
 user_rules:
   - '@@||api.ipify.org^'
+  # IPv6 address checks (the leak tests use them; HaGeZi's lists block them as trackers).
+  - '@@||api6.ipify.org^'
+  - '@@||api64.ipify.org^'
   - '@@||ipinfo.io^'
   - '@@||icanhazip.com^'
   # F2: Firefox's canary domain (NXDOMAIN turns off its automatic DoH) and iCloud Private
