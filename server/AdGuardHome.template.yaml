@@ -46,12 +46,16 @@ dns:
   upstream_dns:
     - __UPSTREAMS__
   upstream_dns_file: ""
-  # Bootstrap only resolves the upstream host names.
+  # Bootstrap only resolves the upstream host names, and it is encrypted too (DNS over TLS to
+  # fixed addresses whose certificates name them): no lookup ever leaves this server in plain text.
   bootstrap_dns:
     - tls://9.9.9.9
-    - 149.112.112.112
+    - tls://149.112.112.112
+    - tls://1.1.1.1
+  # Only when every upstream fails. Quad9's main service: dns11 would pass this server's
+  # subnet (ECS) on to the sites' name servers.
   fallback_dns:
-    - https://dns11.quad9.net/dns-query
+    - https://dns.quad9.net/dns-query
   # Privacy: each lookup goes to ONE upstream, so no single DNS service sees all of them.
   upstream_mode: load_balance
   fastest_timeout: 1s
@@ -89,7 +93,9 @@ dns:
   filtering_enabled: true
   filters_update_interval: 24
   parental_enabled: false
-  safebrowsing_enabled: true
+  # Off: AdGuard's Safe Browsing sends part of a hash of each looked-up name to AdGuard's own
+  # servers. The threat lists below block malware and phishing from this server instead.
+  safebrowsing_enabled: false
   protection_enabled: true
 tls:
   enabled: true
@@ -129,9 +135,31 @@ filters:
     name: AdGuard DNS filter
     id: 1
   - enabled: true
-    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_49.txt
-    name: HaGeZi Light Blocklist
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_48.txt
+    name: HaGeZi Pro Blocklist
     id: 2
+  # Security lists Fortress keeps (fortress-vault.py SECURITY_FILTERS): the owner may switch one
+  # off in the dashboard, but not delete it. Small on purpose: the server has 1 GB of memory.
+  - enabled: true
+    url: https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/tif.mini.txt
+    name: HaGeZi Threat Intelligence Feeds (mini)
+    id: 3
+  - enabled: true
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_56.txt
+    name: HaGeZi Most Abused TLDs
+    id: 4
+  - enabled: true
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_71.txt
+    name: HaGeZi DNS Rebind Protection
+    id: 5
+  - enabled: true
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_11.txt
+    name: Malicious URL Blocklist (URLHaus)
+    id: 6
+  - enabled: true
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_30.txt
+    name: Phishing URL Blocklist (PhishTank and OpenPhish)
+    id: 7
 whitelist_filters: []
 user_rules:
   - '@@||api.ipify.org^'

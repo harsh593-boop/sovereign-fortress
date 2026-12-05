@@ -2113,6 +2113,66 @@ class DnsVipTests(unittest.TestCase):
         self.assertIn('--dns-vip "$DNS_VIP" --wan-cidr "$WAN_CIDR"', deploy)
 
 
+class PrivateSafeBrowsingTests(unittest.TestCase):
+    """Malware and phishing blocked from lists on the server (nothing about lookups goes to anyone);
+    AdGuard's Safe Browsing (hashes of looked-up names to AdGuard) stays off."""
+
+    def _render_with_user(self, td: str, mod: str, user: dict):
+        import yaml
+        vault, ram, _ = _render_server(td, mod)
+        sec = json.loads((ram / "secrets.json").read_text(encoding="utf-8"))
+        cfg = yaml.safe_load((ram / "adguard" / "AdGuardHome.yaml").read_text(encoding="utf-8"))
+        cfg["filters"] = user["filters"]
+        cfg["dns"]["safebrowsing_enabled"] = True
+        cfg.setdefault("filtering", {})["safebrowsing_enabled"] = True
+        (ram / "adguard" / "AdGuardHome.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+        vault.render_configs(sec)
+        return vault, yaml.safe_load((ram / "adguard" / "AdGuardHome.yaml").read_text(encoding="utf-8"))
+
+    def test_template_lists(self) -> None:
+        import yaml
+        cfg = yaml.safe_load((ROOT / "server" / "AdGuardHome.template.yaml").read_text(encoding="utf-8")
+                             .replace("__", "x"))
+        names = {f["url"].rsplit("/", 1)[1]: f["name"] for f in cfg["filters"]}
+        self.assertEqual(names.get("filter_48.txt"), "HaGeZi Pro Blocklist")
+        self.assertNotIn("filter_49.txt", names, "the Ultimate list is not Fortress's default")
+        ids = [f["id"] for f in cfg["filters"]]
+        self.assertEqual(len(ids), len(set(ids)))
+        vault = _load_mod("fortress_vault_sb0", ROOT / "server" / "fortress-vault.py")
+        for url, _ in vault.SECURITY_FILTERS:
+            self.assertIn(url, [f["url"] for f in cfg["filters"]])
+        self.assertFalse(cfg["dns"]["safebrowsing_enabled"])
+
+    def test_old_server_lists_are_fixed_and_completed(self) -> None:
+        old = {"filters": [
+            {"enabled": True, "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_1.txt",
+             "name": "AdGuard DNS filter", "id": 1},
+            {"enabled": True, "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_49.txt",
+             "name": "HaGeZi Light Blocklist", "id": 2},
+            {"enabled": False, "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_11.txt",
+             "name": "Malicious URL Blocklist (URLHaus)", "id": 9},
+        ]}
+        with tempfile.TemporaryDirectory() as td:
+            vault, out = self._render_with_user(td, "fortress_vault_sb1", old)
+        by_url = {f["url"].rsplit("/", 1)[1]: f for f in out["filters"]}
+        self.assertNotIn("filter_49.txt", by_url, "the mislabelled Ultimate entry became Pro")
+        self.assertEqual(by_url["filter_48.txt"]["name"], "HaGeZi Pro Blocklist")
+        self.assertFalse(by_url["filter_11.txt"]["enabled"], "a list the owner switched off stays off")
+        for url, _ in vault.SECURITY_FILTERS:
+            self.assertIn(url.rsplit("/", 1)[1], by_url, "every security list is present")
+        ids = [f["id"] for f in out["filters"]]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertFalse(out["dns"]["safebrowsing_enabled"], "Safe Browsing stays off even if switched on")
+        self.assertFalse((out.get("filtering") or {}).get("safebrowsing_enabled", False))
+
+    def test_an_ultimate_list_the_owner_added_stays(self) -> None:
+        mine = {"filters": [{"enabled": True, "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_49.txt",
+                             "name": "HaGeZi's Ultimate Blocklist", "id": 5}]}
+        with tempfile.TemporaryDirectory() as td:
+            _, out = self._render_with_user(td, "fortress_vault_sb2", mine)
+        self.assertIn("https://adguardteam.github.io/HostlistsRegistry/assets/filter_49.txt", [f["url"] for f in out["filters"]])
+
+
 class EncryptedUpstreamTests(unittest.TestCase):
     """B17: AdGuard reaches the internet only over encrypted DNS, including its fallback."""
 
@@ -2124,8 +2184,13 @@ class EncryptedUpstreamTests(unittest.TestCase):
         self.assertEqual([ln.strip()[2:] for ln in block.splitlines()],
                          ["https://dns.quad9.net/dns-query", "https://base.dns.mullvad.net/dns-query",
                           "https://security.cloudflare-dns.com/dns-query", "https://freedns.controld.com/p1"])
-        self.assertIn("  fallback_dns:\n    - https://dns11.quad9.net/dns-query\n", agh)
-        self.assertIn("  bootstrap_dns:\n    - tls://9.9.9.9\n    - 149.112.112.112\n", agh)
+        # Fallback: Quad9's main service (dns11 would pass this server's subnet on, ECS).
+        self.assertIn("  fallback_dns:\n    - https://dns.quad9.net/dns-query\n", agh)
+        # Bootstrap encrypted too: no lookup leaves the server in plain text.
+        self.assertIn("  bootstrap_dns:\n    - tls://9.9.9.9\n    - tls://149.112.112.112\n    - tls://1.1.1.1\n", agh)
+        boot = re.search(r"(?m)^  bootstrap_dns:\n((?:    - [^\n]*\n)+)", agh).group(1)
+        self.assertTrue(all(ln.strip().startswith("- tls://") for ln in boot.splitlines()), boot)
+        self.assertIn("  safebrowsing_enabled: false\n", agh)
         # Privacy: each lookup to ONE service ("parallel" asked every service every time).
         self.assertIn("  upstream_mode: load_balance\n", agh)
         self.assertNotIn("parallel", agh)

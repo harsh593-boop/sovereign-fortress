@@ -1012,8 +1012,43 @@ def render_unbound() -> str:
 # dashboard change within seconds. Everything security-relevant (listeners, login, TLS, allowed
 # clients, upstreams, rate limits) always comes from Fortress.
 AGH_RUNNING = pathlib.Path("adguard") / "AdGuardHome.yaml"
+# Not safebrowsing_enabled: Fortress keeps it off (it sends hashes of looked-up names to AdGuard).
 AGH_FILTERING_KEYS = ("blocked_services", "safe_search", "rewrites", "rewrites_enabled", "parental_enabled",
-                      "safebrowsing_enabled", "protection_enabled", "filtering_enabled", "filters_update_interval")
+                      "protection_enabled", "filtering_enabled", "filters_update_interval")
+_REGISTRY = "https://adguardteam.github.io/HostlistsRegistry/assets/"
+# Safe browsing without telling anyone what is looked up: every name is checked here, against
+# lists this server downloads. Block lists Fortress keeps: malware and phishing (threat feeds,
+# URLHaus, PhishTank/OpenPhish, all updated daily), the most abused domain endings
+# (where most newly registered scam domains live; the full new-domain lists are millions of
+# entries, too many for a 1 GB server), and DNS rebinding (public names answered with private
+# addresses). Kept by address: the owner may switch one off, and it then stays off.
+SECURITY_FILTERS = (
+    ("https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/tif.mini.txt", "HaGeZi Threat Intelligence Feeds (mini)"),
+    (_REGISTRY + "filter_56.txt", "HaGeZi Most Abused TLDs"),
+    (_REGISTRY + "filter_71.txt", "HaGeZi DNS Rebind Protection"),
+    (_REGISTRY + "filter_11.txt", "Malicious URL Blocklist (URLHaus)"),
+    (_REGISTRY + "filter_30.txt", "Phishing URL Blocklist (PhishTank and OpenPhish)"),
+)
+# The template once called HaGeZi's Ultimate list (filter_49, the most aggressive) "Light"; that
+# entry becomes the balanced Pro list. An Ultimate list the owner added by its own name stays.
+_MISLABELED = (_REGISTRY + "filter_49.txt", "HaGeZi Light Blocklist")
+_PRO_LIST = (_REGISTRY + "filter_48.txt", "HaGeZi Pro Blocklist")
+
+
+def fortress_filters(filters: list[dict]) -> list[dict]:
+    """The owner's block lists with the mislabelled entry fixed and every security list present."""
+    out = []
+    for f in filters:
+        if (f["url"], f["name"]) == _MISLABELED:
+            f = {**f, "url": _PRO_LIST[0], "name": _PRO_LIST[1]}
+        if f["url"] not in [g["url"] for g in out]:
+            out.append(f)
+    next_id = max([f["id"] for f in out] + [0]) + 1
+    for url, name in SECURITY_FILTERS:
+        if url not in [f["url"] for f in out]:
+            out.append({"enabled": True, "url": url, "name": name, "id": next_id})
+            next_id += 1
+    return out
 AGH_LOG_KEYS = ("enabled", "file_enabled", "interval", "size_memory", "ignored", "ignored_enabled")
 
 
@@ -1074,7 +1109,7 @@ def apply_adguard_user(rendered: str, user: dict | None) -> str:
 
     cfg = yaml.safe_load(rendered)
     if isinstance(user.get("filters"), list):
-        cfg["filters"] = _clean_filter_list(user["filters"])
+        cfg["filters"] = fortress_filters(_clean_filter_list(user["filters"]))
     if isinstance(user.get("whitelist_filters"), list):
         cfg["whitelist_filters"] = _clean_filter_list(user["whitelist_filters"])
     base = list(cfg.get("user_rules") or [])
