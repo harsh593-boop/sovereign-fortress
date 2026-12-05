@@ -162,7 +162,7 @@ fi
 echo "[1/7] Staging server scripts into ${APP_DIR}..."
 mkdir -p "$APP_DIR"
 for f in install-binaries.sh ram-runtime.sh acme-duckdns.sh configure-firewall.sh check-reality-target.sh \
-         fortress-vault.py fortress-portal.py; do
+         fortress-vault.py fortress-portal.py fortress-agh-update.py; do
   install -m 0755 "${SCRIPT_DIR}/${f}" "${APP_DIR}/"
 done
 install -m 0644 "${SCRIPT_DIR}/AdGuardHome.template.yaml" "${SCRIPT_DIR}/sing-box.server.template.json" \
@@ -574,6 +574,39 @@ Persistent=true
 WantedBy=timers.target
 EOF
 
+# AdGuard keeps itself up to date: daily, only a release GitHub and AdGuard's site agree on
+# (same version, same checksum), only within the installed major version, with the config
+# checked first and DNS + DNSSEC checked after; anything wrong puts the previous one back.
+cat >/etc/systemd/system/fortress-agh-update.service <<EOF
+[Unit]
+Description=Sovereign Fortress AdGuard Home update (verified, with rollback)
+After=network-online.target adguardhome.service ${MOUNT_UNIT}
+Wants=network-online.target
+${UNLOCK_COND}
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 ${APP_DIR}/fortress-agh-update.py
+LimitCORE=0
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=${BIN_DIR} /var/lib/fortress ${RAM_DIR}
+EOF
+
+cat >/etc/systemd/system/fortress-agh-update.timer <<EOF
+[Unit]
+Description=Sovereign Fortress AdGuard Home update check, daily
+
+[Timer]
+OnCalendar=*-*-* 04:00:00
+RandomizedDelaySec=2h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+
 # B2: unlock after reboot. manual = SSH in and run `sudo fortressctl unlock` (or
 # `fortress_sync.py unlock-vps`); tpm/keyfile = automatic at boot.
 # systemd-creds/LoadCredentialEncrypted need systemd 250+, LoadCredential 247+.
@@ -691,9 +724,44 @@ LimitCORE=0
 EOF
 
 echo "[7/7] Configuring firewall and starting all Sovereign Fortress services..."
+# This server's own lookups (updates, certificates, block lists' hosts) go encrypted too: DNS
+# over TLS with certificate checks to services that validate DNSSEC, never the cloud's plain
+# resolver (the firewall refuses plain DNS from systemd-resolved). Kept only if it works here.
+SYSTEM_DOT=0
+RESOLVED_DROPIN=/etc/systemd/resolved.conf.d/90-fortress-dot.conf
+if systemctl is-active --quiet systemd-resolved && [[ "${FORTRESS_SYSTEM_DOT:-1}" == "1" ]]; then
+  mkdir -p /etc/systemd/resolved.conf.d
+  cat >"$RESOLVED_DROPIN" <<'EOF'
+# Sovereign Fortress: this server's own lookups, encrypted (DNS over TLS, certificate checked)
+# to services that validate DNSSEC; no plain fallback.
+[Resolve]
+DNS=9.9.9.9#dns.quad9.net 149.112.112.112#dns.quad9.net 1.1.1.1#cloudflare-dns.com 1.0.0.1#cloudflare-dns.com
+DNSOverTLS=yes
+Domains=~.
+FallbackDNS=
+EOF
+  systemctl restart systemd-resolved
+  SYSTEM_DOT=1
+fi
+fw_apply() {
+  FORTRESS_DNS_VIP="$DNS_VIP" FORTRESS_PUBLIC_DNS="$PUBLIC_DNS" FORTRESS_PUBLIC_DOH="$PUBLIC_DOH" FORTRESS_IPV6="$IPV6_ON" \
+    FORTRESS_SYSTEM_DOT="$SYSTEM_DOT" "${APP_DIR}/configure-firewall.sh"
+}
 # B13: own chains, applied before any service starts listening.
-FORTRESS_DNS_VIP="$DNS_VIP" FORTRESS_PUBLIC_DNS="$PUBLIC_DNS" FORTRESS_PUBLIC_DOH="$PUBLIC_DOH" FORTRESS_IPV6="$IPV6_ON" \
-  "${APP_DIR}/configure-firewall.sh"
+fw_apply
+if (( SYSTEM_DOT )); then
+  # Tested with plain DNS already refused, so only DNS over TLS can answer.
+  if resolvectl query --cache=no api.github.com >/dev/null 2>&1 \
+     && resolvectl query --cache=no acme-v02.api.letsencrypt.org >/dev/null 2>&1; then
+    echo "  this server's own DNS: DNS over TLS only (Quad9, Cloudflare)"
+  else
+    echo "WARNING: DNS over TLS for this server's own lookups does not work here; put back as it was." >&2
+    SYSTEM_DOT=0
+    rm -f "$RESOLVED_DROPIN"
+    systemctl restart systemd-resolved
+    fw_apply
+  fi
+fi
 systemctl daemon-reload
 systemctl enable fortress-dns-vip.service
 systemctl restart fortress-dns-vip.service
@@ -732,6 +800,7 @@ fi
 systemctl enable --now fortress-renew.timer
 systemctl enable --now fortress-duckdns.timer
 systemctl enable --now fortress-agh-capture.path
+systemctl enable --now fortress-agh-update.timer
 [[ -n "$CRED_LINE" ]] && systemctl enable fortress-unlock.service
 
 sleep 2

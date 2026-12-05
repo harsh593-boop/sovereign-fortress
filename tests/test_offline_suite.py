@@ -2101,7 +2101,11 @@ class DnsVipTests(unittest.TestCase):
         self.assertNotIn("-j REDIRECT", fw)
         self.assertFalse("iptables -A INPUT -i wg0 -s 10.8.0.0/24 -j ACCEPT" in fw, "wg0 no longer reaches every host service")
         self.assertIn('-d "$DNS_VIP" -p "$proto" -m multiport --dports 53,853,8445 -j ACCEPT', fw)
-        self.assertNotRegex(fw, r"--dport 53\b(?!,)", "plain DNS is never opened on the WAN")
+        opens = "\n".join(ln for ln in fw.splitlines() if not ln.rstrip().endswith("-j REJECT"))
+        self.assertNotRegex(opens, r"--dport 53\b(?!,)", "plain DNS is never opened on the WAN")
+        for ln in fw.splitlines():
+            if re.search(r"--dport 53\b(?!,)", ln):
+                self.assertRegex(ln, r"-A FORTRESS-OUT6? .*-j REJECT$", "the only other port 53 rule refuses it")
 
     def test_deploy_creates_the_vip_before_adguard(self) -> None:
         deploy = (ROOT / "server" / "deploy.sh").read_text(encoding="utf-8")
@@ -2111,6 +2115,92 @@ class DnsVipTests(unittest.TestCase):
         self.assertLess(deploy.index("systemctl restart fortress-dns-vip.service"), deploy.index('for u in "${SERVICES[@]}"; do\n  systemctl enable'))
         self.assertIn('FORTRESS_DNS_VIP="$DNS_VIP" FORTRESS_PUBLIC_DNS="$PUBLIC_DNS" FORTRESS_PUBLIC_DOH="$PUBLIC_DOH"', deploy)
         self.assertIn('--dns-vip "$DNS_VIP" --wan-cidr "$WAN_CIDR"', deploy)
+
+
+class AdGuardSelfUpdateTests(unittest.TestCase):
+    """AdGuard updates itself on the server, but only a release two separate places agree on."""
+    DEPLOY = (ROOT / "server" / "deploy.sh").read_text(encoding="utf-8")
+    INSTALL = (ROOT / "server" / "install-binaries.sh").read_text(encoding="utf-8")
+
+    def _mod(self, name: str, gh_ver="1.0.2", site_ver="1.0.2", gh_sha="ab" * 32, site_sha="ab" * 32, pre=False):
+        upd = _load_mod(name, ROOT / "server" / "fortress-agh-update.py")
+        asset = "AdGuardHome_linux_amd64.tar.gz"
+
+        def fake(url, limit=0):
+            if url == upd.GH_API:
+                return json.dumps({"tag_name": "v" + gh_ver, "prerelease": pre, "draft": False,
+                                   "assets": [{"name": asset, "digest": "sha256:" + gh_sha}]}).encode()
+            if url.endswith("version.json"):
+                return json.dumps({"version": "v" + site_ver}).encode()
+            if url.endswith("checksums.txt"):
+                return f"{site_sha}  ./{asset}\n{'cd' * 32}  ./AdGuardHome_linux_arm64.tar.gz\n".encode()
+            raise AssertionError(url)
+        upd.fetch = fake
+        return upd
+
+    def test_both_places_must_agree(self) -> None:
+        ver, sha, url = self._mod("agh_upd1").newest("amd64")
+        self.assertEqual((ver, sha), ("1.0.2", "ab" * 32))
+        self.assertTrue(url.startswith("https://github.com/AdguardTeam/AdGuardHome/releases/download/v1.0.2/"))
+        with self.assertRaisesRegex(ValueError, "agree"):
+            self._mod("agh_upd2", site_ver="1.0.1").newest("amd64")
+        with self.assertRaisesRegex(ValueError, "checksums"):
+            self._mod("agh_upd3", site_sha="ef" * 32).newest("amd64")
+        with self.assertRaisesRegex(ValueError, "stable"):
+            self._mod("agh_upd4", pre=True).newest("amd64")
+        with self.assertRaises(ValueError):
+            self._mod("agh_upd5", gh_ver="1.1.0-b.1", site_ver="1.1.0-b.1").newest("amd64")
+
+    def test_no_major_jump_and_nothing_while_locked(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            upd = self._mod("agh_upd6", gh_ver="2.0.0", site_ver="2.0.0")
+            upd.RAM_DIR, upd.STAMP, upd.STATE = td, os.path.join(td, "stamp"), os.path.join(td, "st.json")
+            pathlib.Path(upd.STAMP).write_text("1.0.1 " + "00" * 32, encoding="utf-8")
+            calls = []
+            upd.subprocess = type("S", (), {"run": staticmethod(lambda *a, **k: calls.append(a))})
+            self.assertEqual(upd.main(), 0, "locked vault: nothing to do")
+            pathlib.Path(td, ".unlocked").write_text("", encoding="utf-8")
+            upd.arch = lambda: "amd64"
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(upd.main(), 0)
+            self.assertIn("new major version", out.getvalue())
+            self.assertEqual(calls, [], "nothing was run or restarted")
+
+    def test_deploy_schedules_it_and_keeps_a_newer_one(self) -> None:
+        self.assertIn("fortress-agh-update.py; do", self.DEPLOY)
+        self.assertIn("systemctl enable --now fortress-agh-update.timer", self.DEPLOY)
+        unit = self.DEPLOY.split("fortress-agh-update.service <<EOF", 1)[1].split("EOF", 1)[0]
+        self.assertIn("${UNLOCK_COND}", unit)
+        self.assertIn("ProtectSystem=strict", unit)
+        self.assertIn("--no-check-update", self.DEPLOY, "AdGuard's own updater stays off")
+        self.assertIn('"${AGH_HAVE%%.*}" == "${ADGUARD_VER%%.*}"', self.INSTALL)
+        self.assertIn("sort -V", self.INSTALL)
+
+
+class ServerOwnLookupsTests(unittest.TestCase):
+    """The server's own lookups are encrypted too, and plain DNS from its resolver is refused."""
+    DEPLOY = (ROOT / "server" / "deploy.sh").read_text(encoding="utf-8")
+    FW = (ROOT / "server" / "configure-firewall.sh").read_text(encoding="utf-8")
+
+    def test_resolved_dot_without_plain_fallback(self) -> None:
+        conf = self.DEPLOY.split("cat >\"$RESOLVED_DROPIN\" <<'EOF'", 1)[1].split("\nEOF", 1)[0]
+        self.assertIn("DNSOverTLS=yes", conf)
+        self.assertIn("\nFallbackDNS=\n", conf + "\n")
+        self.assertIn("Domains=~.", conf)
+        for srv in re.search(r"^DNS=(.*)$", conf, re.M).group(1).split():
+            self.assertIn("#", srv, "every server named, so its certificate is checked")
+
+    def test_kept_only_if_it_works_with_plain_refused(self) -> None:
+        d = self.DEPLOY
+        self.assertLess(d.index("\nfw_apply\n"), d.index("resolvectl query --cache=no api.github.com"),
+                        "tested after the firewall refuses plain DNS")
+        self.assertIn('rm -f "$RESOLVED_DROPIN"', d)
+
+    def test_firewall_rule_only_when_asked(self) -> None:
+        self.assertIn('if [[ "$SYSTEM_DOT" == "1" && -n "$RESOLVE_UID" ]]', self.FW)
+        self.assertIn('--uid-owner "$RESOLVE_UID" -p "$proto" --dport 53 ! -d 127.0.0.0/8 -j REJECT', self.FW)
+        self.assertIn('--dport 53 ! -d ::1/128 -j REJECT', self.FW)
 
 
 class PrivateSafeBrowsingTests(unittest.TestCase):

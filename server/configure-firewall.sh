@@ -13,6 +13,8 @@
 #   FORTRESS_PUBLIC_DNS=1           DoT (TCP 853) and DoQ (UDP 853) on the VPS address (F3)
 #   FORTRESS_PUBLIC_DOH=1           AdGuard HTTPS: DoH over HTTP/2 + HTTP/3, login page (8445)
 #   FORTRESS_IPV6=1                 IPv6 through WireGuard: forwarding + translation (NAT)
+#   FORTRESS_SYSTEM_DOT=1           this server's own lookups use DNS over TLS only: plain DNS
+#                                   from its resolver (systemd-resolved) is refused (FORTRESS-OUT)
 #   FORTRESS_FW_NO_SAVE=1           do not persist (tests)
 # Plain DNS (53) and AdGuard's plain HTTP port (3001) are never opened.
 set -euo pipefail
@@ -31,6 +33,8 @@ fi
 PUBLIC_DNS="${FORTRESS_PUBLIC_DNS:-0}"
 PUBLIC_DOH="${FORTRESS_PUBLIC_DOH:-0}"
 IPV6="${FORTRESS_IPV6:-0}"
+SYSTEM_DOT="${FORTRESS_SYSTEM_DOT:-0}"
+RESOLVE_UID="$(id -u systemd-resolve 2>/dev/null || true)"
 WG6="fdfe:dcba:9876:8::/64"   # WireGuard peers' IPv6 (fortress-vault.py WG_SUBNET6)
 # This server's own IPv6 /64 (other hosts in its cloud network): never a WireGuard destination.
 OWN6_NET=""
@@ -108,6 +112,16 @@ fi
 iptables -P INPUT DROP
 iptables -P FORWARD DROP
 iptables -P OUTPUT ACCEPT
+# This server's own lookups (updates, certificates): with FORTRESS_SYSTEM_DOT=1 its resolver may
+# use only DNS over TLS; a plain query to the cloud's resolver is refused before it leaves.
+own_chain iptables filter FORTRESS-OUT OUTPUT
+if [[ "$SYSTEM_DOT" == "1" && -n "$RESOLVE_UID" ]]; then
+  for proto in udp tcp; do
+    iptables -A FORTRESS-OUT -m owner --uid-owner "$RESOLVE_UID" -p "$proto" --dport 53 ! -d 127.0.0.0/8 -j REJECT
+  done
+  echo "  this server's own DNS: DNS over TLS only (plain DNS from systemd-resolved refused)"
+fi
+iptables -A FORTRESS-OUT -j RETURN
 
 # S8: never accept packets for 127.0.0.0/8 from non-loopback interfaces (wg0 included).
 sysctl -w net.ipv4.conf.all.route_localnet=0 >/dev/null
@@ -145,6 +159,13 @@ fi
 ip6tables -P INPUT DROP
 ip6tables -P FORWARD DROP
 ip6tables -P OUTPUT ACCEPT
+own_chain ip6tables filter FORTRESS-OUT6 OUTPUT
+if [[ "$SYSTEM_DOT" == "1" && -n "$RESOLVE_UID" ]]; then
+  for proto in udp tcp; do
+    ip6tables -A FORTRESS-OUT6 -m owner --uid-owner "$RESOLVE_UID" -p "$proto" --dport 53 ! -d ::1/128 -j REJECT
+  done
+fi
+ip6tables -A FORTRESS-OUT6 -j RETURN
 # Forwarding on, but this server keeps its own IPv6 route: where the kernel itself handles the
 # router's announcements (accept_ra 1), a forwarding host would ignore them, so it is told to
 # keep accepting them (2). systemd-networkd handles them itself (accept_ra 0) and needs nothing.

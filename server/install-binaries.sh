@@ -113,7 +113,16 @@ install_pinned sing-box "$SINGBOX_VER" "$SINGBOX_URL" "$SINGBOX_SHA256" "sing-bo
 setcap 'cap_net_bind_service=+ep' "${BIN_DIR}/sing-box" || true
 
 echo "[3/4] Installing AdGuardHome v${ADGUARD_VER}..."
-install_pinned AdGuardHome "$ADGUARD_VER" "$ADGUARD_URL" "$ADGUARD_SHA256" "AdGuardHome/AdGuardHome"
+# fortress-agh-update.py may have installed a newer release of the same major version (checked
+# against GitHub and AdGuard's site); a deploy keeps it instead of going back to the pin.
+AGH_HAVE="$(cut -d' ' -f1 "${PIN_DIR}/AdGuardHome" 2>/dev/null || true)"
+if [[ -x "${BIN_DIR}/AdGuardHome" && -n "$AGH_HAVE" && "$AGH_HAVE" != "$ADGUARD_VER" \
+      && "${AGH_HAVE%%.*}" == "${ADGUARD_VER%%.*}" \
+      && "$(printf '%s\n%s\n' "$ADGUARD_VER" "$AGH_HAVE" | sort -V | tail -n1)" == "$AGH_HAVE" ]]; then
+  echo "  -> AdGuardHome ${AGH_HAVE} (updated automatically, newer than the pinned ${ADGUARD_VER}) kept"
+else
+  install_pinned AdGuardHome "$ADGUARD_VER" "$ADGUARD_URL" "$ADGUARD_SHA256" "AdGuardHome/AdGuardHome"
+fi
 setcap 'cap_net_bind_service=+ep' "${BIN_DIR}/AdGuardHome" || true
 
 echo "[4/4] Installing lego v${LEGO_VER} (ACME) & wstunnel v${WSTUNNEL_VER}..."
