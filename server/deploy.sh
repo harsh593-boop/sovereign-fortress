@@ -750,12 +750,18 @@ fw_apply() {
 # B13: own chains, applied before any service starts listening.
 fw_apply
 if (( SYSTEM_DOT )); then
-  # Tested with plain DNS already refused, so only DNS over TLS can answer.
-  if resolvectl query --cache=no api.github.com >/dev/null 2>&1 \
+  # Tested with plain DNS already refused, so only DNS over TLS can answer. The global settings
+  # must really show it: a drop-in sorting after ours can switch it off again.
+  RESOLVED_GLOBAL="$(resolvectl status --no-pager 2>/dev/null | sed -n '/^Global/,/^Link/p' || true)"
+  if [[ "$RESOLVED_GLOBAL" == *"+DNSOverTLS"* ]] \
+     && resolvectl query --cache=no api.github.com >/dev/null 2>&1 \
      && resolvectl query --cache=no acme-v02.api.letsencrypt.org >/dev/null 2>&1; then
     echo "  this server's own DNS: DNS over TLS only (Quad9, Cloudflare)"
   else
     echo "WARNING: DNS over TLS for this server's own lookups does not work here; put back as it was." >&2
+    OVERRIDES="$(grep -lE '^[[:space:]]*(DNS|DNSOverTLS)=' /etc/systemd/resolved.conf /etc/systemd/resolved.conf.d/*.conf \
+                 /run/systemd/resolved.conf.d/*.conf 2>/dev/null | grep -vF "$RESOLVED_DROPIN" || true)"
+    [[ -n "$OVERRIDES" ]] && echo "         Other files that set DNS= or DNSOverTLS=: ${OVERRIDES//$'\n'/ }" >&2
     SYSTEM_DOT=0
     rm -f "$RESOLVED_DROPIN"
     systemctl restart systemd-resolved

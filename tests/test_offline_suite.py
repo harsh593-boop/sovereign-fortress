@@ -2255,6 +2255,20 @@ class PrivateSafeBrowsingTests(unittest.TestCase):
         self.assertFalse(out["dns"]["safebrowsing_enabled"], "Safe Browsing stays off even if switched on")
         self.assertFalse((out.get("filtering") or {}).get("safebrowsing_enabled", False))
 
+    def test_no_mini_threat_feed_beside_a_bigger_one(self) -> None:
+        mini = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/tif.mini.txt"
+        medium = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/tif.medium.txt"
+        mine = {"filters": [{"enabled": True, "url": medium, "name": "HaGeZi TIF medium", "id": 3},
+                            {"enabled": True, "url": mini, "name": "HaGeZi Threat Intelligence Feeds (mini)", "id": 9}]}
+        with tempfile.TemporaryDirectory() as td:
+            _, out = self._render_with_user(td, "fortress_vault_sb3", mine)
+        urls = [f["url"] for f in out["filters"]]
+        self.assertIn(medium, urls)
+        self.assertNotIn(mini, urls, "the mini feed is a subset of the medium one: memory for nothing")
+        with tempfile.TemporaryDirectory() as td:
+            _, out = self._render_with_user(td, "fortress_vault_sb4", {"filters": []})
+        self.assertIn(mini, [f["url"] for f in out["filters"]], "without a bigger feed the mini one is added")
+
     def test_an_ultimate_list_the_owner_added_stays(self) -> None:
         mine = {"filters": [{"enabled": True, "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_49.txt",
                              "name": "HaGeZi's Ultimate Blocklist", "id": 5}]}

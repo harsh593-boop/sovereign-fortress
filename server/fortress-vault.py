@@ -1031,6 +1031,8 @@ SECURITY_FILTERS = (
 )
 # The template once called HaGeZi's Ultimate list (filter_49, the most aggressive) "Light"; that
 # entry becomes the balanced Pro list. An Ultimate list the owner added by its own name stays.
+_TIF_MINI = SECURITY_FILTERS[0][0]
+_TIF_BIGGER = re.compile(r"hagezi.*/tif(\.medium)?\.txt$|HostlistsRegistry/assets/filter_44\.txt$")
 _MISLABELED = (_REGISTRY + "filter_49.txt", "HaGeZi Light Blocklist")
 _PRO_LIST = (_REGISTRY + "filter_48.txt", "HaGeZi Pro Blocklist")
 
@@ -1043,8 +1045,14 @@ def fortress_filters(filters: list[dict]) -> list[dict]:
             f = {**f, "url": _PRO_LIST[0], "name": _PRO_LIST[1]}
         if f["url"] not in [g["url"] for g in out]:
             out.append(f)
+    # A bigger HaGeZi threat feed (medium, full) already holds every name of the mini one: the
+    # mini one would only cost memory, so it is neither added nor kept beside it.
+    if any(_TIF_BIGGER.search(f["url"]) for f in out):
+        out = [f for f in out if f["url"] != _TIF_MINI]
     next_id = max([f["id"] for f in out] + [0]) + 1
     for url, name in SECURITY_FILTERS:
+        if url == _TIF_MINI and any(_TIF_BIGGER.search(f["url"]) for f in out):
+            continue
         if url not in [f["url"] for f in out]:
             out.append({"enabled": True, "url": url, "name": name, "id": next_id})
             next_id += 1
