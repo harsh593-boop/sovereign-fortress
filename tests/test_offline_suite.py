@@ -1246,6 +1246,70 @@ class KeyRotationTests(unittest.TestCase):
                     self.assertEqual((out["applied"], now), ([], old))
 
 
+class PqSteerTests(unittest.TestCase):
+    """sing-box's urltest keeps its pick until it fails, so one failed check left 'auto' on
+    VLESS-Reality (not post-quantum) for the session (seen live). The Windows watchdog points the
+    picker at the post-quantum group when that answers twice, and back at auto after two failures."""
+
+    PS1 = ROOT / "client" / "windows" / "fortress.ps1"
+
+    def _run(self, proxy_now: str, auto_now: str, pq_results: list[bool], protocol: str = "auto",
+             mode: str = "full", secret: str = "ab" * 32) -> dict:
+        if os.name != "nt":
+            self.skipTest("PowerShell on Windows")
+        with tempfile.TemporaryDirectory() as td:
+            sf = pathlib.Path(td) / "secret.txt"
+            sf.write_text(secret, encoding="utf-8")
+            results = "@(" + ",".join("$true" if r else "$false" for r in pq_results) + ")"
+            pre = (f"$ClashSecretFile='{sf}'; $global:puts=@(); $global:pq={results}; $global:n=0\n"
+                   "function Start-Sleep { }\n"
+                   "function Invoke-ClashApi($Method, $Path, $Secret, $Body) {\n"
+                   f"  if ($Secret -ne '{secret}') {{ return $null }}\n"
+                   f"  if ($Method -eq 'GET' -and $Path -eq '/proxies/proxy') {{ return [pscustomobject]@{{ now = '{proxy_now}' }} }}\n"
+                   f"  if ($Method -eq 'GET' -and $Path -eq '/proxies/auto') {{ return [pscustomobject]@{{ now = '{auto_now}' }} }}\n"
+                   "  if ($Method -eq 'GET' -and $Path -like '/proxies/pq-fastest/delay?*') {\n"
+                   "    $ok = $global:n -lt $global:pq.Count -and $global:pq[$global:n]; $global:n++\n"
+                   "    if ($ok) { return [pscustomobject]@{ delay = 120 } } else { return $null } }\n"
+                   "  if ($Method -eq 'PUT' -and $Path -eq '/proxies/proxy') { $global:puts += $Body; return [pscustomobject]@{ ok = $true } }\n"
+                   "  return $null }\n")
+            call = (f"$r = Invoke-PqSteer ([pscustomobject]@{{ protocol = '{protocol}'; mode = '{mode}' }})\n"
+                    "@{ r = [string]$r; puts = @($global:puts); tests = $global:n } | ConvertTo-Json -Compress")
+            res = _run_ps_functions(self.PS1, ["Test-PqGroup", "Invoke-PqSteer"], call, pre)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            return json.loads(res.stdout.strip().splitlines()[-1])
+
+    def test_stuck_auto_moves_to_post_quantum_when_it_answers_twice(self) -> None:
+        out = self._run("auto", "vless-reality", [True, True])
+        self.assertEqual((out["puts"], out["tests"]), (['{"name":"pq-fastest"}'], 2))
+        self.assertIn("auto was on vless-reality", out["r"])
+
+    def test_no_move_unless_post_quantum_answers_twice(self) -> None:
+        for results in ([False], [True, False]):
+            out = self._run("auto", "cdn-vmess", results)
+            self.assertEqual((out["puts"], out["r"]), ([], ""), results)
+
+    def test_nothing_when_auto_already_post_quantum_or_another_choice(self) -> None:
+        for args in (("auto", "pq-fastest", [True, True]), ("vless-reality", "", [True, True])):
+            out = self._run(*args)
+            self.assertEqual((out["puts"], out["tests"]), ([], 0), args)
+        for kw in ({"protocol": "stealth"}, {"mode": "dns-only"}, {"secret": "short"}):
+            out = self._run("auto", "vless-reality", [True, True], **kw)
+            self.assertEqual((out["puts"], out["tests"]), ([], 0), kw)
+
+    def test_steered_goes_back_to_auto_after_two_failures(self) -> None:
+        out = self._run("pq-fastest", "", [True, False, False])
+        self.assertEqual(out["puts"], ['{"name":"auto"}'])
+        self.assertIn("back to auto", out["r"])
+        out = self._run("pq-fastest", "", [False, True, False])   # one failure at a time: stays
+        self.assertEqual((out["puts"], out["tests"]), ([], 3))
+
+    def test_watchdog_runs_it_only_while_the_core_runs(self) -> None:
+        src = self.PS1.read_text(encoding="utf-8")
+        body = src[src.index("function Invoke-Watch {"):src.index("function Set-KillSwitch")]
+        self.assertIn("if ($svc.Status -eq 'Running') {\n                $did = Invoke-PqSteer $pub", body)
+        self.assertIn("$req.Proxy = $null", src, "the local API is never reached through a proxy")
+
+
 class WstunnelPathSecretTests(unittest.TestCase):
     """S12: wstunnel accepts only a secret upgrade path, delivered via a RAM-only env file."""
 
@@ -5359,7 +5423,9 @@ class ProtocolPickerTests(unittest.TestCase):
                 phone = label.startswith("portal")
                 # Phones always have WireGuard to pick; Windows only the WireGuard chosen.
                 picker = [*members, *(["wg"] if phone else [])]
-                self.assertEqual(g["proxy"], {"type": "selector", "tag": "proxy", "outbounds": ["auto", "stealth", "quantum-safe", *picker],
+                # Windows' watchdog may point the picker at the post-quantum group (Invoke-PqSteer).
+                steer = [] if phone else ["pq-fastest"]
+                self.assertEqual(g["proxy"], {"type": "selector", "tag": "proxy", "outbounds": ["auto", "stealth", "quantum-safe", *steer, *picker],
                                               "default": "auto", "interrupt_exist_connections": True}, label)
                 # pq-fastest: the post-quantum protocols, UDP and TCP, the fastest that works here
                 pq = ["hy2-std", "tuic-v5", "hy2-sal", *(["anytls"] if "anytls" in members else [])]

@@ -1547,16 +1547,103 @@ function Show-FortressToast([string]$Text) {
     }
 }
 
+function Invoke-ClashApi([string]$Method, [string]$Path, [string]$Secret, [string]$Body = '', [int]$TimeoutMs = 9000) {
+    # sing-box's local status API (127.0.0.1 only), never through a proxy; $null when it fails.
+    try {
+        $req = [System.Net.HttpWebRequest]::Create("http://$ClashController$Path")
+        $req.Method = $Method
+        $req.Proxy = $null
+        $req.Timeout = $TimeoutMs
+        $req.ReadWriteTimeout = $TimeoutMs
+        $req.Headers.Add('Authorization', "Bearer $Secret")
+        if ($Body) {
+            $bytes = [System.Text.Encoding]::UTF8.GetBytes($Body)
+            $req.ContentType = 'application/json'
+            $req.ContentLength = $bytes.Length
+            $stream = $req.GetRequestStream()
+            try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Close() }
+        }
+        $resp = $req.GetResponse()
+        try { $text = (New-Object System.IO.StreamReader($resp.GetResponseStream())).ReadToEnd() } finally { $resp.Close() }
+        if ($text.Trim()) { return ($text | ConvertFrom-Json) }
+        return [pscustomobject]@{ ok = $true }
+    } catch { return $null }
+}
+
+function Test-PqGroup([string]$Secret) {
+    # One check of the post-quantum group (its fastest member), as sing-box's own checks do it.
+    $q = 'timeout=5000&url=' + [uri]::EscapeDataString('https://www.gstatic.com/generate_204')
+    $d = Invoke-ClashApi 'GET' "/proxies/pq-fastest/delay?$q" $Secret
+    return [bool]($d -and [int]$d.delay -gt 0)
+}
+
+function Invoke-PqSteer($Pub, [int]$Checks = 3, [int]$PauseSec = 15) {
+    # 'auto' tries the post-quantum routes first, but sing-box keeps whatever it picked until that
+    # fails: one failed check (at start-up, or during a short outage) leaves it on VLESS-Reality,
+    # which is not post-quantum, until the next reconnect. While the choice is auto, this points
+    # the picker at the post-quantum group once that answers again (twice in a row), and back at
+    # auto when it stops answering (twice in a row). Nothing restarts; without this watcher
+    # (before anyone logs in) auto works as before. Returns what it changed, or ''.
+    if ([string]$Pub.protocol -ne 'auto' -or [string]$Pub.mode -notin @('full', 'traffic')) { return '' }
+    try { $secret = (Get-Content -Path $ClashSecretFile -Raw -ErrorAction Stop).Trim() } catch { return '' }
+    if ($secret -notmatch '^[0-9a-f]{64}$') { return '' }
+    $now = [string](Invoke-ClashApi 'GET' '/proxies/proxy' $secret).now
+    if ($now -eq 'auto') {
+        $inner = [string](Invoke-ClashApi 'GET' '/proxies/auto' $secret).now
+        if (-not $inner -or $inner -eq 'pq-fastest') { return '' }
+        if (-not (Test-PqGroup $secret)) { return '' }
+        Start-Sleep -Seconds 5
+        if (-not (Test-PqGroup $secret)) { return '' }
+        if (Invoke-ClashApi 'PUT' '/proxies/proxy' $secret '{"name":"pq-fastest"}') {
+            return "auto was on $inner; post-quantum routes answer again, so they carry the traffic"
+        }
+        return ''
+    }
+    if ($now -ne 'pq-fastest') { return '' }
+    $fails = 0
+    for ($i = 0; $i -lt $Checks; $i++) {
+        if ($i) { Start-Sleep -Seconds $PauseSec }
+        if (Test-PqGroup $secret) { $fails = 0; continue }
+        $fails++
+        if ($fails -ge 2) {
+            if (Invoke-ClashApi 'PUT' '/proxies/proxy' $secret '{"name":"auto"}') {
+                return 'post-quantum routes stopped answering: back to auto (it falls back to VLESS-Reality or the backup route)'
+            }
+            return ''
+        }
+    }
+    return ''
+}
+
+function Write-SteerLog([string]$Text) {
+    # Per-user (the watchdog cannot write the admin-only log folder); no secrets; kept small.
+    try {
+        $log = "$env:LOCALAPPDATA\SovereignFortress\pq-steer.log"
+        New-Item -ItemType Directory -Path (Split-Path $log) -Force | Out-Null
+        if ((Test-Path $log) -and (Get-Item $log).Length -gt 65536) {
+            [System.IO.File]::WriteAllLines($log, [string[]](Get-Content -Path $log -Tail 200), [System.Text.UTF8Encoding]::new($false))
+        }
+        [System.IO.File]::AppendAllText($log, "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $Text`r`n", [System.Text.UTF8Encoding]::new($false))
+    } catch { }
+}
+
 function Invoke-Watch {
     # B8: per-user watchdog (every minute). If a mode is active but the core service stays
     # down, say so, at most once every 10 minutes. F9: also when the start-up mode could not
-    # start yet (the start-up task keeps trying).
+    # start yet (the start-up task keeps trying). While it runs, 'auto' is kept on the
+    # post-quantum routes whenever they work (Invoke-PqSteer).
     $pub = Read-PublicStatus
     if (-not $pub) { return }
     $startup = [string]$pub.startup_mode
     if ($pub.mode -in @('full', 'traffic')) {
         $svc = Get-Service -Name $CoreSvc -ErrorAction SilentlyContinue
-        if ($svc -and $svc.Status -in @('Running', 'StartPending')) { return }
+        if ($svc -and $svc.Status -in @('Running', 'StartPending')) {
+            if ($svc.Status -eq 'Running') {
+                $did = Invoke-PqSteer $pub
+                if ($did) { Write-SteerLog $did }
+            }
+            return
+        }
         $boot = (Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue).LastBootUpTime
         if ($boot -and ((Get-Date) - $boot).TotalMinutes -lt 4 -and $startup -eq $pub.mode) {
             return   # F9: just after a restart the start-up task is still connecting; no alarm yet
