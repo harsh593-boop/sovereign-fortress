@@ -22,7 +22,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import random
+import secrets
 import shutil
 import socket
 import ssl
@@ -123,7 +123,7 @@ def newest(a: str) -> tuple[str, str, str]:
 def dns_ok(timeout: float = 120) -> bool:
     """AdGuard answers on 127.0.0.1 with DNSSEC working (signed name: AD; broken name: SERVFAIL)."""
     def ask(name: str) -> tuple[int, bool]:
-        q = struct.pack("!HHHHHH", random.randint(0, 65535), 0x0100, 1, 0, 0, 1)
+        q = struct.pack("!HHHHHH", secrets.randbits(16), 0x0100, 1, 0, 0, 1)
         q += b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\0" + struct.pack("!HH", 1, 1)
         q += b"\0" + struct.pack("!HHIH", 41, 1232, 0x8000, 0)
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

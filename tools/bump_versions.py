@@ -96,8 +96,15 @@ def _ctx() -> ssl.SSLContext:
         return ssl.create_default_context()
 
 
+def _https_only(url: str) -> str:
+    """Every download is HTTPS: never plain http://, file:// or another scheme urllib knows."""
+    if not url.lower().startswith("https://"):
+        raise ValueError(f"refusing a non-HTTPS URL: {url[:80]}")
+    return url
+
+
 def _get(url: str, timeout: int = 300) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": "sovereign-fortress-bump/1"})
+    req = urllib.request.Request(_https_only(url), headers={"User-Agent": "sovereign-fortress-bump/1"})
     with urllib.request.urlopen(req, context=_ctx(), timeout=timeout) as r:
         return r.read()
 
@@ -113,7 +120,7 @@ ADGUARD_SITE = "https://static.adtidy.org/adguardhome/release/"
 def download(url: str, dest: pathlib.Path) -> tuple[str, str]:
     """Save `url` to dest; return its (sha256, sha512)."""
     h256, h512 = hashlib.sha256(), hashlib.sha512()
-    req = urllib.request.Request(url, headers={"User-Agent": "sovereign-fortress-bump/1"})
+    req = urllib.request.Request(_https_only(url), headers={"User-Agent": "sovereign-fortress-bump/1"})
     with urllib.request.urlopen(req, context=_ctx(), timeout=300) as r, dest.open("wb") as f:
         while chunk := r.read(1 << 20):
             h256.update(chunk)

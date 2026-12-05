@@ -302,7 +302,7 @@ Phones use the official sing-box app (or NekoBox / WireGuard) with profiles down
   - tests the vault, the portal, the rule order of every profile and the Windows mode logic;
   - runs a real sing-box client and server through a CDN-like relay on localhost.
 
-  The suite runs on Windows and Linux; tests that need Windows PowerShell skip where it does not exist, and a test enforces that they all do. CI also runs the privacy gate, shellcheck and gitleaks, and a separate workflow runs CodeQL, Bandit and the OpenSSF Scorecard (results in the repository's Security tab).
+  The suite runs on Windows and Linux; tests that need Windows PowerShell skip where it does not exist, and a test enforces that they all do. CI also runs the privacy gate, shellcheck and gitleaks, and a separate workflow runs CodeQL, Bandit, Semgrep, zizmor, pip-audit, govulncheck on the pinned Go binaries and the OpenSSF Scorecard (results in the repository's Security tab).
 - **Network-namespace labs** (`tests/lab_*.sh`, Linux, root): the public DNS hardening (including forged forwarding headers), the firewall migration and per-device logins, run with the real programs in throwaway namespaces.
 - **Live verification** (`tests/verify_live.py`):
   - **Server, from outside:** listeners, certificates, decoy, subscriptions, every Fortress DNS protocol with valid, invalid and missing client IDs, old TLS versions, the backup route and a slow-client flood.

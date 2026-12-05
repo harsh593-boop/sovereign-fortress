@@ -840,7 +840,9 @@ def seal_vault(bundle: dict, passphrase: str | None, out_path: pathlib.Path | No
             raise ValueError("seal_vault needs a passphrase or a salt+key pair")
         salt = new_kdf_header()
         key = _derive_key(passphrase, salt)
-    assert salt is not None and len(salt) in (16, _ARGON2_HDR.size + 16) and len(key) == 32
+    # A real check, not an assert: `python -O` would skip an assert and seal with a bad key.
+    if salt is None or len(salt) not in (16, _ARGON2_HDR.size + 16) or len(key) != 32:
+        raise ValueError("seal_vault: invalid salt or key")
     nonce = os.urandom(12)
     plaintext = json.dumps(bundle, sort_keys=True).encode("utf-8")
     if len(salt) == 16:

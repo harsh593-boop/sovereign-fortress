@@ -3716,6 +3716,15 @@ class WindowsFailClosedTests(unittest.TestCase):
                 sync.fetch_verified("https://example.invalid/x", s256, "0" * 128)
             with self.assertRaisesRegex(RuntimeError, "no SHA-512"):
                 sync.fetch_verified("https://example.invalid/x", s256)
+            # Only HTTPS: never plain http:// or file:// (keys and binaries must not travel in clear).
+            for bad in ("http://example.invalid/x", "file:///etc/passwd", "ftp://example.invalid/x"):
+                with self.subTest(url=bad), self.assertRaises(SystemExit):
+                    sync.fetch_verified(bad, s256, s512)
+                with self.subTest(url=bad), self.assertRaises(SystemExit):
+                    sync.fetch_params_https(bad)
+        bump = _load_mod("bump_versions_https", ROOT / "tools" / "bump_versions.py")
+        with self.assertRaisesRegex(ValueError, "non-HTTPS"):
+            bump._get("file:///etc/passwd")
 
 
 class PrivacyScannerTests(unittest.TestCase):
@@ -4030,7 +4039,8 @@ class DocumentationTests(unittest.TestCase):
             for u in uses:
                 self.assertRegex(u, r"@[0-9a-f]{40}$", f"{f.name}: {u}: pin every action to a commit")
         for needle in ("codeql-action/init", "bandit[sarif]==", "ossf/scorecard-action", "publish_results: false",
-                       "persist-credentials: false"):
+                       "persist-credentials: false", "pip-audit==", "semgrep==", "--metrics off", "zizmor==",
+                       "govulncheck@v", "sha512sum -c -"):
             self.assertIn(needle, wf)
         self.assertNotIn("id-token: write", wf)   # nothing is published outside this repository
 

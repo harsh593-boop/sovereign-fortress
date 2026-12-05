@@ -432,8 +432,15 @@ def _tls_context() -> ssl.SSLContext:
         return ssl.create_default_context()
 
 
+def _https_only(url: str) -> str:
+    """Keys and binaries travel only over HTTPS: never plain http://, file:// or another scheme."""
+    if not url.lower().startswith("https://"):
+        raise SystemExit(f"refusing a non-HTTPS URL: {url[:80]}")
+    return url
+
+
 def fetch_params_https(url: str) -> dict:
-    req = urllib.request.Request(url, headers={"User-Agent": "SovereignFortress/3"})
+    req = urllib.request.Request(_https_only(url), headers={"User-Agent": "SovereignFortress/3"})
     try:
         with urllib.request.urlopen(req, context=_tls_context(), timeout=15) as r:
             return json.loads(r.read().decode("utf-8"))
@@ -452,7 +459,7 @@ def fetch_verified(url: str, sha256: str, sha512: str = "", attempts: int = 4) -
     last: Exception | None = None
     for _ in range(attempts):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "SovereignFortress/3"})
+            req = urllib.request.Request(_https_only(url), headers={"User-Agent": "SovereignFortress/3"})
             with urllib.request.urlopen(req, context=_tls_context(), timeout=300) as r:
                 blob = r.read()
             break

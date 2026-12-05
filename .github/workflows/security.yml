@@ -5,6 +5,10 @@
 # (code scanning); they do not fail the build. Every action is pinned to a commit.
 #   CodeQL     GitHub's code analysis for the Python code and the workflows themselves
 #   Bandit     PyCQA's security linter for Python (server, tools, Windows window)
+#   pip-audit  PyPA's check of the Python dependencies against known vulnerabilities (fails the run)
+#   Semgrep    open security rules for Python, shell, secrets and workflows (no telemetry)
+#   zizmor     security problems in these GitHub Actions workflows
+#   govulncheck  known Go vulnerabilities in the exact pinned sing-box, lego and AdGuard Home
 #   Scorecard  OpenSSF's check of the repository's security practices (main branch only;
 #              results stay in this repository, nothing is published to OpenSSF)
 name: security
@@ -63,6 +67,116 @@ jobs:
         with:
           sarif_file: bandit.sarif
           category: bandit
+
+  deps:
+    # PyPA pip-audit: known vulnerabilities in the Python packages requirements.txt allows.
+    # This one fails the run: a vulnerable dependency must be fixed, not filed away.
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: pip-audit (pinned)
+        run: |
+          python -m pip install "pip-audit==2.10.1"
+          pip-audit --progress-spinner off -r requirements.txt
+
+  semgrep:
+    # Semgrep's open rules for Python, shell scripts, secrets and workflows. --metrics off: no telemetry.
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Semgrep (pinned)
+        run: |
+          python -m pip install "semgrep==1.188.0"
+          semgrep scan --metrics off --config p/security-audit --config p/python --config p/bash \
+            --config p/secrets --config p/github-actions --sarif -o semgrep.sarif .
+      - uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: semgrep.sarif
+          category: semgrep
+
+  zizmor:
+    # zizmor: security problems in the GitHub Actions workflows themselves (offline audits only).
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: zizmor (pinned)
+        run: |
+          python -m pip install "zizmor==1.33.1"
+          zizmor --offline --no-exit-codes --format sarif .github/workflows > zizmor.sarif
+      - uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: zizmor.sarif
+          category: zizmor
+
+  govulncheck:
+    # Go's govulncheck on the exact pinned server binaries (sing-box, lego, AdGuard Home): known
+    # vulnerabilities in the code they were built from, including the Go version they used.
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+      - name: Pinned binaries (server/binaries.lock) and govulncheck
+        run: |
+          set -euo pipefail
+          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+          pin() { sed -n "s/^$1=//p" server/binaries.lock; }
+          fetch() {  # url sha256 sha512 out
+            curl -fsSL --retry 3 -o "$4" "$1"
+            echo "$2  $4" | sha256sum -c -
+            echo "$3  $4" | sha512sum -c -
+          }
+          d="$RUNNER_TEMP/gv"; mkdir -p "$d/sb" "$d/lego" "$d/agh"
+          v="$(pin SINGBOX_VER)"
+          fetch "https://github.com/SagerNet/sing-box/releases/download/v${v}/sing-box-${v}-linux-amd64.tar.gz" \
+            "$(pin SINGBOX_LINUX_AMD64_SHA256)" "$(pin SINGBOX_LINUX_AMD64_SHA512)" "$d/sb.tgz"
+          v="$(pin LEGO_VER)"
+          fetch "https://github.com/go-acme/lego/releases/download/v${v}/lego_v${v}_linux_amd64.tar.gz" \
+            "$(pin LEGO_LINUX_AMD64_SHA256)" "$(pin LEGO_LINUX_AMD64_SHA512)" "$d/lego.tgz"
+          v="$(pin ADGUARD_VER)"
+          fetch "https://github.com/AdguardTeam/AdGuardHome/releases/download/v${v}/AdGuardHome_linux_amd64.tar.gz" \
+            "$(pin ADGUARD_LINUX_AMD64_SHA256)" "$(pin ADGUARD_LINUX_AMD64_SHA512)" "$d/agh.tgz"
+          tar -xzf "$d/sb.tgz" -C "$d/sb"; tar -xzf "$d/lego.tgz" -C "$d/lego"; tar -xzf "$d/agh.tgz" -C "$d/agh"
+          for b in "$d/sb:sing-box" "$d/lego:lego" "$d/agh:AdGuardHome"; do
+            bin="$(find "${b%%:*}" -type f -name "${b##*:}" | head -n 1)"
+            echo "== ${b##*:}"; "$(go env GOPATH)/bin/govulncheck" -mode=binary "$bin" || true
+            "$(go env GOPATH)/bin/govulncheck" -mode=binary -format sarif "$bin" > "$d/${b##*:}.sarif"
+          done
+          mkdir -p govuln && cp "$d"/*.sarif govuln/
+      - uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: govuln
+          category: govulncheck
 
   scorecard:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
