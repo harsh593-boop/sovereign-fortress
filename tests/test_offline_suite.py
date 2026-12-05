@@ -4042,6 +4042,9 @@ class DocumentationTests(unittest.TestCase):
                        "persist-credentials: false", "pip-audit==", "semgrep==", "--metrics off", "zizmor==",
                        "govulncheck@v", "sha512sum -c -"):
             self.assertIn(needle, wf)
+        # Semgrep stops with exit code 7 on a rule set that does not exist (p/bash does not).
+        for rules in re.findall(r"--config (p/[\w-]+)", wf):
+            self.assertIn(rules, ("p/security-audit", "p/python", "p/secrets", "p/github-actions"), rules)
         self.assertNotIn("id-token: write", wf)   # nothing is published outside this repository
 
     def test_public_pages_carry_no_fix_plan_codes(self) -> None:

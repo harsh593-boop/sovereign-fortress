@@ -102,7 +102,7 @@ jobs:
       - name: Semgrep (pinned)
         run: |
           python -m pip install "semgrep==1.188.0"
-          semgrep scan --metrics off --config p/security-audit --config p/python --config p/bash \
+          semgrep scan --metrics off --config p/security-audit --config p/python \
             --config p/secrets --config p/github-actions --sarif -o semgrep.sarif .
       - uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
@@ -134,10 +134,11 @@ jobs:
   govulncheck:
     # Go's govulncheck on the exact pinned server binaries (sing-box, lego, AdGuard Home): known
     # vulnerabilities in the code they were built from, including the Go version they used.
+    # They are fixed by newer upstream releases (tools/bump_versions.py), so the report goes to
+    # the run's summary page and does not fail the run. (Its SARIF is rejected by code scanning.)
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      security-events: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -169,14 +170,12 @@ jobs:
           tar -xzf "$d/sb.tgz" -C "$d/sb"; tar -xzf "$d/lego.tgz" -C "$d/lego"; tar -xzf "$d/agh.tgz" -C "$d/agh"
           for b in "$d/sb:sing-box" "$d/lego:lego" "$d/agh:AdGuardHome"; do
             bin="$(find "${b%%:*}" -type f -name "${b##*:}" | head -n 1)"
-            echo "== ${b##*:}"; "$(go env GOPATH)/bin/govulncheck" -mode=binary "$bin" || true
-            "$(go env GOPATH)/bin/govulncheck" -mode=binary -format sarif "$bin" > "$d/${b##*:}.sarif"
+            out="$("$(go env GOPATH)/bin/govulncheck" -mode=binary "$bin" 2>&1 || true)"
+            echo "== ${b##*:}"; echo "$out"
+            { echo "### ${b##*:}"; echo '```'
+              echo "$out" | grep -E '^(Vulnerability #|  *Found in:|  *Fixed in:|No vulnerabilities)' || echo "(no report)"
+              echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           done
-          mkdir -p govuln && cp "$d"/*.sarif govuln/
-      - uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
-        with:
-          sarif_file: govuln
-          category: govulncheck
 
   scorecard:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
