@@ -61,6 +61,8 @@ def vtuple(v: str) -> tuple[int, ...]:
 
 
 def fetch(url: str, limit: int = 2 << 20) -> bytes:
+    if not url.lower().startswith("https://"):   # never plain http://, file:// or another scheme
+        raise ValueError(f"refusing a non-HTTPS URL: {url[:80]}")
     req = urllib.request.Request(url, headers={"User-Agent": "fortress-agh-update", "Accept": "*/*"})
     with urllib.request.urlopen(req, context=ssl.create_default_context(), timeout=60) as r:
         data = r.read(limit + 1)
