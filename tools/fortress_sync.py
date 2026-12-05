@@ -41,6 +41,7 @@ import shutil
 import ssl
 import sys
 import tarfile
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -430,8 +431,15 @@ def _tls_context() -> ssl.SSLContext:
 
 def fetch_params_https(url: str) -> dict:
     req = urllib.request.Request(url, headers={"User-Agent": "SovereignFortress/3"})
-    with urllib.request.urlopen(req, context=_tls_context(), timeout=15) as r:
-        return json.loads(r.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, context=_tls_context(), timeout=15) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except (ssl.SSLError, urllib.error.URLError, ConnectionError) as e:
+        if ssl.OPENSSL_VERSION_INFO < (3, 5):
+            # The portal accepts only post-quantum key exchange (portal_pq_only), from OpenSSL 3.5 on.
+            raise SystemExit(f"could not reach the portal ({e}). It accepts only post-quantum key exchange, which this "
+                             f"Python's {ssl.OPENSSL_VERSION} lacks: use Python 3.14.6 or newer, or sync over SSH.") from e
+        raise
 
 
 def fetch_verified(url: str, sha256: str, attempts: int = 4) -> bytes:

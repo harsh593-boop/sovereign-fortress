@@ -155,6 +155,11 @@ pq_quic_only = true
 # PuTTY) could no longer log in; Fortress's own tools can. Needs OpenSSH 9.9+ on the server
 # (Ubuntu 26.04), otherwise it is skipped with a warning. deploy.sh reads FORTRESS_SSH_PQ_ONLY.
 ssh_pq_only = false
+# The portal hands out every key, so it accepts only X25519MLKEM768: sing-box apps, current
+# browsers and Python 3.14.6 or newer (OpenSSL 3.5) can; Python with OpenSSL 3.0 (Windows Python
+# 3.12) cannot. Needs OpenSSL 3.5 on the server (Ubuntu 26.04); a real handshake checks it after
+# each deploy and undoes it if it fails. deploy.sh reads FORTRESS_PORTAL_PQ_ONLY.
+portal_pq_only = true
 
 # Devices that get their own ClientID. The public resolver answers only these (and the VPN).
 # Names: 1-20 of a-z, 0-9 and "-". deploy.sh adds names that are missing (FORTRESS_DEVICES,

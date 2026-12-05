@@ -301,6 +301,11 @@ def verify_server(p: dict, admin_lockout: bool = False) -> list[str]:
     tok = p["sub_token"]
 
     print(f"\n=== SERVER LIVE SUITE ({domain} / {ipv4}) ===")
+    if p.get("portal_pq_only", True) and ssl.OPENSSL_VERSION_INFO < (3, 5):
+        # The portal accepts only X25519MLKEM768, which OpenSSL has from 3.5 on.
+        print(f"  [FAIL] this Python ({sys.version.split()[0]}, {ssl.OPENSSL_VERSION}) has no post-quantum key exchange,"
+              " and the portal accepts nothing else: run this with Python 3.14.6 or newer (OpenSSL 3.5)")
+        failures.append("this Python cannot reach the post-quantum-only portal")
 
     # 1. Trusted TLS Decoy
     try:
@@ -467,8 +472,9 @@ def portal_issues_tickets(host: str, port: int, timeout: float = 8.0) -> bool:
 
 def verify_post_quantum(p: dict) -> list[str]:
     """Which key exchange each TLS listener picks for a client that offers post-quantum
-    X25519MLKEM768. Reported, not failed: it depends on the server's OS (Ubuntu 26.04's
-    OpenSSL 3.5 for the portal) and on each program's TLS library. The session-ticket check fails."""
+    X25519MLKEM768. Reported, not failed: it depends on the server's OS and on each program's TLS
+    library. Except the portal with portal_pq_only (it hands out every key), Hysteria 2 / TUIC and
+    the session-ticket check, which fail."""
     failures: list[str] = []
     ip, domain, pport = p["server_ipv4"], p["domain"], p["portal_port"]
     print("\n  --- Post-quantum key exchange and forward secrecy ---")
@@ -511,10 +517,24 @@ def verify_post_quantum(p: dict) -> list[str]:
             got = tls13_group(ip, port, sni)
         except OSError as e:
             got = f"error: {e}"
+        required = label == "portal" and p.get("portal_pq_only", True)
         if got == "X25519MLKEM768":
             print(f"  [PASS] {label} ({port}): post-quantum key exchange X25519MLKEM768")
+        elif required:
+            print(f"  [FAIL] {label} ({port}): not post-quantum ({got})")
+            failures.append(f"{label}: not post-quantum")
         else:
             print(f"  [INFO] {label} ({port}): not post-quantum yet ({got})")
+        if required:
+            # The portal hands out every key: a client that offers only X25519 must be refused.
+            try:
+                got = tls13_group(ip, port, sni, post_quantum=False)
+            except OSError as e:
+                got = f"error: {e}"
+            ok = got == "alert" or got.startswith("error")
+            print(f"  [{'PASS' if ok else 'FAIL'}] {label} refuses a client that offers only classical X25519: {got}")
+            if not ok:
+                failures.append(f"{label} let a classical-only client in")
     try:
         tickets = portal_issues_tickets(domain, pport)
         ok = not tickets

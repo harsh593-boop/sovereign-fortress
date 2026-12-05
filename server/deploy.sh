@@ -50,6 +50,11 @@
 #                              (mlkem768x25519, sntrup761x25519). Clients without it, such as Windows'
 #                              built-in ssh 9.5, can then no longer log in (empty = keep). Needs an
 #                              OpenSSH with mlkem768x25519-sha256 (9.9+; Ubuntu 26.04), else skipped.
+#   FORTRESS_PORTAL_PQ_ONLY    true (default) | false: the portal (it hands out every key) accepts only
+#                              X25519MLKEM768. Needs OpenSSL 3.5 on the server (Ubuntu 26.04), else
+#                              skipped; checked with a real handshake after the start, undone if it fails.
+#                              Python with OpenSSL 3.0 (Windows Python before 3.14.6) can then no longer
+#                              fetch from the portal (empty = keep).
 #   FORTRESS_SKIP_REALITY_CHECK=1
 set -euo pipefail
 
@@ -148,6 +153,7 @@ SETTING_ARGS=(--domain "$DOMAIN" --ipv4 "$SERVER_IPV4" --sni "$REALITY_SNI" --ne
               --duckdns-follow-ip "${FORTRESS_DUCKDNS_FOLLOW_IP:-}" --dns-provider "$DNS_PROVIDER"
               --dns-resolver "${FORTRESS_DNS_RESOLVER:-}" --ipv6 "${FORTRESS_IPV6:-}" --pq-tcp "${FORTRESS_PQ_TCP:-}"
               --pq-quic-only "${FORTRESS_PQ_QUIC_ONLY:-}" --ssh-pq-only "${FORTRESS_SSH_PQ_ONLY:-}"
+              --portal-pq-only "${FORTRESS_PORTAL_PQ_ONLY:-}"
               --acme-email "${FORTRESS_ACME_EMAIL:-}" --cdn-host "${FORTRESS_CDN_HOST:-}" "${APPLY_FLAG[@]}")
 
 # B3: on an existing deployment, prove the passphrase opens the vault and the settings match
@@ -252,6 +258,7 @@ feature cdn && CDN_ON=1
 feature dns_recursive && UNBOUND_WANTED=1
 IPV6_ON=0; feature ipv6 && IPV6_ON=1
 SSH_PQ=0; feature ssh_pq_only && SSH_PQ=1
+PORTAL_PQ=0; feature portal_pq_only && PORTAL_PQ=1
 UNBOUND_CONF="${RAM_DIR}/unbound/unbound.conf"
 NGINX_CONF="${RAM_DIR}/nginx/nginx.conf"
 NGINX_PID_ARG="pid /run/fortress-nginx/nginx.pid;"
@@ -778,6 +785,29 @@ if (( SYSTEM_DOT )); then
     fw_apply
   fi
 fi
+# The portal hands out every key; with portal_pq_only it accepts only X25519MLKEM768. Its own
+# OPENSSL_CONF sets the groups for the portal alone (Python's ssl has no setting for them before
+# 3.15). Only where this OpenSSL has ML-KEM (3.5+); a real handshake after the start confirms it.
+PORTAL_PQ_DROPIN=/etc/systemd/system/fortress-portal.service.d/10-fortress-pq.conf
+PORTAL_PQ_CNF=/etc/fortress-portal-openssl.cnf
+if (( PORTAL_PQ )) && python3 -c 'import ssl, sys; sys.exit(ssl.OPENSSL_VERSION_INFO < (3, 5))'; then
+  cat >"$PORTAL_PQ_CNF" <<'EOF'
+# Sovereign Fortress (portal_pq_only): the portal accepts only post-quantum key exchange.
+openssl_conf = fortress_portal_init
+[fortress_portal_init]
+ssl_conf = fortress_portal_ssl
+[fortress_portal_ssl]
+system_default = fortress_portal_tls
+[fortress_portal_tls]
+Groups = X25519MLKEM768
+EOF
+  chmod 0644 "$PORTAL_PQ_CNF"
+  install -d -m 0755 "${PORTAL_PQ_DROPIN%/*}"
+  printf '[Service]\nEnvironment=OPENSSL_CONF=%s\n' "$PORTAL_PQ_CNF" >"$PORTAL_PQ_DROPIN"
+else
+  (( PORTAL_PQ )) && echo "WARNING: portal_pq_only is on, but this server's OpenSSL has no ML-KEM (needs 3.5+, Ubuntu 26.04); the portal also accepts classical X25519." >&2
+  rm -f "$PORTAL_PQ_DROPIN"
+fi
 systemctl daemon-reload
 systemctl enable fortress-dns-vip.service
 systemctl restart fortress-dns-vip.service
@@ -844,6 +874,22 @@ fi
 if (( CDN_ON )); then
   echo "  Backup route (F6): clients dial $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["cdn_host"])' "${RAM_DIR}/secrets.json"),"
   echo "    which must forward to https://${DOMAIN}/ (README: Backup route through a CDN). Re-sync clients."
+fi
+# Fail-safe for portal_pq_only: a post-quantum handshake must work, or the setting is undone.
+portal_hs() { timeout 10 openssl s_client -connect 127.0.0.1:8443 -servername "$DOMAIN" -groups "$1" -brief </dev/null >/dev/null 2>&1; }
+if [[ -f "$PORTAL_PQ_DROPIN" ]]; then
+  PORTAL_PQ_OK=0
+  for i in 1 2 3 4 5; do portal_hs X25519MLKEM768 && { PORTAL_PQ_OK=1; break; }; sleep 1; done
+  if (( ! PORTAL_PQ_OK )); then
+    rm -f "$PORTAL_PQ_DROPIN"
+    systemctl daemon-reload
+    systemctl restart fortress-portal.service
+    echo "WARNING: the portal did not answer a post-quantum handshake with portal_pq_only; undone, it accepts X25519 too." >&2
+  elif portal_hs X25519; then
+    echo "WARNING: portal_pq_only is set, but the portal still accepted classical X25519." >&2
+  else
+    echo "  Portal: post-quantum key exchange only (X25519MLKEM768)."
+  fi
 fi
 
 # SSH key exchange: post-quantum only when asked for (ssh_pq_only) and this OpenSSH has

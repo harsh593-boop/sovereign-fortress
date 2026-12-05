@@ -603,6 +603,7 @@ class CredentialHandlingTests(unittest.TestCase):
                                   "ipv6": "auto",   # IPv6 in the tunnels once the VPS has it
                                   "pq_tcp": True,   # AnyTLS: post-quantum over TCP 443
                                   "pq_quic_only": True, "ssh_pq_only": False,   # post-quantum required
+                                  "portal_pq_only": True,
                                   # F3: public DNS off until a second name is set
                                   "dns_domain": "", "doh_on_443": True, "admin_access": "public",
                                   "reality_target": "external", "dnscrypt_enabled": False,
@@ -905,7 +906,7 @@ class PerServiceIsolationTests(unittest.TestCase):
             vault, ram, sec = self._render(td, "fortress_vault_s10a")
             portal = json.loads((ram / "portal.json").read_text(encoding="utf-8"))
             self.assertEqual(set(portal) - {"device", "traffic_login", "device_params"},
-                             {*vault.CLIENT_KEYS, "ipv6", "server_ipv6", "anytls_host"})  # P8
+                             {*vault.CLIENT_KEYS, "ipv6", "server_ipv6", "anytls_host", "pq_quic_only", "portal_pq_only"})  # P8
             for k in self.SERVER_ONLY:
                 self.assertNotIn(k, portal)
             master = json.loads((ram / "secrets.json").read_text(encoding="utf-8"))
@@ -2742,7 +2743,7 @@ class PublicDnsStateTests(_VaultStateCase):
             self.vault.cmd_features(self.vault.build_parser().parse_args(["features"]))
         self.assertEqual(buf.getvalue().split(), ["public_dns=1", "public_doh=1", "doh_on_443=1",
                                                   "dns_domain=example-dns.duckdns.org", "dns_recursive=0",
-                                                  "ssh_pq_only=0", "anytls=1", "cdn=0", "nginx=1", "ipv6=0"])
+                                                  "ssh_pq_only=0", "portal_pq_only=1", "anytls=1", "cdn=0", "nginx=1", "ipv6=0"])
 
 
 class PublicDnsDeployTests(unittest.TestCase):
@@ -5829,7 +5830,75 @@ class PqRequiredTests(unittest.TestCase):
         self.assertIn('elif [[ -f "$SSH_PQ_DROPIN" ]]; then\n  rm -f "$SSH_PQ_DROPIN"', ssh)
         self.assertIn("try-reload-or-restart", ssh, "a reload never ends open sessions")
         server = tomllib.loads((ROOT / "fortress.example.toml").read_text(encoding="utf-8"))["server"]
-        self.assertEqual((server["pq_quic_only"], server["ssh_pq_only"]), (True, False))
+        self.assertEqual((server["pq_quic_only"], server["ssh_pq_only"], server["portal_pq_only"]), (True, False, True))
+
+    def test_deploy_guards_the_portal_setting(self) -> None:
+        deploy = (ROOT / "server" / "deploy.sh").read_text(encoding="utf-8")
+        self.assertIn('--portal-pq-only "${FORTRESS_PORTAL_PQ_ONLY:-}"', deploy)
+        self.assertIn("PORTAL_PQ=0; feature portal_pq_only && PORTAL_PQ=1", deploy)
+        # Written before the portal starts, only where OpenSSL has ML-KEM (3.5+).
+        setup = deploy[deploy.index("PORTAL_PQ_DROPIN="):]
+        self.assertLess(setup.index('Environment=OPENSSL_CONF=%s'), setup.index("systemctl daemon-reload"))
+        self.assertIn("ssl.OPENSSL_VERSION_INFO < (3, 5)", setup[:setup.index("systemctl daemon-reload")])
+        self.assertLess(deploy.index("PORTAL_PQ_DROPIN="), deploy.index('for u in "${SERVICES[@]}"'))
+        # After the start: a real post-quantum handshake, or the setting is undone.
+        check = deploy[deploy.index("portal_hs()"):deploy.index('echo "=== DEPLOY COMPLETE ==="')]
+        self.assertIn("portal_hs X25519MLKEM768", check)
+        undo = check[check.index("if (( ! PORTAL_PQ_OK ))"):check.index("elif portal_hs X25519")]
+        for step in ('rm -f "$PORTAL_PQ_DROPIN"', "systemctl daemon-reload", "systemctl restart fortress-portal.service"):
+            self.assertIn(step, undo)
+
+    def test_portal_openssl_conf_refuses_other_groups(self) -> None:
+        """The OPENSSL_CONF deploy.sh gives the portal really limits Python's TLS groups. This
+        machine's OpenSSL may lack ML-KEM, so the same file is tried with P-256 alone: a client
+        that offers only X25519 is then refused, and accepted without the file."""
+        deploy = (ROOT / "server" / "deploy.sh").read_text(encoding="utf-8")
+        cnf = re.search(r"cat >\"\$PORTAL_PQ_CNF\" <<'EOF'\n(.*?)\nEOF\n", deploy, re.S).group(1)
+        self.assertIn("Groups = X25519MLKEM768", cnf)
+        sys.path.insert(0, str(ROOT / "tests"))
+        try:
+            import verify_live
+        finally:
+            sys.path.pop(0)
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            _, ram, _ = _render_server(td, "fortress_vault_pqportal")
+            (tdp / "p256.cnf").write_text(cnf.replace("X25519MLKEM768", "P-256"), encoding="utf-8")
+            (tdp / "serve.py").write_text(
+                "import importlib.util, http.server, pathlib, sys\n"
+                "spec = importlib.util.spec_from_file_location('portal', sys.argv[1])\n"
+                "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+                "tls = pathlib.Path(sys.argv[3])\n"
+                "s = m.make_tls_server(int(sys.argv[2]), http.server.BaseHTTPRequestHandler, '127.0.0.1',"
+                " tls / 'fullchain.pem', tls / 'privkey.pem')\n"
+                "print('ready', flush=True)\n"
+                "s.serve_forever()\n", encoding="utf-8")
+
+            def group(conf: str | None) -> str:
+                with socket.socket() as s:
+                    s.bind(("127.0.0.1", 0))
+                    port = s.getsockname()[1]
+                env = {k: v for k, v in os.environ.items() if k != "OPENSSL_CONF"}
+                if conf:
+                    env["OPENSSL_CONF"] = conf
+                p = subprocess.Popen([sys.executable, str(tdp / "serve.py"), str(ROOT / "server" / "fortress-portal.py"),
+                                      str(port), str(ram / "tls")], env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                try:
+                    self.assertEqual(p.stdout.readline().strip(), "ready")
+                    for _ in range(20):
+                        try:
+                            return verify_live.tls13_group("127.0.0.1", port, "example.com", post_quantum=False)
+                        except ConnectionRefusedError:
+                            time.sleep(0.25)
+                    return "no listener"
+                finally:
+                    p.terminate()
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        p.wait(timeout=5)
+                    p.stdout.close()
+
+            self.assertEqual(group(None), "X25519", "without the file a classical client gets in")
+            self.assertEqual(group(str(tdp / "p256.cnf")), "alert", "with it, only the listed group is accepted")
 
     def test_end_to_end_quic_refuses_classical_clients(self) -> None:
         import http.server
@@ -5941,6 +6010,7 @@ class PqRequiredStateTests(_VaultStateCase):
     def test_defaults_switch_and_keep(self) -> None:
         self.init()
         self.assertIn("ssh_pq_only=0", self.features())
+        self.assertIn("portal_pq_only=1", self.features())
         quic = lambda: [i["tls"].get("curve_preferences") for i in json.loads(  # noqa: E731
             (self.ram / "sing-box.json").read_text(encoding="utf-8"))["inbounds"] if i["type"] in ("hysteria2", "tuic")]
         self.assertEqual(quic(), [["X25519MLKEM768"]] * 3)
@@ -5952,6 +6022,10 @@ class PqRequiredStateTests(_VaultStateCase):
         self.assertEqual(quic(), [None] * 3)
         self.init("--ssh-pq-only", "false")
         self.assertIn("ssh_pq_only=0", self.features())
+        self.init("--portal-pq-only", "false")
+        self.assertIn("portal_pq_only=0", self.features())
+        self.init()
+        self.assertIn("portal_pq_only=0", self.features(), "kept")
 
 
 class AnyTlsStateTests(_VaultStateCase):

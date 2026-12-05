@@ -278,6 +278,13 @@ def ssh_pq_only(sec: dict) -> bool:
     return parse_bool(sec.get("ssh_pq_only", False), "ssh_pq_only")
 
 
+def portal_pq_only(sec: dict) -> bool:
+    """The portal, which hands out every key, accepts only X25519MLKEM768 (setting portal_pq_only,
+    default on). Its clients are sing-box apps, current browsers and Python 3.14.6 or newer
+    (OpenSSL 3.5); Python with OpenSSL 3.0 can then no longer fetch from it."""
+    return parse_bool(sec.get("portal_pq_only", True), "portal_pq_only")
+
+
 def nginx_wanted(sec: dict) -> bool:
     """The SNI router owns TCP 443 for DoH on 443 (F3), the backup route (F6) and the
     post-quantum TCP route (AnyTLS)."""
@@ -297,6 +304,7 @@ def validate_feature_settings(sec: dict) -> None:
     parse_bool(sec.get("pq_tcp", True), "pq_tcp")
     pq_quic_only(sec)
     ssh_pq_only(sec)
+    portal_pq_only(sec)
     parse_bool(sec.get("duckdns_follow_ip", True), "duckdns_follow_ip")
     validate_dns_provider(sec.get("dns_provider", DEFAULT_DNS_PROVIDER))
     if sec.get("cdn_host"):
@@ -615,6 +623,8 @@ def client_params(sec: dict, device: str = "") -> dict:
     p["cdn_host"] = sec.get("cdn_host", "") if cdn_active(sec) else ""
     p["cdn_path"] = sec.get("cdn_path", "") if cdn_active(sec) else ""
     p["anytls_host"] = anytls_host(sec)   # the post-quantum TCP route (empty = none)
+    p["pq_quic_only"] = pq_quic_only(sec)       # what the live checks expect
+    p["portal_pq_only"] = portal_pq_only(sec)
     if sec.get("device_logins"):
         name = device or default_device(sec)
         p.update(device_params(sec, name))
@@ -1539,6 +1549,8 @@ def _feature_settings(args: argparse.Namespace) -> dict:
         out["pq_quic_only"] = parse_bool(args.pq_quic_only, "pq_quic_only")
     if getattr(args, "ssh_pq_only", ""):  # SSH logins only with post-quantum key exchange
         out["ssh_pq_only"] = parse_bool(args.ssh_pq_only, "ssh_pq_only")
+    if getattr(args, "portal_pq_only", ""):  # the portal refuses classical-only clients
+        out["portal_pq_only"] = parse_bool(args.portal_pq_only, "portal_pq_only")
     if getattr(args, "cdn_host", ""):  # F6; "off" switches the backup route off again
         out["cdn_host"] = "" if args.cdn_host == "off" else validate_cdn_host(args.cdn_host, {"domain": args.domain})
     validate_feature_settings(out)
@@ -1771,6 +1783,7 @@ def cmd_features(args: argparse.Namespace) -> None:
     print(f"dns_domain={sec.get('dns_domain', '') if public else ''}")
     print(f"dns_recursive={int(validate_dns_resolver(sec.get('dns_resolver', 'spread')) == 'recursive')}")
     print(f"ssh_pq_only={int(ssh_pq_only(sec))}")   # sshd drop-in: post-quantum key exchange only
+    print(f"portal_pq_only={int(portal_pq_only(sec))}")   # the portal's own OpenSSL groups
     print(f"anytls={int(anytls_active(sec))}")   # the post-quantum TCP route
     print(f"cdn={int(cdn_active(sec))}")         # F6 backup route
     print(f"nginx={int(nginx_wanted(sec))}")     # the SNI router owns TCP 443 (F3, F6 and/or AnyTLS)
@@ -1900,6 +1913,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Hysteria 2, Salamander and TUIC refuse clients without X25519MLKEM768 (default true)")
         p.add_argument("--ssh-pq-only", dest="ssh_pq_only", default="", choices=["", "true", "false"],
                        help="SSH accepts only post-quantum key exchange (default false); empty keeps the stored value")
+        p.add_argument("--portal-pq-only", dest="portal_pq_only", default="", choices=["", "true", "false"],
+                       help="The portal accepts only X25519MLKEM768 (default true); empty keeps the stored value")
         p.add_argument("--cdn-host", dest="cdn_host", default="",
                        help="F6 backup route: the CDN name clients dial (e.g. a CloudFront distribution's "
                             "<id>.cloudfront.net); empty keeps the stored one, 'off' disables")
