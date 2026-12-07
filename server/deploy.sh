@@ -44,8 +44,8 @@
 #                              public IPv6 address | off (empty = keep)
 #   FORTRESS_PQ_TCP            true (default) | false: the post-quantum route over TCP 443 (AnyTLS,
 #                              through the nginx SNI router) for networks that block UDP (empty = keep)
-#   FORTRESS_PQ_QUIC_ONLY      true (default) | false: Hysteria 2, Salamander and TUIC accept only the
-#                              post-quantum X25519MLKEM768 key exchange (empty = keep)
+#   FORTRESS_PQ_QUIC_ONLY      true (default) | false: TUIC refuses clients without the post-quantum
+#                              X25519MLKEM768 key exchange; Hysteria 2 and Salamander prefer it (empty = keep)
 #   FORTRESS_SSH_PQ_ONLY       false (default) | true: SSH accepts only post-quantum key exchange
 #                              (mlkem768x25519, sntrup761x25519). Clients without it, such as Windows'
 #                              built-in ssh 9.5, can then no longer log in (empty = keep). Needs an
@@ -311,12 +311,14 @@ fi
 if (( UNBOUND_WANTED )); then
   # The DNSSEC root key (the masked distro unit would normally create and refresh it).
   install -d -o unbound -g unbound -m 0755 /var/lib/unbound
-  runuser -u unbound -- /usr/sbin/unbound-anchor -a /var/lib/unbound/root.key >/dev/null 2>&1 || true
+  # env -u: the vault passphrase never reaches another account's environment (/proc/<pid>/environ).
+  env -u FORTRESS_VAULT_PASS runuser -u unbound -- /usr/sbin/unbound-anchor -a /var/lib/unbound/root.key >/dev/null 2>&1 || true
   /usr/sbin/unbound-checkconf "$UNBOUND_CONF" >/dev/null \
     || { echo "ERROR: Unbound rejected the rendered config; nothing was restarted." >&2; exit 1; }
 fi
-# B15: a broken AdGuard config stops the deploy instead of being started anyway.
-if ! AGH_CHECK="$("${BIN_DIR}/AdGuardHome" --no-check-update --check-config -c "${RAM_DIR}/adguard/AdGuardHome.yaml" -w "${RAM_DIR}/adguard" 2>&1)"; then
+# B15: a broken AdGuard config stops the deploy instead of being started anyway. Checked as
+# AdGuard's own account: its work folder belongs to that account, so root never writes there.
+if ! AGH_CHECK="$(env -u FORTRESS_VAULT_PASS runuser -u fortress-dns -- "${BIN_DIR}/AdGuardHome" --no-check-update --check-config -c "${RAM_DIR}/adguard/AdGuardHome.yaml" -w "${RAM_DIR}/adguard" 2>&1)"; then
   echo "$AGH_CHECK" >&2
   echo "ERROR: AdGuardHome rejected the rendered config; nothing was restarted." >&2
   exit 1

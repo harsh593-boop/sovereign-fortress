@@ -60,11 +60,24 @@ def vtuple(v: str) -> tuple[int, ...]:
     return tuple(int(p) for p in v.split("."))
 
 
-def fetch(url: str, limit: int = 2 << 20) -> bytes:
+def _https_only(url: str) -> str:
     if not url.lower().startswith("https://"):   # never plain http://, file:// or another scheme
         raise ValueError(f"refusing a non-HTTPS URL: {url[:80]}")
-    req = urllib.request.Request(url, headers={"User-Agent": "fortress-agh-update", "Accept": "*/*"})
-    with urllib.request.urlopen(req, context=ssl.create_default_context(), timeout=60) as r:
+    return url
+
+
+class _HttpsOnlyRedirects(urllib.request.HTTPRedirectHandler):
+    """A redirect may not leave HTTPS either."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, ANN201
+        _https_only(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def fetch(url: str, limit: int = 2 << 20) -> bytes:
+    req = urllib.request.Request(_https_only(url), headers={"User-Agent": "fortress-agh-update", "Accept": "*/*"})
+    opener = urllib.request.build_opener(_HttpsOnlyRedirects(), urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    with opener.open(req, timeout=60) as r:
         data = r.read(limit + 1)
     if len(data) > limit:
         raise ValueError(f"{url}: larger than expected")
@@ -207,7 +220,10 @@ def main() -> int:
         out = subprocess.run([new, "--version"], capture_output=True, text=True, timeout=30).stdout
         if ver not in out:
             raise ValueError(f"the new program reports {out.strip()!r}, not {ver}")
-        shutil.copy2(os.path.join(RAM_DIR, "adguard", "AdGuardHome.yaml"), os.path.join(cfgdir, "AdGuardHome.yaml"))
+        running = os.path.join(RAM_DIR, "adguard", "AdGuardHome.yaml")
+        if os.path.islink(running):   # AdGuard owns that folder: root never follows a link there
+            raise ValueError("the running AdGuard config is a symbolic link; not installing")
+        shutil.copy2(running, os.path.join(cfgdir, "AdGuardHome.yaml"), follow_symlinks=False)
         chk = subprocess.run([new, "--no-check-update", "--check-config", "-c", os.path.join(cfgdir, "AdGuardHome.yaml"),
                               "-w", cfgdir], capture_output=True, text=True, timeout=120)
         if chk.returncode != 0:

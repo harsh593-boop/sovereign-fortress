@@ -9,6 +9,7 @@
 #   Semgrep    open security rules for Python, shell, secrets and workflows (no telemetry)
 #   zizmor     security problems in these GitHub Actions workflows
 #   govulncheck  known Go vulnerabilities in the exact pinned sing-box, lego and AdGuard Home
+#   lint       Ruff and PSScriptAnalyzer (bugs in Python and PowerShell code; ci.yml runs ShellCheck)
 #   Scorecard  OpenSSF's check of the repository's security practices (main branch only;
 #              results stay in this repository, nothing is published to OpenSSF)
 name: security
@@ -61,8 +62,8 @@ jobs:
         run: |
           python -m pip install "bandit[sarif]==1.9.4"
           bandit --version
-          bandit -r server tools client -f sarif -o bandit.sarif --exit-zero
-          bandit -r server tools client -f screen --exit-zero -ll
+          bandit -r server tools client tests -f sarif -o bandit.sarif --exit-zero
+          bandit -r server tools client tests -f screen --exit-zero -ll
       - uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: bandit.sarif
@@ -176,6 +177,40 @@ jobs:
               echo "$out" | grep -E '^(Vulnerability #|  *Found in:|  *Fixed in:|No vulnerabilities)' || echo "(no report)"
               echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           done
+
+  lint:
+    # Code linters, each pinned: Ruff (Python bugs such as undefined names and unused results) and
+    # PSScriptAnalyzer (the Windows PowerShell client). ShellCheck runs in ci.yml.
+    # Their reports go to the run's summary page.
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Ruff (pinned)
+        run: |
+          python -m pip install "ruff==0.17.6"
+          out="$(ruff check --no-cache --output-format concise --select F,E9,B,PLE,S307,S102 \
+            --target-version py310 server tools client tests 2>&1 || true)"
+          echo "$out"
+          { echo "### Ruff"; echo '```'; echo "$out" | tail -n 200; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: PSScriptAnalyzer (pinned)
+        shell: pwsh
+        run: |
+          if (-not (Get-Module -ListAvailable PSScriptAnalyzer | Where-Object Version -eq '1.24.0')) {
+            Install-Module PSScriptAnalyzer -RequiredVersion 1.24.0 -Scope CurrentUser -Force
+          }
+          Import-Module PSScriptAnalyzer -RequiredVersion 1.24.0
+          $r = Invoke-ScriptAnalyzer -Path client/windows -Recurse -Severity Error,Warning
+          $text = ($r | ForEach-Object { "$($_.ScriptName):$($_.Line) [$($_.Severity)] $($_.RuleName): $($_.Message)" }) -join "`n"
+          if (-not $text) { $text = 'no warnings' }
+          $text
+          "### PSScriptAnalyzer`n``````n$text`n``````" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
 
   scorecard:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'

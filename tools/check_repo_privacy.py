@@ -28,9 +28,11 @@ DEFAULT_DENYLIST = ROOT / ".privacy-denylist.txt"
 
 TEXT_EXTS = {
     ".py", ".ps1", ".sh", ".json", ".yaml", ".yml", ".md", ".txt", ".conf", ".service",
-    ".mount", ".timer", ".toml", ".cfg", ".ini", ".env", ".lua", ".html",
+    ".mount", ".timer", ".toml", ".cfg", ".ini", ".env", ".lua", ".html", ".lock", ".path",
+    ".xml", ".csv", ".pem", ".key", ".crt", ".cnf",
 }
-TEXT_NAMES = {"Dockerfile", "Makefile", "fortressctl", "sudoers.fortress", ".gitignore", ".gitattributes"}
+TEXT_NAMES = {"Dockerfile", "Makefile", "fortressctl", "sudoers.fortress", ".gitignore", ".gitattributes",
+              "fortress-cert-deployed", "LICENSE", "NOTICE", ".gitleaksignore"}
 
 GENERIC_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("PEM private key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
@@ -52,7 +54,29 @@ GENERIC_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         "Key or password literal",
         re.compile(r'(private_key|public_key|password|token|secret)"?\s*[:=]\s*"[A-Za-z0-9+/_-]{30,}={0,2}"'),
     ),
+    (
+        "Key or password value (YAML, single quotes, env)",
+        re.compile(r"(?i)\b(private_?key|password|passwd|secret|api_?token|psk)['\"]?\s*[:=]\s*'?[A-Za-z0-9+/_-]{30,}={0,2}'?(?![\w(.])"),
+    ),
     ("WireGuard private key line", re.compile(r"(?m)^\s*PrivateKey\s*=\s*[A-Za-z0-9+/]{42,43}=")),
+    ("WireGuard pre-shared key line", re.compile(r"(?m)^\s*PresharedKey\s*=\s*[A-Za-z0-9+/]{42,43}=")),
+    ("AWS access key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("GitHub token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,})\b")),
+    ("Oracle Cloud identifier", re.compile(r"\bocid1\.[a-z]+\.oc1\.[a-z0-9-]*\.[a-z0-9]{40,}\b")),
+    ("Cloudflare/DNS-provider token", re.compile(r"(?m)^\s*(?:CF_[A-Z_]*TOKEN|CF_API_KEY|[A-Z]+_API_(?:TOKEN|KEY|SECRET))\s*=\s*[A-Za-z0-9_-]{20,}")),
+    (
+        "E-mail address",
+        re.compile(
+            r"(?i)\b[A-Z0-9._%+-]+@(?!(?:[a-z0-9-]+\.)*(?:example\.(?:com|net|org)|invalid|test|localhost)\b)"
+            # SSH algorithm names (name@openssh.com) and systemd instances (unit@x.service) look alike
+            r"(?!users\.noreply\.github\.com\b)(?!anthropic\.com\b)(?!openssh\.com\b)(?!libssh\.org\b)"
+            r"[A-Z0-9-]+(?:\.[A-Z0-9-]+)*\.(?!(?:service|socket|mount|timer|target|path)\b)[A-Z]{2,}\b"
+        ),
+    ),
+    (
+        "Personal Unix home path",
+        re.compile(r"(?<![\w.])/(?:home|Users)/(?!(?:user|username|ubuntu|runner|example|me|you|<[^>]*>|\$\w+|\{[^}]*\})(?:/|\b))[a-z][a-z0-9._-]{1,31}/"),
+    ),
     (
         "Resolver profile ID",
         re.compile(r"(?i)(dns\.nextdns\.io/|nextdns[\w\"' ]{0,24}?[:=,(]\s*[\"']?)(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])[0-9a-f]{6}\b"),
@@ -84,6 +108,21 @@ PUBLIC_ALLOWLIST = [
     )
 ]
 IPV4_RE = re.compile(r"(?<![\w.])((?:\d{1,3}\.){3}\d{1,3})(?:/(\d{1,2}))?(?![\w.])")
+# Public resolvers' IPv6 addresses referenced on purpose (as PUBLIC_ALLOWLIST above).
+PUBLIC_ALLOWLIST6 = [
+    ipaddress.ip_network(n)
+    for n in (
+        "2606:4700::/32",        # Cloudflare
+        "2001:4860:4860::/48",   # Google
+        "2620:fe::/48",          # Quad9
+        "2a10:50c0::/32",        # AdGuard DNS
+        "2a07:a8c0::/29",        # NextDNS
+        "2620:119::/32",         # OpenDNS
+        "2a07:e340::/32",        # Mullvad DNS
+        "2606:1a40::/32",        # Control D
+    )
+]
+IPV6_RE = re.compile(r"(?<![\w:.])((?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{0,4}(?::[0-9a-fA-F]{1,4})*)(?:/(\d{1,3}))?(?![\w:.])")
 
 
 def load_denylist(path: pathlib.Path | None = None) -> list[str]:
@@ -124,6 +163,24 @@ def _public_ipv4_hits(text: str) -> list[tuple[int, str]]:
     return hits
 
 
+def _public_ipv6_hits(text: str) -> list[tuple[int, str]]:
+    hits: list[tuple[int, str]] = []
+    for m in IPV6_RE.finditer(text):
+        addr_s, prefix = m.group(1), m.group(2)
+        if prefix is not None and int(prefix) < 96:
+            continue  # a network (a /64 and wider), not one host
+        try:
+            addr = ipaddress.IPv6Address(addr_s)
+        except ValueError:
+            continue
+        if not addr.is_global or addr.is_multicast or addr in ipaddress.ip_network("2001:db8::/32"):
+            continue
+        if any(addr in net for net in PUBLIC_ALLOWLIST6):
+            continue
+        hits.append((m.start(), addr_s))
+    return hits
+
+
 def scan_text(rel: str, text: str, denylist: list[str]) -> list[str]:
     found: list[str] = []
 
@@ -135,6 +192,8 @@ def scan_text(rel: str, text: str, denylist: list[str]) -> list[str]:
             found.append(f"{rel}:{line_of(m.start())}: [{label}] `{_mask(m.group(0))}`")
     for pos, ip in _public_ipv4_hits(text):
         found.append(f"{rel}:{line_of(pos)}: [Public IPv4 address] `{_mask(ip)}`")
+    for pos, ip in _public_ipv6_hits(text):
+        found.append(f"{rel}:{line_of(pos)}: [Public IPv6 address] `{_mask(ip)}`")
     low = text.lower()
     for literal in denylist:
         start = 0

@@ -1,0 +1,31 @@
+# Copyright (c) 2026 the owner of this repository. All rights reserved.
+# SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 -- see LICENSE and NOTICE.
+# No commercial or corporate use, redistribution or modification without written permission.
+# The offline suite on Windows: the Windows client's tests (kill switch, start-up locks, exact
+# restore, protocol steering, PowerShell and Python renderer parity) skip on Linux, so they run
+# here, on a fresh Windows runner, with Windows PowerShell 5.1 as on a real PC.
+name: windows
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  suite:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Python dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Offline suite (Windows)
+        run: |
+          $PSVersionTable.PSVersion.ToString()
+          powershell -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'
+          python -m unittest tests.test_offline_suite -v

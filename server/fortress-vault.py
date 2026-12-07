@@ -28,6 +28,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
@@ -267,9 +268,9 @@ def anytls_host(sec: dict) -> str:
 
 
 def pq_quic_only(sec: dict) -> bool:
-    """Hysteria 2, Salamander and TUIC accept only the post-quantum X25519MLKEM768 key exchange
-    (setting pq_quic_only, default on): a client that offers only classical X25519 is refused, so
-    "post-quantum" in the pickers is always true."""
+    """The QUIC protocols use only the post-quantum X25519MLKEM768 key exchange (setting
+    pq_quic_only, default on): TUIC refuses a client that offers only classical X25519; Hysteria 2
+    and Salamander agree on it with every sing-box client but cannot refuse a classical-only one."""
     return parse_bool(sec.get("pq_quic_only", True), "pq_quic_only")
 
 
@@ -414,6 +415,10 @@ _DEVICE_ROTATION = {"uuid": ("uuid",), "hysteria2": ("hy2_password",), "tuic": (
 def rotate_device_logins(sec: dict, group: str) -> None:
     fresh = _new_login
     for login in (sec.get("device_logins") or {}).values():
+        if group in ("uuid", "wireguard"):
+            # A manual rotation revokes: the keys a scheduled rotation left working for its grace
+            # period (UUIDs and the WireGuard peer) stop now, not up to 14 days later.
+            login.pop("previous", None)
         for field in _DEVICE_ROTATION.get(group, ()):
             if field == "wg":
                 login["wg_private_key"], login["wg_public_key"] = _wg_keypair()
@@ -724,13 +729,12 @@ def plan_for(rel: str, is_dir: bool) -> tuple[str, str, int]:
     return ("root", "root", 0o700 if is_dir else 0o600)
 
 
-def _place(path: pathlib.Path) -> None:
-    """chmod/chown `path` according to OWNERSHIP_PLAN (no-op ownership on Windows test hosts)."""
-    rel = "." if path == RAM_DIR else path.relative_to(RAM_DIR).as_posix()
-    owner, group, mode = plan_for(rel, path.is_dir())
+def _plan_ids(rel: str, is_dir: bool) -> tuple[int | None, int | None, int]:
+    """(uid, gid, mode) for a path relative to RAM_DIR; uid/gid are None where ownership is not
+    changed (Windows test hosts and unprivileged renders: permission bits only)."""
+    owner, group, mode = plan_for(rel, is_dir)
     if pwd is None or grp is None or os.geteuid() != 0:
-        os.chmod(path, mode)  # Windows test hosts and unprivileged renders: permission bits only
-        return
+        return None, None, mode
     try:
         uid, gid = pwd.getpwnam(owner).pw_uid, grp.getgrnam(group).gr_gid
     except KeyError:
@@ -743,19 +747,48 @@ def _place(path: pathlib.Path) -> None:
         print(f"WARNING: account {owner}/{group} missing; using legacy root:{TRAVERSE_GROUP} for {rel}",
               file=sys.stderr)
         uid = 0
-        mode |= 0o050 if path.is_dir() else 0o040
-    os.chown(path, uid, gid)
+        mode |= 0o050 if is_dir else 0o040
+    return uid, gid, mode
+
+
+def _place(path: pathlib.Path) -> None:
+    """chmod/chown `path` according to OWNERSHIP_PLAN (no-op ownership on Windows test hosts).
+    A symbolic link is refused: some folders belong to a service (adguard/, nginx/), and root
+    must never be steered by a link planted there into changing a file elsewhere."""
+    if path.is_symlink():
+        raise SystemExit(f"Refusing a symbolic link in the RAM folder: {path}")
+    rel = "." if path == RAM_DIR else path.relative_to(RAM_DIR).as_posix()
+    uid, gid, mode = _plan_ids(rel, path.is_dir())
+    if uid is not None:
+        os.chown(path, uid, gid, follow_symlinks=False)
     os.chmod(path, mode)
 
 
 def _write_placed(path: pathlib.Path, text: str) -> None:
+    """Write a rendered file safely, also inside a folder a service owns: a fresh temporary file
+    (O_EXCL, never through a link), owner and mode set on the open file, then renamed into place
+    (a rename replaces a link rather than following it). Nothing is changed by path afterwards."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(text)
-    os.replace(tmp, path)  # created 0600 root, so the file is never briefly over-exposed
-    _place(path)
+    rel = path.relative_to(RAM_DIR).as_posix()
+    uid, gid, mode = _plan_ids(rel, False)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            if uid is not None:
+                os.fchown(f.fileno(), uid, gid)
+            if os.name != "nt":
+                os.fchmod(f.fileno(), mode)
+        if os.name == "nt":
+            os.chmod(tmp, mode)   # Windows test hosts: no fchmod before Python 3.13
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def read_passphrase(args: argparse.Namespace, confirm: bool = False) -> str:
@@ -850,11 +883,20 @@ def seal_vault(bundle: dict, passphrase: str | None, out_path: pathlib.Path | No
     else:
         head = aad = VAULT_MAGIC3 + bytes([len(salt)]) + salt
     ct = AESGCM(key).encrypt(nonce, plaintext, aad)
-    tmp = out_path.with_suffix(".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as f:
-        f.write(head + nonce + ct)
-    tmp.replace(out_path)
+    # A temporary file of its own (two writers never share one), on disk before the rename.
+    fd, tmp = tempfile.mkstemp(dir=out_path.parent, prefix=f".{out_path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(head + nonce + ct)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, out_path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     return salt, key
 
 
@@ -1281,7 +1323,7 @@ def _clean_filter_list(items) -> list[dict]:
 
 def capture_adguard_user(path: pathlib.Path) -> dict | None:
     """The owner's dashboard choices from a running AdGuardHome.yaml; None when there is none."""
-    if not path.is_file():
+    if path.is_symlink() or not path.is_file():   # AdGuard owns that folder: never follow a link
         return None
     try:
         import yaml
@@ -1637,8 +1679,22 @@ def _restart_services() -> None:
         subprocess.run(["systemctl", *no_block, "restart", u], check=False)
 
 
+def validate_server_identity(ipv4: str, sni: str, nextdns_id: str = "") -> None:
+    """The server address, Reality's borrowed name and the NextDNS ID go into JSON and YAML
+    templates as text, so each must be exactly what it claims to be."""
+    try:
+        ipaddress.IPv4Address(ipv4)
+    except ValueError:
+        raise SystemExit(f"--ipv4 must be an IPv4 address, not {ipv4[:60]!r}") from None
+    if not re.fullmatch(_FQDN_RE, (sni or "").lower()):
+        raise SystemExit(f"--sni must be a host name (such as www.example.com), not {sni[:60]!r}")
+    if nextdns_id and nextdns_id != "none" and not re.fullmatch(r"[A-Za-z0-9]{1,32}", nextdns_id):
+        raise SystemExit("--nextdns-id must be letters and digits only")
+
+
 def _wanted_settings(args: argparse.Namespace) -> dict:
     """Settings that clients depend on: changing a stored value needs --apply-settings."""
+    validate_server_identity(args.ipv4, args.sni, args.nextdns_id or "")
     wanted = {"domain": args.domain, "server_ipv4": args.ipv4, "reality_sni": args.sni}
     if args.nextdns_id:  # empty argument = keep whatever is stored; "none" forgets it
         wanted["nextdns_id"] = "" if args.nextdns_id == "none" else args.nextdns_id
@@ -1830,9 +1886,7 @@ def cmd_rotate(args: argparse.Namespace) -> None:
     sec = _load_runtime_secrets()
     pw = _verified_passphrase(args, confirm_new=False)
     if VAULT_PATH.exists():
-        backup = VAULT_PATH.with_name(f"{VAULT_PATH.name}.bak-{time.strftime('%Y%m%d-%H%M%S')}")
-        shutil.copy2(VAULT_PATH, backup)
-        os.chmod(backup, 0o600)
+        backup = _backup_vault()
         print(f"Previous vault kept at {backup} (same passphrase).")
     for g in groups:
         sec.update(ROTATION_GROUPS[g]())
@@ -1858,9 +1912,7 @@ def cmd_auto_rotate(args: argparse.Namespace) -> None:
         print("Keys are current.")
         return
     if what == "rotated" and VAULT_PATH.exists():
-        backup = VAULT_PATH.with_name(f"{VAULT_PATH.name}.bak-{time.strftime('%Y%m%d-%H%M%S')}")
-        shutil.copy2(VAULT_PATH, backup)
-        os.chmod(backup, 0o600)
+        _backup_vault()
     render_configs(sec)
     seal_vault(_bundle(sec), None, salt=rk[0], key=rk[1])
     if what in ("rotated", "expired") and not args.no_restart:
@@ -1888,19 +1940,27 @@ def cmd_lock(args: argparse.Namespace) -> None:
     for name in (UNLOCKED_MARKER, RAM_KEY_FILE):
         (RAM_DIR / name).unlink(missing_ok=True)
     if args.purge_ram and RAM_DIR.exists():
-        for p in sorted(RAM_DIR.rglob("*"), reverse=True):
-            if p.is_file():
+        # Bottom-up, never through a link: a link planted in a service's folder is removed,
+        # not followed (root must not overwrite whatever it points at).
+        for top, dirs, files in os.walk(RAM_DIR, topdown=False, followlinks=False):
+            for name in files + [d for d in dirs if os.path.islink(os.path.join(top, d))]:
+                p = os.path.join(top, name)
+                if not os.path.islink(p):
+                    try:
+                        fd = os.open(p, os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0))
+                        try:
+                            os.write(fd, b"\x00" * os.fstat(fd).st_size)
+                        finally:
+                            os.close(fd)
+                    except OSError:
+                        pass
                 try:
-                    sz = p.stat().st_size
-                    with open(p, "r+b") as f:
-                        f.write(b"\x00" * sz)
-                        f.flush()
+                    os.unlink(p)
                 except OSError:
                     pass
-                p.unlink(missing_ok=True)
-            elif p.is_dir():
+            for name in dirs:
                 try:
-                    p.rmdir()
+                    os.rmdir(os.path.join(top, name))
                 except OSError:
                     pass
         print("Purged RAM secrets & halted VPN/DNS/Portal services (SSH 2FA unaffected).")
@@ -2120,8 +2180,55 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+VAULT_BACKUPS_KEPT = 5
+
+
+def _backup_vault() -> pathlib.Path:
+    """Copy the vault before a rotation (created 0600, never briefly readable), keeping only the
+    newest few copies: old ones still open with the passphrase and hold old keys."""
+    backup = VAULT_PATH.with_name(f"{VAULT_PATH.name}.bak-{time.strftime('%Y%m%d-%H%M%S')}")
+    fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(VAULT_PATH.read_bytes())
+    for old in sorted(VAULT_PATH.parent.glob(f"{VAULT_PATH.name}.bak-*"))[:-VAULT_BACKUPS_KEPT]:
+        old.unlink(missing_ok=True)
+    return backup
+
+
+READ_ONLY_CMDS = ("client-params", "features", "preflight")
+
+
+def _vault_lock(wait: int = 600) -> object | None:
+    """One vault writer at a time: every command that reads, changes and re-seals the secrets
+    (device changes, rotation, dashboard capture, certificate re-seal, unlock, render) holds an
+    exclusive lock, so two of them never overwrite each other's change. None on Windows tests."""
+    try:
+        import fcntl
+    except ImportError:
+        return None
+    try:
+        VAULT_PATH.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(VAULT_PATH.parent / ".vault.lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    except PermissionError:
+        if os.geteuid() == 0:
+            raise
+        return None   # an unprivileged test render: it cannot write the real vault anyway
+    end = time.monotonic() + wait
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except BlockingIOError:
+            if time.monotonic() > end:
+                os.close(fd)
+                raise SystemExit("Another vault change is still running; try again in a few minutes")
+            time.sleep(0.5)
+
+
 def main() -> int:
     args = build_parser().parse_args()
+    if args.cmd not in READ_ONLY_CMDS and not (args.cmd == "device" and args.action == "list"):
+        _lock = _vault_lock()   # held until this process exits  # noqa: F841
     {
         "init": cmd_init,
         "seal": cmd_seal,

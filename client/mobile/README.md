@@ -6,7 +6,7 @@
 - **WireGuard** (official app): optional. Plain WireGuard is also a choice inside the sing-box profiles (`wg`), with Full and Traffic mode; prefer that.
 
 ## Adding your phone
-Every device has its own logins and its own portal page. On the server, `sudo fortressctl device list` shows the phone's page, `https://<domain>:8443/portal/<phone token>`. Open it on the phone (or scan its QR code) and import from there:
+Every device has its own logins and its own portal page. On the server, `sudo fortressctl device list` shows the phone's page, `https://<domain>:8443/portal/<phone token>`. Open it on the phone (or scan its QR code) and import from its buttons. The profile links themselves are under `/sub/` with the same token (`https://<domain>:8443/sub/<phone token>?...`):
 - **sing-box:** `?mode=full&format=singbox` (every DNS lookup through Fortress AdGuard), or `?mode=traffic&format=singbox` (traffic through the VPN; DNS stays as the phone already does it). With `&dns=tunnel` that DNS also travels through the VPN to the same resolver.
 - **NekoBox:** the subscription link `?format=nekobox`.
 - **WireGuard:** `?format=wg`, or `?format=wg&wstunnel=1` for WireGuard over TCP.

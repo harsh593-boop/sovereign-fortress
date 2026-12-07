@@ -13,7 +13,7 @@ Run `deploy.sh` again with the same arguments: every key is kept. Afterwards:
 - No default resolver profile anywhere (no one else's NextDNS ID).
 - The portal does each TLS handshake in its own thread with timeouts; connections and failures are bounded.
 - The SSH host key is verified (pinned fingerprint or known_hosts) before any authentication.
-- The vault passphrase travels on stdin only, never on a command line.
+- The vault passphrase never travels on a command line: stdin over SSH, an environment variable inside the deploy (not passed to other accounts), or a root-only file in keyfile mode.
 - No login factors are stored or parsed from notes: `fortress.toml` holds the SSH settings, the passphrase lives in the OS keyring, the SSH user may run only `fortressctl` through sudo, and `requirements.txt` lists the client's Python packages.
 - The privacy checker holds detectors only; owner-specific strings live in a local, ignored deny list.
 - Windows client secrets are readable by SYSTEM and Administrators only.
@@ -28,13 +28,13 @@ Run `deploy.sh` again with the same arguments: every key is kept. Afterwards:
 - The portal accepts TLS 1.3 only, and issues no session tickets, so every connection does its own key exchange (forward secrecy per connection).
 - Fortress DNS (DoT and DoH) limits TLS 1.2 to ECDHE with AES-GCM or ChaCha20; the old CBC suites are refused (`override_tls_ciphers`). The live checks test it.
 - A `quantum-safe` protocol choice (phones and Windows): the fastest of Hysteria 2, TUIC and Salamander, the protocols with post-quantum key exchange and forward secrecy. The Windows window shows the protection of the protocol in use.
-- A post-quantum route over TCP: AnyTLS on TCP 443 under a random name below the main one, with the server's own certificate, accepting only X25519MLKEM768 (a classical-only client gets no connection). On by default (`pq_tcp`); per-device passwords, rotated with `fortressctl rotate --protocol anytls`. The main certificate now includes the main name's wildcard, ordered again at once on a server whose certificate lacks it.
+- A post-quantum route over TCP: AnyTLS on TCP 443 under a random name below the main one, with the server's own certificate, accepting only X25519MLKEM768 (a classical-only client gets no connection). On by default (`pq_tcp`); per-device passwords, rotated with `sudo fortressctl rotate anytls`. The main certificate now includes the main name's wildcard, ordered again at once on a server whose certificate lacks it.
 - The portal, which hands out every key, accepts only X25519MLKEM768 (`portal_pq_only`, default on; applied through the portal's own OpenSSL settings where the server has OpenSSL 3.5, checked by a real handshake after each deploy and undone if it fails). Python with OpenSSL 3.0 can no longer fetch from it; the live checks and `fortress_sync.py --portal-url` say so and need Python 3.14.6 or newer.
 - Post-quantum required where only Fortress's apps connect: TUIC refuses a client without X25519MLKEM768 (`pq_quic_only`, default on; sing-box's Hysteria 2 server ignores the setting, measured, though it agrees on X25519MLKEM768 with every sing-box). `ssh_pq_only` (off by default) makes SSH accept only post-quantum key exchange, tested by `sshd -t` before the reload and skipped on an OpenSSH without ML-KEM. The live checks read the Hysteria 2 and TUIC handshakes on the wire (`tests/quic_kex_probe.py`).
 - `auto` is post-quantum first: the fastest of Hysteria 2, TUIC, Salamander and AnyTLS that works on the network, UDP or TCP; VLESS-Reality and the backup route only when none of them gets through, and the Windows window then says the connection is not post-quantum. `quantum-safe` uses the same post-quantum protocols, AnyTLS included, so it works where UDP is blocked, and WireGuard (pre-shared key) as its last resort; never anything that is not post-quantum.
 - The SSH tools offer the post-quantum `mlkem768x25519-sha256` key exchange first (`tools/ssh_pq_kex.py`, checked against OpenSSH 10.2). It is used with OpenSSH 9.9 or newer on the server (Ubuntu 26.04); older servers still get curve25519.
 - The vault's key comes from the passphrase through Argon2id (64 MiB, 3 passes, 4 lanes) instead of PBKDF2. A PBKDF2 vault still opens; the next deploy re-seals it with Argon2id. The parameters are stored in the authenticated header, and absurd ones are refused before any work.
-- New portal and DoH tokens are 256-bit (existing devices keep theirs until `fortressctl rotate --protocol tokens`).
+- New portal and DoH tokens are 256-bit (existing devices keep theirs until `sudo fortressctl rotate tokens`).
 - Every pinned download is checked against SHA-256 and SHA-512 (server, Windows client and CI). `tools/bump_versions.py` checks each release against GitHub's digest and its signed build provenance (sing-box, lego) or signed release (wstunnel), and AdGuard Home against AdGuard's own site, before pinning it.
 - On Windows, `auto` no longer stays on VLESS-Reality (not post-quantum) after one failed check of the post-quantum routes: sing-box keeps a fallback until it fails itself, so the watchdog moves `auto` back to the post-quantum routes once they answer twice, and back to the fallback after two failures.
 - sing-box 1.14.7 and lego 5.9.0. Certificates keep P-256 keys (`--key-type ec256`), since lego 5.9 made P-384 its default.
@@ -43,6 +43,22 @@ Run `deploy.sh` again with the same arguments: every key is kept. Afterwards:
 - Downloads accept only `https://` URLs; the vault's key check no longer relies on an `assert` (skipped under `python -O`); the AdGuard update's DNS check uses a random ID from `secrets`.
 - The Python packages' minimum versions are now tested versions with no known vulnerability (certifi 2026.10.18 or newer drops root certificates whose CA keys were compromised), and the CI workflow's actions are pinned to commits like the scanning workflow's.
 - Tests that need Windows PowerShell skip where it does not exist (Linux CI), and a test makes sure every such test does.
+- A full review, and fixes for what it found:
+  - Root never follows a link inside a service's own folder in RAM. It writes through a fresh temporary file, sets owner and mode on the open file, and removes links on a RAM purge instead of following them. So a hijacked AdGuard or nginx cannot make root overwrite or take over a file elsewhere. AdGuard's config check at deploy runs as AdGuard's own account.
+  - Tunnel clients cannot reach the server's own services by naming them with a domain. sing-box resolves domains before its address rules, and the firewall refuses sing-box's own connections to loopback (except the routed ports), private and metadata ranges. WireGuard peers reach only DNS and the public service ports, never SSH. Plain DNS (53) and AdGuard's plain HTTP port (3001) are dropped from outside even if another tool opens them. IPv6 SSH is rate-limited like IPv4.
+  - One vault change at a time (a lock), each seal with its own temporary file written to disk before the rename. A manual `rotate` of UUIDs or WireGuard revokes the keys a scheduled rotation left working. Only the newest five vault backups are kept. The server address, Reality name and NextDNS ID are validated.
+  - The portal ends any connection that is not answered within 30 seconds (slow-sending clients can no longer hold its slots). Redirects may not leave HTTPS. An error never echoes the subscription token.
+  - The vault passphrase no longer reaches another account's environment during a deploy.
+  - Windows:
+    - With the kill switch on, a Full or Traffic start that fails keeps blocking until the tunnel works or Off is chosen. Before, the normal connection came back.
+    - Any step that fails after the old tunnel stopped takes the same way back.
+    - A failed switch away from DNS-only puts DNS-only back.
+    - Install refuses a program-data folder that another account created first, and owns its folders as Administrators.
+    - The post-quantum steering never overrides a protocol the user chose meanwhile.
+    - An empty state file (power loss) no longer breaks the client.
+  - The privacy gate also catches public IPv6 addresses, e-mail addresses, cloud and GitHub keys, WireGuard pre-shared keys, YAML and single-quoted secrets, and Unix home paths, and scans the extensionless files too.
+  - The live checker says how many checks it skipped.
+  - CI runs the root-only certificate test as root, and Ruff and PSScriptAnalyzer join the scanners.
 - Documentation brought up to date: the architecture document now covers Argon2id, key rotation and the Windows refresh, the post-quantum steering, and which post-quantum steps wait on other projects (ML-KEM Reality in sing-box, post-quantum SSH host keys in the distributions, CloudFront's connection to the origin, post-quantum certificates).
 - Scheduled key rotation (`key_rotation_days`, off by default): every N days the server gives each device new UUIDs and WireGuard keys, and keeps the previous ones 14 more days. The Windows client's new daily `refresh` task fetches the new keys from the portal and switches to them, falling back to the previous ones if they do not connect; phones use the sing-box app's profile auto-update.
 - The live checks report, for each TLS listener (portal, wstunnel, DoT, DoH), whether it agrees on the post-quantum X25519MLKEM768 key exchange, and check that the portal sends no session tickets.

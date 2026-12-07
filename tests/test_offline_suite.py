@@ -445,6 +445,23 @@ class PortalSlowClientTests(unittest.TestCase):
         self.assertIn(b"Gateway Edge Node", data)
         self.assertLess(elapsed, 2.0, f"request took {elapsed:.2f}s behind 50 idle connections")
 
+    def test_trickling_client_is_cut_at_the_deadline(self) -> None:
+        """Slowloris: a client that sends one header line every half second (each read well inside
+        the read timeout) still loses the connection at the whole-request deadline."""
+        self.portal.REQUEST_DEADLINE_SEC = 1.5
+        _, port = self._start()
+        ctx = ssl.create_default_context(cafile=str(self.cert))
+        t0 = time.monotonic()
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
+            with ctx.wrap_socket(raw, server_hostname="localhost") as tls:
+                tls.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\n")
+                with self.assertRaises(OSError):
+                    for i in range(40):
+                        tls.sendall(f"X-Slow-{i}: 1\r\n".encode())
+                        time.sleep(0.5)
+                    raise AssertionError("still connected after 20 s")
+        self.assertLess(time.monotonic() - t0, 10)
+
     def test_per_ip_connection_cap_drops_excess(self) -> None:
         _, port = self._start(_max_per_ip=2)
         held = [socket.create_connection(("127.0.0.1", port), timeout=5) for _ in range(2)]
@@ -867,6 +884,136 @@ def _vault_module(ram: pathlib.Path, name: str):
     return vault
 
 
+class RamLinkSafetyTests(unittest.TestCase):
+    """S10: adguard/ and nginx/ belong to their services. A link planted there by a hijacked
+    service never makes root write, chown or zero a file elsewhere."""
+
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        base = pathlib.Path(self._td.name)
+        self.ram = base / "ram"
+        (self.ram / "adguard").mkdir(parents=True)
+        self.outside = base / "outside.txt"
+        self.outside.write_text("precious", encoding="utf-8")
+        self.vault = _vault_module(self.ram, "fortress_vault_links")
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def _link(self, at: pathlib.Path) -> None:
+        try:
+            at.symlink_to(self.outside)
+        except (OSError, NotImplementedError):
+            self.skipTest("this host cannot create symbolic links")
+
+    def test_write_never_follows_a_planted_link(self) -> None:
+        target = self.ram / "adguard" / "AdGuardHome.yaml"
+        self._link(target.with_name(target.name + ".tmp"))   # the old fixed temporary name
+        self.vault._write_placed(target, "rendered: 1\n")
+        self.assertEqual(self.outside.read_text(encoding="utf-8"), "precious")
+        self.assertEqual(target.read_text(encoding="utf-8"), "rendered: 1\n")
+        target.unlink()
+        self._link(target)                                   # a link at the final name
+        self.vault._write_placed(target, "rendered: 2\n")
+        self.assertFalse(target.is_symlink())
+        self.assertEqual(self.outside.read_text(encoding="utf-8"), "precious")
+        self.assertEqual(sorted(p.name for p in (self.ram / "adguard").iterdir()),
+                         ["AdGuardHome.yaml", "AdGuardHome.yaml.tmp"])   # no temporary file left
+
+    def test_place_and_capture_refuse_links(self) -> None:
+        link = self.ram / "adguard" / "AdGuardHome.yaml"
+        self._link(link)
+        with self.assertRaises(SystemExit):
+            self.vault._place(link)
+        self.assertIsNone(self.vault.capture_adguard_user(link))
+
+    def test_purge_removes_links_without_following(self) -> None:
+        (self.ram / "secrets.json").write_text("{}", encoding="utf-8")
+        from unittest import mock
+        self._link(self.ram / "adguard" / "evil")
+        self.vault.SERVICES = ()
+        self.vault.subprocess = mock.Mock()
+        self.vault.cmd_lock(argparse.Namespace(purge_ram=True))
+        self.assertEqual(self.outside.read_text(encoding="utf-8"), "precious")
+        self.assertEqual(list(self.ram.rglob("*")), [])
+
+
+class TunnelReachTests(unittest.TestCase):
+    """S11: tunnel clients never reach this server's own services or private ranges, also when
+    they name the destination by a domain (sing-box matches ip_cidr only after a resolve), and
+    WireGuard peers reach only DNS and the public service ports, never SSH."""
+
+    def test_route_resolves_domains_before_the_ip_rules(self) -> None:
+        tmpl = json.loads((ROOT / "server" / "sing-box.server.template.json").read_text(encoding="utf-8"))
+        acts = [r.get("action", "route") for r in tmpl["route"]["rules"]]
+        self.assertLess(acts.index("hijack-dns"), acts.index("resolve"))
+        self.assertLess(acts.index("resolve"), acts.index("reject"))
+        first_ip = next(i for i, r in enumerate(tmpl["route"]["rules"]) if "ip_cidr" in r)
+        self.assertLess(acts.index("resolve"), first_ip)
+
+    def test_kernel_backs_the_route_rules(self) -> None:
+        fw = (ROOT / "server" / "configure-firewall.sh").read_text(encoding="utf-8")
+        self.assertIn('--uid-owner "$SB_UID" -m conntrack --ctstate NEW -j FORTRESS-SB', fw)
+        self.assertIn('iptables -A FORTRESS-SB -d "$PRIVATE4" -j REJECT', fw)
+        self.assertIn('ip6tables -A FORTRESS-SB6 -d "$PRIVATE6" -j REJECT', fw)
+        for net in ("100.64.0.0/10", "169.254.0.0/16", "127.0.0.0/8", "0.0.0.0/8"):
+            self.assertIn(net, fw[fw.index("PRIVATE4="):fw.index("PRIVATE6=")])
+        sb = fw[fw.index("FORTRESS-SB 2>/dev/null"):fw.index("iptables -A FORTRESS-SB -j RETURN")]
+        # loopback only on the ports the route rules send there; never SSH, 3001, 5335
+        self.assertEqual(sorted(set(re.findall(r"--dports ([\d,]+)", sb))), ["443,853,8443,8445", "53,853,8445", "853,8445"])
+
+    def test_wireguard_peers_never_reach_ssh(self) -> None:
+        fw = (ROOT / "server" / "configure-firewall.sh").read_text(encoding="utf-8")
+        drop = fw.index("iptables -A FORTRESS-IN -i wg0 -j DROP")
+        self.assertLess(drop, fw.index("iptables -A FORTRESS-IN -p tcp --dport 22 -j ACCEPT"))
+        self.assertLess(drop, fw.index('for p in "${TCP_PORTS[@]}"; do iptables -A FORTRESS-IN'))
+        self.assertLess(fw.index("--dports 53,3001 -j DROP"), fw.index("--dport 22 -j ACCEPT"))
+
+
+class VaultHardeningTests(unittest.TestCase):
+    """Review fixes: settings are what they claim to be, a manual rotation revokes at once, old
+    vault copies do not pile up, and a seal never shares its temporary file."""
+
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.ram = pathlib.Path(self._td.name) / "ram"
+        self.ram.mkdir()
+        self.vault = _vault_module(self.ram, "fortress_vault_hard")
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def test_identity_settings_are_validated(self) -> None:
+        v = self.vault.validate_server_identity
+        v("192.0.2.10", "www.example.com", "abc123")
+        for bad in (("192.0.2.300", "www.example.com"), ("192.0.2.10", 'www.example.com","x":"y'),
+                    ("192.0.2.10", "www.example.com", "ab-c d")):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit):
+                v(*bad)
+
+    def test_manual_rotation_revokes_the_grace_keys(self) -> None:
+        prev = {"uuid": "11111111-1111-4111-8111-111111111111", "wg_public_key": "x", "wg_ip": "10.8.0.9", "until": 2**40}
+        for group, dropped in (("uuid", True), ("wireguard", True), ("hysteria2", False)):
+            sec = {"device_logins": {"pc": {"uuid": "u", "hy2_password": "h", "traffic": {"uuid": "t", "hy2_password": "h"},
+                                            "wg_private_key": "a", "wg_public_key": "b", "previous": dict(prev)}}}
+            self.vault.rotate_device_logins(sec, group)
+            self.assertEqual("previous" not in sec["device_logins"]["pc"], dropped, group)
+
+    def test_backups_are_pruned_and_private(self) -> None:
+        from unittest import mock
+        self.vault.VAULT_PATH.write_bytes(b"sealed")
+        names = []
+        for i in range(8):
+            with mock.patch.object(self.vault.time, "strftime", return_value=f"20261201-00000{i}"):
+                names.append(self.vault._backup_vault().name)
+        left = sorted(p.name for p in self.vault.VAULT_PATH.parent.glob("vault.enc.bak-*"))
+        self.assertEqual(left, names[-self.vault.VAULT_BACKUPS_KEPT:])
+
+    def test_seal_leaves_no_temporary_file(self) -> None:
+        self.vault.seal_vault({"a": 1}, None, salt=b"\0" * 16, key=b"\1" * 32)
+        self.assertEqual(sorted(p.name for p in self.vault.VAULT_PATH.parent.iterdir()), ["ram", "vault.enc"])
+
+
 class AdGuardAdminTests(unittest.TestCase):
     """S9: AdGuard admin UI has a generated user and bcrypt password; v2 vaults are upgraded."""
 
@@ -1269,6 +1416,42 @@ class KeyRotationTests(unittest.TestCase):
                     self.assertEqual((out["applied"], now), ([], old))
 
 
+class FailedStartKillSwitchTests(unittest.TestCase):
+    """A Full/Traffic start that fails (server locked, protocol blocked) keeps the kill switch's
+    block when it is armed, and the mode stays chosen so the start-up task retries; without the
+    kill switch it goes back to Off (normal connection)."""
+
+    PS1 = ROOT / "client" / "windows" / "fortress.ps1"
+
+    def _run(self, armed: bool, mode: str = "full") -> dict:
+        if os.name != "nt":
+            self.skipTest("PowerShell on Windows")
+        with tempfile.TemporaryDirectory() as td:
+            ks, sm = pathlib.Path(td) / "ks.txt", pathlib.Path(td) / "mode.txt"
+            ks.write_text("on" if armed else "off", encoding="utf-8")
+            pre = (f"$KillSwitchFlag='{ks}'; $StateMode='{sm}'; $LogDir='logs'; $global:log=@()\n"
+                   "function Enable-KillSwitch { $global:log += 'block'; 'pipeline noise' }\n"
+                   "function Apply-Off { $global:log += 'off'; 'more noise' }\n")
+            call = (f"$m = Stop-FailedStart '{mode}' 'the server did not answer'\n"
+                    "$s = if (Test-Path $StateMode) { [string](Get-Content $StateMode -Raw) } else { '' }\n"
+                    "@{ m = @($m); log = @($global:log); mode = $s } | ConvertTo-Json -Compress")
+            res = _run_ps_functions(self.PS1, ["Test-KillSwitchEnabled", "Stop-FailedStart"], call, pre)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            return json.loads(res.stdout.strip().splitlines()[-1])
+
+    def test_armed_kill_switch_keeps_blocking(self) -> None:
+        out = self._run(True)
+        self.assertEqual((out["log"], out["mode"]), (["block"], "full"))
+        self.assertEqual(len(out["m"]), 1, "the message must be one string, not pipeline output")
+        self.assertIn("kill switch is blocking", out["m"][0])
+
+    def test_without_kill_switch_back_to_off(self) -> None:
+        out = self._run(False)
+        self.assertEqual(out["log"], ["off"])
+        self.assertEqual(len(out["m"]), 1)
+        self.assertIn("normal connection is back", out["m"][0])
+
+
 class PqSteerTests(unittest.TestCase):
     """sing-box's urltest keeps its pick until it fails, so one failed check left 'auto' on
     VLESS-Reality (not post-quantum) for the session (seen live). The Windows watchdog points the
@@ -1277,14 +1460,17 @@ class PqSteerTests(unittest.TestCase):
     PS1 = ROOT / "client" / "windows" / "fortress.ps1"
 
     def _run(self, proxy_now: str, auto_now: str, pq_results: list[bool], protocol: str = "auto",
-             mode: str = "full", secret: str = "ab" * 32) -> dict:
+             mode: str = "full", secret: str = "ab" * 32, status_now: dict | None = None) -> dict:
         if os.name != "nt":
             self.skipTest("PowerShell on Windows")
         with tempfile.TemporaryDirectory() as td:
             sf = pathlib.Path(td) / "secret.txt"
             sf.write_text(secret, encoding="utf-8")
+            # status.json as it reads right before steering (the user may have switched meanwhile)
+            st = pathlib.Path(td) / "status.json"
+            st.write_text(json.dumps(status_now or {"protocol": protocol, "mode": mode}), encoding="utf-8")
             results = "@(" + ",".join("$true" if r else "$false" for r in pq_results) + ")"
-            pre = (f"$ClashSecretFile='{sf}'; $global:puts=@(); $global:pq={results}; $global:n=0\n"
+            pre = (f"$ClashSecretFile='{sf}'; $StatusFile='{st}'; $global:puts=@(); $global:pq={results}; $global:n=0\n"
                    "function Start-Sleep { }\n"
                    "function Invoke-ClashApi($Method, $Path, $Secret, $Body) {\n"
                    f"  if ($Secret -ne '{secret}') {{ return $null }}\n"
@@ -1297,7 +1483,7 @@ class PqSteerTests(unittest.TestCase):
                    "  return $null }\n")
             call = (f"$r = Invoke-PqSteer ([pscustomobject]@{{ protocol = '{protocol}'; mode = '{mode}' }})\n"
                     "@{ r = [string]$r; puts = @($global:puts); tests = $global:n } | ConvertTo-Json -Compress")
-            res = _run_ps_functions(self.PS1, ["Test-PqGroup", "Invoke-PqSteer"], call, pre)
+            res = _run_ps_functions(self.PS1, ["Test-PqGroup", "Test-SteerStillWanted", "Invoke-PqSteer"], call, pre)
             self.assertEqual(res.returncode, 0, res.stderr)
             return json.loads(res.stdout.strip().splitlines()[-1])
 
@@ -1305,6 +1491,12 @@ class PqSteerTests(unittest.TestCase):
         out = self._run("auto", "vless-reality", [True, True])
         self.assertEqual((out["puts"], out["tests"]), (['{"name":"pq-fastest"}'], 2))
         self.assertIn("auto was on vless-reality", out["r"])
+
+    def test_no_steering_after_the_user_switched_meanwhile(self) -> None:
+        """The checks take up to a minute; a switch to another protocol or Off in that time wins."""
+        for now in ({"protocol": "quantum-safe", "mode": "full"}, {"protocol": "auto", "mode": "off"}):
+            out = self._run("auto", "vless-reality", [True, True], status_now=now)
+            self.assertEqual((out["puts"], out["r"]), ([], ""), now)
 
     def test_no_move_unless_post_quantum_answers_twice(self) -> None:
         for results in ([False], [True, False]):
@@ -1572,7 +1764,9 @@ class Ipv6ThroughTunnelTests(unittest.TestCase):
         self.assertEqual(vault.WG_SUBNET6, "fdfe:dcba:9876:8::/64")
         # Inbound IPv6 stays closed except SSH and ICMPv6: the VPN is reached over IPv4 only.
         in6 = fw[fw.index("own_chain ip6tables filter FORTRESS-IN6 INPUT"):fw.index("ip6tables -A FORTRESS-IN6 -j RETURN")]
-        self.assertEqual(re.findall(r"--dport (\d+)", in6), ["546", "22"])
+        self.assertEqual(re.findall(r"--dport (\d+)[^\n]*-j ACCEPT", in6), ["546", "22"])
+        self.assertIn("ip6tables -A FORTRESS-IN6 ! -i lo -p tcp -m multiport --dports 53,3001 -j DROP", in6)
+        self.assertIn("--name ssh6 --mask ffff:ffff:ffff:ffff:: --rsource -j DROP", in6)   # SSH rate limit per /64
         self.assertIn("net.ipv6.conf.all.forwarding = 1", fw)
         self.assertIn('echo "net.ipv6.conf.${WAN_IF}.accept_ra = 2"', fw)
 
@@ -2401,11 +2595,12 @@ class DnsVipTests(unittest.TestCase):
         self.assertNotIn("-j REDIRECT", fw)
         self.assertFalse("iptables -A INPUT -i wg0 -s 10.8.0.0/24 -j ACCEPT" in fw, "wg0 no longer reaches every host service")
         self.assertIn('-d "$DNS_VIP" -p "$proto" -m multiport --dports 53,853,8445 -j ACCEPT', fw)
-        opens = "\n".join(ln for ln in fw.splitlines() if not ln.rstrip().endswith("-j REJECT"))
+        opens = "\n".join(ln for ln in fw.splitlines() if not ln.rstrip().endswith(("-j REJECT", "-j DROP")))
         self.assertNotRegex(opens, r"--dport 53\b(?!,)", "plain DNS is never opened on the WAN")
         for ln in fw.splitlines():
             if re.search(r"--dport 53\b(?!,)", ln):
-                self.assertRegex(ln, r"-A FORTRESS-OUT6? .*-j REJECT$", "the only other port 53 rule refuses it")
+                self.assertRegex(ln, r"(-A FORTRESS-OUT6? .*-j REJECT|-A FORTRESS-IN6? ! -i lo .*-j DROP)$",
+                                 "every other port 53 rule refuses it")
 
     def test_deploy_creates_the_vip_before_adguard(self) -> None:
         deploy = (ROOT / "server" / "deploy.sh").read_text(encoding="utf-8")
@@ -3588,8 +3783,14 @@ class NeverStrandThePcTests(unittest.TestCase):
         apply = self._apply()
         self.assertIn("if (-not (Test-TunnelDns))", apply)
         failure = apply[apply.index("if ($problem) {"):]
-        self.assertLess(failure.index("Apply-Off"), failure.index("throw"))
-        self.assertIn("your normal connection is back", failure)
+        self.assertLess(failure.index("Stop-FailedStart"), failure.index("Enable-KillSwitch"))
+        # Back to Off, unless the kill switch is armed (FailedStartKillSwitchTests runs both ways).
+        fs = self.SRC[self.SRC.index("function Stop-FailedStart"):]
+        fs = fs[:fs.index("\nfunction ")]
+        self.assertLess(fs.index("Test-KillSwitchEnabled"), fs.index("Apply-Off"))
+        self.assertIn("your normal connection is back", fs)
+        # A step that throws after the old tunnel stopped takes the same way back.
+        self.assertIn("if ($stopped -and -not $handled)", apply)
         dns = self.SRC[self.SRC.index("function Test-TunnelDns"):]
         self.assertIn("Wait-DnsServer '172.19.0.2'", dns[:600])
 
@@ -3707,7 +3908,7 @@ class WindowsFailClosedTests(unittest.TestCase):
             def __exit__(self, *a):
                 return False
 
-        with mock.patch.object(sync.urllib.request, "urlopen", lambda *a, **k: Resp(payload)):
+        with mock.patch.object(sync, "_open_https", lambda *a, **k: Resp(payload)):
             s256, s512 = hashlib.sha256(payload).hexdigest(), hashlib.sha512(payload).hexdigest()
             self.assertEqual(sync.fetch_verified("https://example.invalid/x", s256, s512), payload)
             with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
@@ -3722,6 +3923,20 @@ class WindowsFailClosedTests(unittest.TestCase):
                     sync.fetch_verified(bad, s256, s512)
                 with self.subTest(url=bad), self.assertRaises(SystemExit):
                     sync.fetch_params_https(bad)
+        # The refusal never echoes the path: a portal path carries the subscription token.
+        with self.assertRaises(SystemExit) as cm:
+            sync.fetch_params_https("http://portal.invalid:8443/sub/" + "ab" * 32)
+        self.assertNotIn("abab", str(cm.exception))
+        # A redirect may not leave HTTPS either (urllib would follow https -> http by itself).
+        import urllib.request
+        req = urllib.request.Request("https://example.invalid/x")
+        for handler in (sync._HttpsOnlyRedirects(), _load_mod("bump_versions_redir", ROOT / "tools" / "bump_versions.py")._HttpsOnlyRedirects()):
+            with self.subTest(handler=type(handler).__module__), self.assertRaises((SystemExit, ValueError)):
+                handler.redirect_request(req, None, 302, "Found", {}, "http://example.invalid/x")
+            self.assertIsNotNone(handler.redirect_request(req, None, 302, "Found", {}, "https://example.invalid/y"))
+        agh = _load_mod("agh_update_redir", ROOT / "server" / "fortress-agh-update.py")
+        with self.assertRaises(ValueError):
+            agh._HttpsOnlyRedirects().redirect_request(req, None, 302, "Found", {}, "http://example.invalid/x")
         bump = _load_mod("bump_versions_https", ROOT / "tools" / "bump_versions.py")
         with self.assertRaisesRegex(ValueError, "non-HTTPS"):
             bump._get("file:///etc/passwd")
@@ -3752,6 +3967,28 @@ class PrivacyScannerTests(unittest.TestCase):
             with self.subTest(label=label):
                 hits = self._labels(text)
                 self.assertTrue(any(label in h for h in hits), f"{label} not detected: {hits}")
+        more = {
+            "Public IPv6 address": "AAAA " + ":".join(["2a01", "4f8", "c0c", "1234", "", "1"]),
+            "E-mail address": "acme_email = " + "jane.doe" + "@" + "mailbox.org",
+            "Key or password value (YAML, single quotes, env)": "  private_key: " + "Q" * 43 + "=",
+            "WireGuard pre-shared key line": "PresharedKey = " + "P" * 43 + "=",
+            "AWS access key": "AKIA" + "ABCDEFGH" + "IJKLMNOP",
+            "GitHub token": "gh" + "p_" + "a1" * 18,
+            "Oracle Cloud identifier": "ocid1" + ".tenancy.oc1.." + "a" * 60,
+            "Cloudflare/DNS-provider token": "CF_DNS_API_" + "TOKEN=" + "x" * 40,
+            "Personal Unix home path": "/" + "home/" + "alice/.ssh/id_ed25519",
+        }
+        for label, text in more.items():
+            with self.subTest(label=label):
+                hits = self._labels(text)
+                self.assertTrue(any(label in h for h in hits), f"{label} not detected: {hits}")
+        # ...and not on look-alikes the repository uses on purpose.
+        for ok in ("sntrup761x25519-sha512" + "@" + "openssh.com", "systemd-zram-setup" + "@" + "zram0.service",
+                   "noreply" + "@" + "anthropic.com", "admin" + "@" + "example.com", "/" + "home/" + "user/x",
+                   "Quad9 " + ":".join(["2620", "fe", "", "fe"]), "doc " + ":".join(["2001", "db8", "", "1"]),
+                   "password = secrets.token_urlsafe(32)"):
+            with self.subTest(ok=ok):
+                self.assertEqual(self._labels(ok), [])
         # The 256-bit tokens new installs get are caught too.
         for label, text in (("Subscription token", "ft_sec_" + "cd" * 32), ("DoH token", "doh_" + "ef" * 32)):
             with self.subTest(label=label, bits=256):
@@ -5404,6 +5641,8 @@ class CdnFallbackTests(unittest.TestCase):
                 procs[1] = subprocess.Popen([sb, "run", "-c", str(tdp / "client.json")], stdout=subprocess.DEVNULL,
                                             stderr=subprocess.DEVNULL)
                 time.sleep(1.5)
+                # The refusal must come from the server, not from a client that never ran.
+                self.assertIsNone(procs[1].poll(), "the test client exited at once (config refused?)")
                 with self.assertRaises(OSError):
                     with opener.open(f"http://127.0.0.1:{web.server_address[1]}/", timeout=8) as r:
                         r.read()
@@ -6105,6 +6344,8 @@ class AnyTlsRouteTests(unittest.TestCase):
                 procs.append(subprocess.Popen([sb, "run", "-c", str(tdp / "client.json")], stdout=subprocess.DEVNULL,
                                               stderr=subprocess.DEVNULL))
                 time.sleep(1.5)
+                # A refusal later must come from the server, not from a client that never ran.
+                self.assertIsNone(procs[-1].poll(), "the test client exited at once (config refused?)")
 
             try:
                 (tdp / "server.json").write_text(json.dumps(server_cfg), encoding="utf-8")
@@ -6328,6 +6569,9 @@ class PqRequiredTests(unittest.TestCase):
                 p = subprocess.Popen([sb, "run", "-c", str(tdp / "client.json")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 try:
                     time.sleep(1.5)
+                    # A refused connection must come from the server, not from a client that never ran.
+                    self.assertIsNone(p.poll(), "the test client exited at once (config refused?)")
+                    socket.create_connection(("127.0.0.1", mixed), timeout=3).close()
                     opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": f"http://127.0.0.1:{mixed}"}))
                     for _ in range(3):
                         try:

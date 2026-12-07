@@ -70,6 +70,13 @@ jobs:
           pwsh --version
           python -m unittest tests.test_offline_suite -v
 
+      - name: Tests that need root (certificate script with another DNS provider; must not skip)
+        run: |
+          set -euo pipefail
+          sudo -E env "PATH=$PATH" python -m unittest -v \
+            tests.test_offline_suite.DnsProviderTests.test_acme_script_uses_the_provider 2>&1 | tee "$RUNNER_TEMP/root.txt"
+          grep -qE '^test_acme_script_uses_the_provider .* \.\.\. ok$' "$RUNNER_TEMP/root.txt"
+
       - name: Repository privacy gate
         run: python tools/check_repo_privacy.py
 

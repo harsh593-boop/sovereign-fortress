@@ -58,11 +58,11 @@ flowchart LR
 | Component | Role | Implementation |
 | --- | --- | --- |
 | Tunnel core | All VPN protocols, client and server | sing-box (pinned version, SHA-256 and SHA-512 verified; signed build provenance checked before pinning) |
-| TLS front door | Shares TCP 443 between Reality, DNS over HTTPS and the backup route without terminating TLS | nginx `stream` with `ssl_preread` |
+| TLS front door | Shares TCP 443 between Reality, AnyTLS, DNS over HTTPS and the backup route without terminating TLS | nginx `stream` with `ssl_preread` |
 | DNS | Filtering, caching, DNSSEC validation, encrypted upstreams, per-device access | AdGuard Home; optional Unbound for full recursion |
 | Alternative VPN | Standard WireGuard app support, optionally over a WebSocket | WireGuard, wstunnel |
 | Provisioning | Profiles, QR codes, DNS addresses per device | Python portal (TLS, decoy page, token-gated) |
-| Secrets | Generation, encryption at rest, rendering into RAM, scheduled rotation | `fortress-vault.py` (AES-256-GCM, key from Argon2id: 64 MiB, 3 passes, 4 lanes) |
+| Secrets | Generation, encryption at rest, rendering into RAM, scheduled rotation | `fortress-vault.py` (AES-256-GCM, key from Argon2id: 64 MiB, 3 passes, 4 lanes; PBKDF2 where the server's cryptography is older than 44) |
 | Certificates | Trusted certificates without an HTTP listener | lego, ACME DNS-01 (DuckDNS or any lego provider) |
 | Operations | Status, unlock, device management, rotation, renewal | `fortressctl`, systemd units and timers |
 | Windows client | Modes, kill switch, start-up, protocol choice, exact restore | `fortress.ps1`, a WinSW service, SYSTEM scheduled tasks, a Tk window |
@@ -72,11 +72,11 @@ flowchart LR
 ## 3. Server
 
 ### 3.1 Process and account layout
-Each service runs under its own system account in a hardened systemd unit and can read only its own files in RAM. Master secrets are readable by root alone. The SSH user may run only `fortressctl` through sudo.
+Each service runs under its own system account in a hardened systemd unit and can read only its own files in RAM, plus the TLS certificate and key they share through the `fortress-tls` group. Root never follows a link inside a service's own folder (`adguard/`, `nginx/`) when it writes, changes ownership or purges. Master secrets are readable by root alone. The SSH user may run only `fortressctl` through sudo.
 
 ### 3.2 Secrets lifecycle
 - **Generation.** `deploy.sh` creates every key on the first run: the Reality key pair, per-device UUIDs and passwords, the Shadowsocks server and user keys, the WireGuard keys, portal tokens and DNS client IDs. Later runs **reuse every key**, so clients never need to be reprovisioned after an upgrade. A run that would change a setting clients depend on (address, domain, Reality target) requires an explicit `FORTRESS_APPLY_SETTINGS=1`.
-- **At rest.** The only persistent secret material is `/var/lib/fortress/vault.enc`. It is encrypted with AES-256-GCM, using a key derived from the operator's passphrase with Argon2id (64 MiB, 3 passes, 4 lanes; RFC 9106's second recommended setting), and a header bound as associated data that stores those parameters. Absurd parameters are refused before any work; a vault sealed earlier with PBKDF2 still opens and is re-sealed with Argon2id at the next deploy. The passphrase is passed on standard input only, never as an argument or environment variable visible to other users.
+- **At rest.** The only persistent secret material is `/var/lib/fortress/vault.enc`. It is encrypted with AES-256-GCM, using a key derived from the operator's passphrase with Argon2id where the server's `python3-cryptography` is 44 or newer, PBKDF2-SHA256 (600,000 rounds) otherwise (64 MiB, 3 passes, 4 lanes; RFC 9106's second recommended setting), and a header bound as associated data that stores those parameters. Absurd parameters are refused before any work; a vault sealed earlier with PBKDF2 still opens and is re-sealed with Argon2id at the next deploy. The passphrase is passed on standard input only, never as an argument or environment variable visible to other users.
 - **In use.** On unlock, the vault is decrypted into a 64 MB `tmpfs` at `/mnt/fortress-ram` (mode 0750), and every service configuration is rendered there. Disk swap and core dumps are disabled; compressed RAM swap (zram) replaces swap; the journal is volatile and capped. This keeps secrets from reaching the disk indirectly.
 - **After a reboot.** RAM is empty, so the services stay stopped until the vault is unlocked. The default is a manual unlock; `tpm` (sealed to the VM's TPM2) and `keyfile` modes allow unattended starts at a stated loss of protection.
 - **Scheduled rotation (optional).** With `key_rotation_days` (30–365; off by default) a daily timer gives every device new UUIDs (VLESS, TUIC, the backup route's VMess) and a new WireGuard key pair, pre-shared key and address once the period has passed. The previous credentials stay valid for a 14-day grace period, so devices can fetch the new ones before the old ones stop working. The timer runs only while the vault is unlocked and re-seals it with the key held in RAM; it never needs the passphrase.
@@ -86,7 +86,7 @@ Each service runs under its own system account in a hardened systemd unit and ca
 | Port | Protocol | Purpose |
 | --- | --- | --- |
 | TCP 22 | SSH | Administration; new connections rate-limited per source |
-| TCP 443 | TLS | SNI router: VLESS-Reality (default), DNS over HTTPS (DNS name), backup route (main name) |
+| TCP 443 | TLS | SNI router: VLESS-Reality (default), AnyTLS, DNS over HTTPS (DNS name), backup route (main name) |
 | UDP 443 | QUIC | TUIC v5 |
 | TCP 8443 / UDP 8443 | TLS / QUIC | Portal / Hysteria 2 |
 | UDP 9444 | QUIC (obfuscated) | Hysteria 2 with Salamander |
@@ -100,7 +100,7 @@ The host firewall lives in its own chains (`FORTRESS-IN`, `FORTRESS-FWD`, `FORTR
 
 **The SNI router.** nginx reads only the server name from the TLS ClientHello and passes the raw connection on: the DNS name goes to AdGuard's DoH listener, the main name goes to the backup-route inbound, the random AnyTLS name to AnyTLS, and everything else goes to VLESS-Reality. nginx holds no certificate. It connects to AdGuard from `127.0.0.2`, which is deliberately not an allowed client, and AdGuard trusts no forwarding headers, so a forged `X-Forwarded-For` cannot impersonate an allowed address.
 
-**Egress from tunnels.** Tunnel clients may reach the internet but never private, link-local or cloud-metadata addresses, or the server itself, except its DNS address and portal. This prevents a compromised device credential from being used to probe the cloud network.
+**Egress from tunnels.** Tunnel clients may reach the internet but never private, link-local or cloud-metadata addresses, or the server itself, except its DNS address and portal, also when a client names the destination by a domain (sing-box resolves it before the address rules, and the firewall refuses sing-box's own connections to those ranges; WireGuard peers are limited in the firewall too). This prevents a compromised device credential from being used to probe the cloud network.
 
 ### 3.4 VPN transports
 | Transport | Port | Authentication | Why it is included |
@@ -123,7 +123,7 @@ The host firewall lives in its own chains (`FORTRESS-IN`, `FORTRESS-FWD`, `FORTR
 ### 3.5 DNS pipeline
 - **One resolver address.** Every tunnel uses the same DNS address, `10.255.255.53`, a virtual IP on the server answered by AdGuard Home.
 - **Filtering.** AdGuard applies its block lists (ads, trackers, malware, phishing, abused domain endings, DNS rebinding protection) and answers blocked names with `0.0.0.0`. The query log and statistics are disabled, so nothing about individual lookups is stored.
-- **Upstreams.** Unanswered queries go over DoH to the configured upstream services. In the default `spread` mode each query goes to **one** of them, so no single service sees the full browsing history. No EDNS client subnet is sent, so upstreams learn only the server's address. Alternatively, `recursive` mode runs Unbound on loopback with DNSSEC and QNAME minimisation, using no third-party DNS service at all.
+- **Upstreams.** Unanswered queries go, encrypted, to the configured upstream services (DoH for the presets; DoT, DoQ or HTTP/3 for custom ones). In the default `spread` mode each query goes to **one** of them, so no single service sees the full browsing history. No EDNS client subnet is sent, so upstreams learn only the server's address. Alternatively, `recursive` mode runs Unbound on loopback with DNSSEC and QNAME minimisation, using no third-party DNS service (Quad9 stays as a fallback for when Unbound does not answer).
 - **Integrity.** DNSSEC validation is enabled; answers with broken signatures are refused (`SERVFAIL`).
 - **Public Fortress DNS (optional).** On its own name, AdGuard offers DoH (HTTP/2 and HTTP/3), DoT and DoQ to registered devices only. Each device has a client ID carried in the DoH path or the DoT/DoQ server name. Unknown or missing IDs receive `REFUSED`. TLS 1.2+ with forward-secret ciphers only (TLS 1.3 with X25519MLKEM768 for current clients); repeated failed logins block the source address.
 
@@ -165,7 +165,7 @@ The CDN holds no secret and sees only encrypted VMess, never the destinations. C
 | SYSTEM scheduled tasks (`\SovereignFortress\`) | One fixed task per mode and per protocol choice, so a standard user can switch without elevation, and no arbitrary command can be passed through. |
 | `autostart` task | Starts the chosen mode at boot, before logon, and supervises it afterwards. |
 | `watchdog` task (per user) | Warns the logged-on user if the tunnel stays down, and steers `auto` back to the post-quantum transports after a fallback (section 3.4). |
-| `refresh` task (daily) | Fetches this PC's current parameters from the portal over post-quantum TLS (`sing-box tools fetch`), checks that only rotatable credentials changed, and restarts the running mode with them; if they do not connect, the previous parameters are put back. |
+| `refresh` task (daily) | Fetches this PC's current parameters from the portal over post-quantum TLS (`sing-box tools fetch`), checks that the server identity it pins (domain, address, subscription token, ports) is unchanged, and restarts the running mode with them; if they do not connect, the previous parameters are put back. |
 | `fortress_app.py` | The Fortress window. It reads a public status file and the local sing-box API (loopback, random secret), and triggers the same tasks. |
 
 ### 4.2 Modes and exact restore
@@ -218,7 +218,7 @@ Windows Firewall gives block rules precedence over allow rules. Using "default b
 ### 4.5 Start-up and self-healing
 The `autostart` task runs at boot as SYSTEM, waits for a physical network adapter to be up, and starts the last chosen mode. It then checks the mode every 10 seconds:
 - **After three failed checks in a row**, it restarts the tunnel, at most once a minute. The kill switch stays armed meanwhile.
-- **If a start fails**, it retries after 10 seconds, then backs off to once a minute. The device has its normal connection in between unless the kill switch is armed.
+- **If a start fails**, it retries after 10 seconds, then backs off to once a minute. The device has its normal connection in between unless the kill switch is armed; then the block stays and the mode stays chosen until the tunnel works or the user chooses Off.
 - **To reduce false alarms**, the user-facing warning is suppressed for the first minutes after boot, while the network settles.
 
 Choosing Off ends supervision, so Windows starts clean and another VPN or DNS tool can take over. A per-PC mutex serialises the boot task and user actions, so a manual Off can never lose a race with an automatic start.
@@ -241,7 +241,7 @@ Phones use the official sing-box app (or NekoBox / WireGuard) with profiles down
 | --- | --- | --- |
 | Local network operator, ISP or campus | Observes and filters traffic, blocks known VPN protocols, injects or blocks DNS | Encrypted tunnel; Reality mimicry of a popular site; multiple transports with automatic failover; CDN backup route; all DNS encrypted and captured inside the tunnel |
 | Active prober | Connects to the server to identify it | Reality proxies unauthenticated clients to the real site; Hysteria answers as a web server; the portal shows a decoy; no plaintext service exposed |
-| Upstream DNS services | See queried names | One service per query (`spread`) or none (`recursive`); no client subnet; they see only the server's address |
+| Upstream DNS services | See queried names | One service per query (`spread`) or none except a Quad9 fallback (`recursive`); no client subnet; they see only the server's address |
 | Websites and trackers | Observe the client address; tracking domains | Only the server address is visible; tracker and malware domains blocked at DNS |
 | Someone with a copy of the server disk | Reads stored data | Only the encrypted vault is stored; no swap or core dumps; secrets live in RAM |
 | Lost or stolen device | Holds valid credentials | Per-device credentials, revocable individually without affecting other devices |

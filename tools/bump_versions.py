@@ -103,9 +103,22 @@ def _https_only(url: str) -> str:
     return url
 
 
+class _HttpsOnlyRedirects(urllib.request.HTTPRedirectHandler):
+    """A redirect may not leave HTTPS either."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, ANN201
+        _https_only(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open_https(req: urllib.request.Request, timeout: int):  # noqa: ANN202
+    opener = urllib.request.build_opener(_HttpsOnlyRedirects(), urllib.request.HTTPSHandler(context=_ctx()))
+    return opener.open(req, timeout=timeout)
+
+
 def _get(url: str, timeout: int = 300) -> bytes:
     req = urllib.request.Request(_https_only(url), headers={"User-Agent": "sovereign-fortress-bump/1"})
-    with urllib.request.urlopen(req, context=_ctx(), timeout=timeout) as r:
+    with _open_https(req, timeout=timeout) as r:
         return r.read()
 
 
@@ -121,7 +134,7 @@ def download(url: str, dest: pathlib.Path) -> tuple[str, str]:
     """Save `url` to dest; return its (sha256, sha512)."""
     h256, h512 = hashlib.sha256(), hashlib.sha512()
     req = urllib.request.Request(_https_only(url), headers={"User-Agent": "sovereign-fortress-bump/1"})
-    with urllib.request.urlopen(req, context=_ctx(), timeout=300) as r, dest.open("wb") as f:
+    with _open_https(req, timeout=300) as r, dest.open("wb") as f:
         while chunk := r.read(1 << 20):
             h256.update(chunk)
             h512.update(chunk)
@@ -194,6 +207,7 @@ def pin(component: str, version: str, only_missing: bool = False) -> dict[str, s
                 raise SystemExit(f"{name}: SHA-256 {sha256} differs from the pinned {lock[k256]}; not recording anything")
             if gh.get(name) and gh[name] != sha256:
                 raise SystemExit(f"{name}: SHA-256 differs from the digest GitHub records for the release")
+            print(f"    GitHub's release digest: {'agrees' if gh.get(name) else 'none recorded (not compared)'}")
             if component in ATTESTED:
                 verify_attestation(pathlib.Path(td) / name, repo, ATTESTED[component], version)
                 print(f"    GitHub's signed {ATTESTED[component]} statement: verified")

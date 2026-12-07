@@ -145,6 +145,9 @@
         "action": "hijack-dns"
       },
       {
+        "action": "resolve"
+      },
+      {
         "ip_cidr": [
           "__DNS_VIP__/32"
         ],

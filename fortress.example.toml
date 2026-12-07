@@ -146,9 +146,10 @@ cdn_host = ""
 pq_tcp = true
 
 # ---- Post-quantum required -----------------------------------------------------------
-# Hysteria 2, Salamander and TUIC accept only the post-quantum X25519MLKEM768 key exchange, so
-# a client that offers only classical X25519 is refused instead of connecting without it
-# (every current sing-box does it). deploy.sh reads FORTRESS_PQ_QUIC_ONLY.
+# TUIC accepts only the post-quantum X25519MLKEM768 key exchange, so a client that offers only
+# classical X25519 is refused instead of connecting without it (every current sing-box does it).
+# Hysteria 2 and Salamander agree on X25519MLKEM768 with every sing-box client, but sing-box's
+# Hysteria 2 server cannot refuse a classical-only one. deploy.sh reads FORTRESS_PQ_QUIC_ONLY.
 pq_quic_only = true
 # SSH logins only with post-quantum key exchange (mlkem768x25519, sntrup761x25519). SSH carries
 # the vault passphrase. Off by default: SSH programs without it (Windows' built-in ssh 9.5, old

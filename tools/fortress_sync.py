@@ -42,6 +42,7 @@ import ssl
 import sys
 import tarfile
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 
@@ -433,16 +434,31 @@ def _tls_context() -> ssl.SSLContext:
 
 
 def _https_only(url: str) -> str:
-    """Keys and binaries travel only over HTTPS: never plain http://, file:// or another scheme."""
+    """Keys and binaries travel only over HTTPS: never plain http://, file:// or another scheme.
+    The message names only scheme and host: a portal path carries the subscription token."""
     if not url.lower().startswith("https://"):
-        raise SystemExit(f"refusing a non-HTTPS URL: {url[:80]}")
+        parts = urllib.parse.urlsplit(url)
+        raise SystemExit(f"refusing a non-HTTPS URL: {parts.scheme}://{parts.netloc}/...")
     return url
+
+
+class _HttpsOnlyRedirects(urllib.request.HTTPRedirectHandler):
+    """A redirect may not leave HTTPS either."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, ANN201
+        _https_only(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open_https(req: urllib.request.Request, timeout: int):  # noqa: ANN202
+    opener = urllib.request.build_opener(_HttpsOnlyRedirects(), urllib.request.HTTPSHandler(context=_tls_context()))
+    return opener.open(req, timeout=timeout)
 
 
 def fetch_params_https(url: str) -> dict:
     req = urllib.request.Request(_https_only(url), headers={"User-Agent": "SovereignFortress/3"})
     try:
-        with urllib.request.urlopen(req, context=_tls_context(), timeout=15) as r:
+        with _open_https(req, timeout=15) as r:
             return json.loads(r.read().decode("utf-8"))
     except (ssl.SSLError, urllib.error.URLError, ConnectionError) as e:
         if ssl.OPENSSL_VERSION_INFO < (3, 5):
@@ -460,7 +476,7 @@ def fetch_verified(url: str, sha256: str, sha512: str = "", attempts: int = 4) -
     for _ in range(attempts):
         try:
             req = urllib.request.Request(_https_only(url), headers={"User-Agent": "SovereignFortress/3"})
-            with urllib.request.urlopen(req, context=_tls_context(), timeout=300) as r:
+            with _open_https(req, timeout=300) as r:
                 blob = r.read()
             break
         except (OSError, http.client.HTTPException) as e:  # flaky links: retry, never skip the check

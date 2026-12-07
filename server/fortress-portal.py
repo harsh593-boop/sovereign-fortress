@@ -25,6 +25,7 @@ import json
 import os
 import pathlib
 import re
+import socket
 import ssl
 import threading
 import time
@@ -83,6 +84,7 @@ MAX_TRACKED_IPS = 4096          # S2: bound memory under address-spraying scanne
 HANDSHAKE_TIMEOUT_SEC = 10.0    # S2: TLS handshake and per-read timeout
 MAX_CONNECTIONS = 256           # S2: global concurrent connection cap
 MAX_CONNECTIONS_PER_IP = 64     # S2: one host cannot take every slot
+REQUEST_DEADLINE_SEC = 30       # S2: handshake to answer, however slowly a client sends
 
 
 def is_rate_limited(ip: str, limit: int = 15, window_sec: float = FAIL_WINDOW_SEC) -> bool:
@@ -876,11 +878,19 @@ class HardenedTLSServer(ThreadingHTTPServer):
     def process_request_thread(self, request, client_address) -> None:
         ip = client_address[0]
         conn = request
+        # One deadline for the whole connection, handshake included: the read timeout alone lets
+        # a client that sends a few bytes every few seconds hold its slot for minutes (slowloris).
+        live = [request]   # wrapping hands the socket over to the TLS object: cut that one then
+        deadline = threading.Timer(REQUEST_DEADLINE_SEC, _cut, (live,))
+        deadline.daemon = True
+        deadline.start()
         try:
             request.settimeout(self._handshake_timeout)
             conn = self._ctx.wrap_socket(request, server_side=True, do_handshake_on_connect=False)
+            live[0] = conn
             conn.do_handshake()
         except (OSError, ValueError):
+            deadline.cancel()
             try:
                 conn.close()
             except OSError:
@@ -892,8 +902,18 @@ class HardenedTLSServer(ThreadingHTTPServer):
         except Exception:
             pass  # zero logging by design; the connection is closed below
         finally:
+            deadline.cancel()
             self.shutdown_request(conn)
             self._release(ip)
+
+
+def _cut(live: list) -> None:
+    """Ends a connection that ran past its deadline: the TCP connection itself is shut down (not
+    the TLS layer), so the worker's blocked read fails and the slot is released."""
+    try:
+        socket.socket.shutdown(live[0], socket.SHUT_RDWR)
+    except (OSError, ValueError):
+        pass
 
 
 def make_tls_server(port: int, handler_cls, host: str = "0.0.0.0",

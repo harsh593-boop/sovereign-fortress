@@ -36,6 +36,11 @@ IPV6="${FORTRESS_IPV6:-0}"
 SYSTEM_DOT="${FORTRESS_SYSTEM_DOT:-0}"
 RESOLVE_UID="$(id -u systemd-resolve 2>/dev/null || true)"
 WG6="fdfe:dcba:9876:8::/64"   # WireGuard peers' IPv6 (fortress-vault.py WG_SUBNET6)
+# Never a tunnel destination: this-network, private, carrier-grade NAT, loopback, link-local
+# (cloud metadata), multicast and reserved ranges (the same list as the sing-box route rules).
+PRIVATE4="0.0.0.0/8,10.0.0.0/8,100.64.0.0/10,127.0.0.0/8,169.254.0.0/16,172.16.0.0/12,192.168.0.0/16,224.0.0.0/4,240.0.0.0/4"
+PRIVATE6="::1/128,fc00::/7,fe80::/10,ff00::/8,::ffff:0:0/96,64:ff9b::/96"
+SB_UID="$(id -u fortress-sb 2>/dev/null || true)"   # sing-box's own account (ram-runtime.sh)
 # This server's own IPv6 /64 (other hosts in its cloud network): never a WireGuard destination.
 OWN6_NET=""
 if [[ "$IPV6" == "1" ]]; then
@@ -80,24 +85,32 @@ iptables -A FORTRESS-IN -i lo -j ACCEPT
 iptables -A FORTRESS-IN -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
 iptables -A FORTRESS-IN -m conntrack --ctstate INVALID -j DROP
 iptables -A FORTRESS-IN -p udp --sport 67 --dport 68 -j ACCEPT
+# F1/B4: WireGuard peers (wg0) reach only DNS/DoT/DoQ and AdGuard HTTPS (8445) on the DNS VIP,
+# ping, and the same server ports the sing-box tunnels may use (443/853/8443/8445: the portal,
+# DoH, DoT); never SSH or anything else on this host.
+for proto in udp tcp; do
+  iptables -A FORTRESS-IN -i wg0 -s 10.8.0.0/24 -d "$DNS_VIP" -p "$proto" -m multiport --dports 53,853,8445 -j ACCEPT
+done
+iptables -A FORTRESS-IN -i wg0 -s 10.8.0.0/24 -p icmp -j ACCEPT
+iptables -A FORTRESS-IN -i wg0 -s 10.8.0.0/24 -p tcp -m multiport --dports 443,853,8443,8445 -j ACCEPT
+iptables -A FORTRESS-IN -i wg0 -s 10.8.0.0/24 -p udp -m multiport --dports 853,8445 -j ACCEPT
+iptables -A FORTRESS-IN -i wg0 -j DROP
+# Plain DNS (53) and AdGuard's plain HTTP (3001) from outside, even if another tool adds an ACCEPT.
+iptables -A FORTRESS-IN ! -i lo -p tcp -m multiport --dports 53,3001 -j DROP
+iptables -A FORTRESS-IN ! -i lo -p udp --dport 53 -j DROP
 # SSH, rate-limited against brute force (the open session and 2FA are unaffected).
 iptables -A FORTRESS-IN -p tcp --dport 22 -m conntrack --ctstate NEW -m recent --set --name ssh --mask 255.255.255.255 --rsource
 iptables -A FORTRESS-IN -p tcp --dport 22 -m conntrack --ctstate NEW -m recent --update --seconds 60 --hitcount 12 --name ssh --mask 255.255.255.255 --rsource -j DROP
 iptables -A FORTRESS-IN -p tcp --dport 22 -j ACCEPT
 for p in "${TCP_PORTS[@]}"; do iptables -A FORTRESS-IN -p tcp --dport "$p" -j ACCEPT; done
 for p in "${UDP_PORTS[@]}"; do iptables -A FORTRESS-IN -p udp --dport "$p" -j ACCEPT; done
-# F1/B4: from wg0 only DNS/DoT/DoQ and AdGuard HTTPS (8445) on the DNS VIP, and ping.
-for proto in udp tcp; do
-  iptables -A FORTRESS-IN -i wg0 -s 10.8.0.0/24 -d "$DNS_VIP" -p "$proto" -m multiport --dports 53,853,8445 -j ACCEPT
-done
-iptables -A FORTRESS-IN -i wg0 -s 10.8.0.0/24 -p icmp -j ACCEPT
 iptables -A FORTRESS-IN -j RETURN   # anything else: other chains, then the DROP policy
 echo "  open TCP: ${TCP_PORTS[*]}   UDP: ${UDP_PORTS[*]}"
 
 # Restricted forwarding: peers reach the internet, never the VCN, metadata or private ranges.
 own_chain iptables filter FORTRESS-FWD FORWARD
 iptables -A FORTRESS-FWD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
-iptables -A FORTRESS-FWD -i wg0 -o "$WAN_IF" -s 10.8.0.0/24 -d 10.0.0.0/8,127.0.0.0/8,169.254.0.0/16,172.16.0.0/12,192.168.0.0/16 -j REJECT
+iptables -A FORTRESS-FWD -i wg0 -o "$WAN_IF" -s 10.8.0.0/24 -d "$PRIVATE4" -j REJECT
 iptables -A FORTRESS-FWD -i wg0 -o "$WAN_IF" -s 10.8.0.0/24 -j ACCEPT
 iptables -A FORTRESS-FWD -j RETURN
 own_chain iptables nat FORTRESS-NAT POSTROUTING
@@ -121,6 +134,23 @@ if [[ "$SYSTEM_DOT" == "1" && -n "$RESOLVE_UID" ]]; then
   done
   echo "  this server's own DNS: DNS over TLS only (plain DNS from systemd-resolved refused)"
 fi
+# S11, enforced by the kernel too: new connections that sing-box opens for tunnel clients never
+# reach this host's own services or private ranges, however the client named the destination
+# (a domain that resolves to 127.0.0.1 or to the cloud's metadata address included). Allowed:
+# DNS on the DNS VIP, and on loopback only the ports the route rules send there (443, 853,
+# 8443, 8445: SNI router, DoT/DoQ, portal, DoH).
+iptables -N FORTRESS-SB 2>/dev/null || iptables -F FORTRESS-SB   # jumped to by owner only
+if [[ -n "$SB_UID" ]]; then
+  iptables -A FORTRESS-OUT -m owner --uid-owner "$SB_UID" -m conntrack --ctstate NEW -j FORTRESS-SB
+  for proto in udp tcp; do
+    iptables -A FORTRESS-SB -d "$DNS_VIP" -p "$proto" -m multiport --dports 53,853,8445 -j RETURN
+  done
+  iptables -A FORTRESS-SB -d 127.0.0.0/8 -p tcp -m multiport --dports 443,853,8443,8445 -j RETURN
+  iptables -A FORTRESS-SB -d 127.0.0.0/8 -p udp -m multiport --dports 853,8445 -j RETURN
+  iptables -A FORTRESS-SB -d "$PRIVATE4" -j REJECT
+  echo "  tunnels (sing-box): never this host's other services or private ranges"
+fi
+iptables -A FORTRESS-SB -j RETURN
 iptables -A FORTRESS-OUT -j RETURN
 
 # S8: never accept packets for 127.0.0.0/8 from non-loopback interfaces (wg0 included).
@@ -135,6 +165,11 @@ ip6tables -A FORTRESS-IN6 -i lo -j ACCEPT
 ip6tables -A FORTRESS-IN6 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
 ip6tables -A FORTRESS-IN6 -p ipv6-icmp -j ACCEPT
 ip6tables -A FORTRESS-IN6 -p udp --sport 547 --dport 546 -j ACCEPT
+ip6tables -A FORTRESS-IN6 ! -i lo -p tcp -m multiport --dports 53,3001 -j DROP
+ip6tables -A FORTRESS-IN6 ! -i lo -p udp --dport 53 -j DROP
+# SSH, rate-limited per /64 like IPv4 per address (one IPv6 host usually owns a whole /64).
+ip6tables -A FORTRESS-IN6 -p tcp --dport 22 -m conntrack --ctstate NEW -m recent --set --name ssh6 --mask ffff:ffff:ffff:ffff:: --rsource
+ip6tables -A FORTRESS-IN6 -p tcp --dport 22 -m conntrack --ctstate NEW -m recent --update --seconds 60 --hitcount 12 --name ssh6 --mask ffff:ffff:ffff:ffff:: --rsource -j DROP
 ip6tables -A FORTRESS-IN6 -p tcp --dport 22 -j ACCEPT
 ip6tables -A FORTRESS-IN6 -j RETURN
 # IPv6 through WireGuard (FORTRESS_IPV6=1): peers' private IPv6 addresses reach the internet,
@@ -165,6 +200,17 @@ if [[ "$SYSTEM_DOT" == "1" && -n "$RESOLVE_UID" ]]; then
     ip6tables -A FORTRESS-OUT6 -m owner --uid-owner "$RESOLVE_UID" -p "$proto" --dport 53 ! -d ::1/128 -j REJECT
   done
 fi
+# S11 over IPv6: sing-box's new connections never reach loopback, private, link-local or
+# translated ranges, nor this server's own /64 (its own address is sent to 127.0.0.1 by the routes).
+ip6tables -N FORTRESS-SB6 2>/dev/null || ip6tables -F FORTRESS-SB6
+if [[ -n "$SB_UID" ]]; then
+  ip6tables -A FORTRESS-OUT6 -m owner --uid-owner "$SB_UID" -m conntrack --ctstate NEW -j FORTRESS-SB6
+  ip6tables -A FORTRESS-SB6 -d "$PRIVATE6" -j REJECT
+  if [[ -n "$OWN6_NET" ]]; then
+    ip6tables -A FORTRESS-SB6 -d "$OWN6_NET" -j REJECT
+  fi
+fi
+ip6tables -A FORTRESS-SB6 -j RETURN
 ip6tables -A FORTRESS-OUT6 -j RETURN
 # Forwarding on, but this server keeps its own IPv6 route: where the kernel itself handles the
 # router's announcements (accept_ra 1), a forwarding host would ignore them, so it is told to

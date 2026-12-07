@@ -57,6 +57,15 @@ _STAGED_PARAMS = pathlib.Path(os.environ.get("LOCALAPPDATA", "")) / "SovereignFo
 DEFAULT_PARAMS = _STAGED_PARAMS if _STAGED_PARAMS.is_file() else pathlib.Path(r"C:\ProgramData\SovereignFortress\params.json")
 
 
+SKIPPED: list[str] = []
+
+
+def skip(text: str) -> None:
+    """A check that could not run here: shown at once and counted in the final verdict."""
+    SKIPPED.append(text)
+    print(f"  [SKIP] {text}")
+
+
 def stun_mapped_ipv4(stun_host: str, stun_port: int = 3478, timeout: float = 4.0) -> str:
     """Send raw RFC 5389 STUN Binding Request over UDP and decode XOR-MAPPED-ADDRESS / MAPPED-ADDRESS."""
     tx_id = os.urandom(12)
@@ -347,19 +356,19 @@ def verify_server(p: dict, admin_lockout: bool = False) -> list[str]:
     if p.get("dns_domain"):
         failures += verify_public_dns(p)
     else:
-        print("  [SKIP] Fortress DNS without the VPN: no dns_domain on this server (F3 off)")
+        skip("Fortress DNS without the VPN: no dns_domain on this server (F3 off)")
 
     # 3b. F6 backup route through the CDN relay
     if p.get("cdn_host"):
         failures += verify_backup_route(p)
     else:
-        print("  [SKIP] Backup route through the CDN relay: no cdn_host on this server (F6 off)")
+        skip("Backup route through the CDN relay: no cdn_host on this server (F6 off)")
 
     # 3c. The post-quantum TCP route (AnyTLS on 443)
     if p.get("anytls_host"):
         failures += verify_anytls(p)
     else:
-        print("  [SKIP] Post-quantum route over TCP (AnyTLS): no anytls_host on this server (pq_tcp off)")
+        skip("Post-quantum route over TCP (AnyTLS): no anytls_host on this server (pq_tcp off)")
 
     # 4. TCP reachability of VPN listeners
     listeners = [(443, "VLESS-Reality / SNI router"), (8443, "HTTPS-Portal"), (8080, "WSTunnel"), (10443, "SS2022")]
@@ -511,7 +520,7 @@ def verify_post_quantum(p: dict) -> list[str]:
             if not ok:
                 failures.append("TUIC let a classical-only client in")
     else:
-        print("  [SKIP] Hysteria 2 / TUIC key exchange: no sing-box binary found")
+        skip("Hysteria 2 / TUIC key exchange: no sing-box binary found")
     for port, sni, label in targets:
         try:
             got = tls13_group(ip, port, sni)
@@ -570,7 +579,7 @@ def verify_anytls(p: dict) -> list[str]:
         check(label, got in want, got)
     sb = find_singbox()
     if not sb:
-        print("  [SKIP] the AnyTLS route alone: no sing-box binary found")
+        skip("the AnyTLS route alone: no sing-box binary found")
         return failures
     import live_singbox_probe as lsp
 
@@ -632,7 +641,7 @@ def verify_backup_route(p: dict) -> list[str]:
     check("a WebSocket on another path is refused", status not in (0, 101), f"HTTP {status}")
     sb = find_singbox()
     if not sb:
-        print("  [SKIP] the backup route alone: no sing-box binary found")
+        skip("the backup route alone: no sing-box binary found")
         return failures
     import live_singbox_probe as lsp
 
@@ -722,7 +731,7 @@ def verify_robustness(p: dict, admin_lockout: bool = False) -> list[str]:
               all(st >= 400 for st, _ in statuses) and ("block" in last[1].lower() or last[0] == 429),
               f"{[st for st, _ in statuses]} last: {last[1].strip()[:80]}")
     elif admin_lockout:
-        print("  [SKIP] AdGuard login lockout: the login page is not public on this server")
+        skip("AdGuard login lockout: the login page is not public on this server")
     return failures
 
 
@@ -835,6 +844,8 @@ def tls_refused(ip: str, port: int, host: str, max_version: ssl.TLSVersion, ciph
 
 
 def find_singbox() -> str:
+    if os.environ.get("FORTRESS_SINGBOX") and pathlib.Path(os.environ["FORTRESS_SINGBOX"]).is_file():
+        return os.environ["FORTRESS_SINGBOX"]
     for c in (pathlib.Path(os.environ.get("LOCALAPPDATA", "")) / "SovereignFortress" / "staging" / "sing-box.exe",
               pathlib.Path(r"C:\Program Files\SovereignFortress\sing-box.exe"), pathlib.Path("/opt/fortress/bin/sing-box")):
         if c.is_file():
@@ -936,12 +947,12 @@ def verify_public_dns(p: dict) -> list[str]:
         check("VLESS-Reality on 443 still connects" + (" (through the SNI router)" if p.get("doh_on_443") else ""),
               status == 204, f"HTTP {status}")
     else:
-        print("  [SKIP] DoQ / DoH3 / VLESS-only probes: no sing-box binary found")
+        skip("DoQ / DoH3 / VLESS-only probes: no sing-box binary found")
 
     mode = local_vpn_mode()
     if mode in ("full", "traffic"):
         # The tunnel answers every port-53 query itself, so only a VPN-off run can test this.
-        print(f"  [SKIP] plain DNS (UDP 53) closed to the internet: this PC's VPN is on ({mode}); run with the VPN off")
+        skip(f"plain DNS (UDP 53) closed to the internet: this PC's VPN is on ({mode}); run with the VPN off")
         return failures
     def answers_udp53(target: str) -> bool:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
@@ -956,7 +967,7 @@ def verify_public_dns(p: dict) -> list[str]:
     # 192.0.2.1 (TEST-NET-1) runs no DNS server. An answer from it means a local DNS filter
     # (YogaDNS, seen live) or the network answers every port-53 query itself, whatever the address.
     if answers_udp53("192.0.2.1"):
-        print("  [SKIP] plain DNS (UDP 53) closed to the internet: this PC or its network answers port 53 "
+        skip("plain DNS (UDP 53) closed to the internet: this PC or its network answers port 53 "
               "for every address (a local DNS filter such as YogaDNS?), so the server cannot be tested from here")
         return failures
     check("plain DNS (UDP 53) is closed to the internet", not answers_udp53(ip))
@@ -1279,6 +1290,11 @@ def main() -> int:
         for f in fails:
             print(f"  - {f}")
         return 1
+    if SKIPPED:
+        print(f"\nALL LIVE CHECKS PASSED, {len(SKIPPED)} SKIPPED (each [SKIP] line above says why):")
+        for s in SKIPPED:
+            print(f"  - {s}")
+        return 0
     print("\nALL LIVE CHECKS PASSED.")
     return 0
 

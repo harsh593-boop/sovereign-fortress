@@ -180,7 +180,7 @@ function Get-ClashSecret {
         [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
         [System.IO.File]::WriteAllText($ClashSecretFile, (($bytes | ForEach-Object { $_.ToString('x2') }) -join ''), [System.Text.UTF8Encoding]::new($false))
     }
-    $s = (Get-Content -Path $ClashSecretFile -Raw).Trim()
+    $s = ([string](Get-Content -Path $ClashSecretFile -Raw)).Trim()
     if ($s -notmatch '^[0-9a-f]{64}$') { throw "$ClashSecretFile is malformed; delete it and run install again." }
     return $s
 }
@@ -336,7 +336,7 @@ function Start-FortressCore {
 }
 
 function Test-KillSwitchEnabled {
-    return (Test-Path $KillSwitchFlag) -and ((Get-Content $KillSwitchFlag -Raw).Trim() -eq 'on')
+    return (Test-Path $KillSwitchFlag) -and (([string](Get-Content $KillSwitchFlag -Raw -ErrorAction SilentlyContinue)).Trim() -eq 'on')
 }
 
 function Get-KillSwitchRuleSpecs {
@@ -825,7 +825,9 @@ function Test-NetworkUp {
 }
 
 function Get-CurrentMode {
-    if (Test-Path $StateMode) { return (Get-Content $StateMode -Raw).Trim() }
+    # [string]: an empty file (power lost while it was written) reads as $null, not as an error.
+    $m = if (Test-Path $StateMode) { ([string](Get-Content $StateMode -Raw -ErrorAction SilentlyContinue)).Trim() } else { '' }
+    if ($m) { return $m }
     return 'off'
 }
 
@@ -975,9 +977,13 @@ function Apply-Mode([string]$Mode) {
     Assert-Admin
     $errLog = "$DataDir\last-error.log"
     Remove-Item -Path $errLog -Force -ErrorAction SilentlyContinue
+    $wasDnsOnly = (Get-CurrentMode) -eq 'dns-only'
+    $stopped = $false
+    $handled = $false
     try {
         Save-PreState
         # A DNS-only switch is undone first, so the profile below sees this PC's real DNS servers.
+        # (If the profile then cannot be made, DNS-only is put back below: nothing changed.)
         Restore-DnsOnlySettings
         # 1. Render and check first. A profile this server cannot serve changes nothing here.
         $strict = $true
@@ -987,6 +993,7 @@ function Apply-Mode([string]$Mode) {
 
         Step-Exclusive "${Mode}: stop the old tunnel"
         if ($Mode -eq 'full') { Invoke-Hooks 'full' }   # P1 (opt-in); F4: Traffic mode stops no other program
+        $stopped = $true
         Stop-FortressCore
         Move-Item -Path $staged -Destination $ActiveConfig -Force
         # WireGuard over TCP: the local wstunnel client carries it to the server (TCP 8080).
@@ -1007,8 +1014,8 @@ function Apply-Mode([string]$Mode) {
         Step-Exclusive "${Mode}: start the tunnel"
         Start-FortressCore   # B8: Windows service with restart on failure
 
-        # 2. A start that does not work must never strand this PC: back to normal internet.
-        #    (The kill switch is for a working tunnel that drops later, not for a failed start.)
+        # 2. A start that does not work: back to normal internet, unless the kill switch is armed
+        #    (then nothing may leave this PC outside a tunnel: see Stop-FailedStart).
         $problem = $null
         if (-not (Wait-TunInterface)) { $problem = 'the fortress0 adapter did not come up' }
         else {
@@ -1034,8 +1041,8 @@ function Apply-Mode([string]$Mode) {
             }
         }
         if ($problem) {
-            Apply-Off | Out-Null
-            throw "Could not start '$Mode': $problem. Fortress is OFF again and your normal connection is back. Logs: $LogDir"
+            $handled = $true
+            throw (Stop-FailedStart $Mode $problem)
         }
 
         Step-Exclusive "${Mode}: kill switch and status"
@@ -1047,10 +1054,39 @@ function Apply-Mode([string]$Mode) {
         Clear-DnsClientCache -ErrorAction SilentlyContinue
         Write-Output "Sovereign Fortress active mode: $Mode$(if ($Mode -eq 'traffic') { " (DNS left to this PC; strict_route=$($strict.ToString().ToLower()))" })"
     } catch {
-        ($_ | Out-String) | Set-Content -Path $errLog -Encoding UTF8 -ErrorAction SilentlyContinue
-        Write-PublicStatus (Get-CurrentMode) ("Switch to '$Mode' failed: " + $_.Exception.Message)
-        throw
+        $err = $_
+        if ($stopped -and -not $handled) {
+            # A step after the old tunnel stopped threw (a service that did not start in time, the
+            # firewall refusing a rule...): the same way back as a failed check, never half-way.
+            try { $err = [System.Management.Automation.ErrorRecord]::new([Exception]::new((Stop-FailedStart $Mode $err.Exception.Message)), 'StartFailed', 'NotSpecified', $null) } catch { }
+        } elseif (-not $stopped -and $wasDnsOnly) {
+            # Nothing was started: DNS-only goes back exactly as it was.
+            try { Enable-DnsOnlySettings (Get-DnsOnlyTarget) } catch { try { Apply-Off | Out-Null } catch { } }
+        }
+        ($err | Out-String) | Set-Content -Path $errLog -Encoding UTF8 -ErrorAction SilentlyContinue
+        Write-PublicStatus (Get-CurrentMode) ("Switch to '$Mode' failed: " + $err.Exception.Message)
+        throw $err
     }
+}
+
+function Stop-FailedStart([string]$Mode, [string]$Problem) {
+    # A Full/Traffic start that did not work; returns the message for the user.
+    # Kill switch armed: nothing may leave this PC outside a tunnel (also while the server is
+    # locked or the network blocks the chosen protocol), so the block stays on and the mode stays
+    # chosen: the start-up task keeps retrying and 'off' is the way back to the normal connection.
+    # Otherwise: Off, so a failed start never strands this PC without internet.
+    if ((Test-KillSwitchEnabled) -and $Mode -in @('full', 'traffic')) {
+        try {
+            Enable-KillSwitch | Out-Null
+            Set-Content -Path $StateMode -Value $Mode -NoNewline
+            return "Could not start '$Mode': $Problem. The kill switch is blocking traffic until the tunnel works (it keeps retrying); choose Off for your normal connection. Logs: $LogDir"
+        } catch {
+            # The block itself could not be put in place: Off is then the honest state.
+            Write-Warning "Kill switch could not be applied: $($_.Exception.Message)"
+        }
+    }
+    try { Apply-Off | Out-Null } catch { Write-Warning "Off did not complete: $($_.Exception.Message)" }
+    return "Could not start '$Mode': $Problem. Fortress is OFF again and your normal connection is back. Logs: $LogDir"
 }
 
 function Apply-DnsOnly {
@@ -1477,6 +1513,12 @@ function Lock-DirectoryAcl([string]$Path, [switch]$AllowUsersRead) {
     # Protected ACL: no inherited entries, SYSTEM + Administrators full control. Users get
     # read/execute only where -AllowUsersRead is passed (program files, public status).
     $acl = Get-Acl $Path
+    # Owned by Administrators: an owner may always rewrite a folder's permissions, so a folder a
+    # standard user created first must not stay theirs. (Only an elevated process may set it.)
+    $me = New-Object System.Security.Principal.WindowsPrincipal([System.Security.Principal.WindowsIdentity]::GetCurrent())
+    if ($me.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        $acl.SetOwner((New-Object System.Security.Principal.NTAccount('BUILTIN\Administrators')))
+    }
     $acl.SetAccessRuleProtection($true, $false)
     foreach ($rule in @($acl.Access)) { [void]$acl.RemoveAccessRule($rule) }
     $inherit = 'ContainerInherit,ObjectInherit'
@@ -1486,6 +1528,25 @@ function Lock-DirectoryAcl([string]$Path, [switch]$AllowUsersRead) {
         $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule('BUILTIN\Users', 'ReadAndExecute', $inherit, 'None', 'Allow')))
     }
     Set-Acl -Path $Path -AclObject $acl
+}
+
+function New-LockedDirectory([string]$Path, [switch]$AllowUsersRead) {
+    # S7: a fresh folder that only SYSTEM and Administrators control. Under C:\ProgramData any
+    # user may create folders, so one planted there before install (to keep control of what
+    # SYSTEM later runs from it) is refused, never adopted.
+    for ($i = 0; $i -lt 5 -and (Test-Path -LiteralPath $Path); $i++) {
+        Start-Sleep -Seconds 1   # a task that was just stopped may still hold a file for a moment
+        Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path -LiteralPath $Path) {
+        throw "$Path could not be removed (a program may be using a file in it). Close it, or restart Windows, and run install again."
+    }
+    New-Item -ItemType Directory -Path $Path -ErrorAction Stop | Out-Null
+    Lock-DirectoryAcl $Path -AllowUsersRead:$AllowUsersRead
+    $item = Get-Item -LiteralPath $Path -Force
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or @(Get-ChildItem -LiteralPath $Path -Force).Count -gt 0) {
+        throw "$Path changed while it was being created (another account wrote to it); install stopped."
+    }
 }
 
 function Get-PublicServerFacts {
@@ -1594,6 +1655,7 @@ function Invoke-PqSteer($Pub, [int]$Checks = 3, [int]$PauseSec = 15) {
         if (-not (Test-PqGroup $secret)) { return '' }
         Start-Sleep -Seconds 5
         if (-not (Test-PqGroup $secret)) { return '' }
+        if (-not (Test-SteerStillWanted $secret 'auto')) { return '' }
         if (Invoke-ClashApi 'PUT' '/proxies/proxy' $secret '{"name":"pq-fastest"}') {
             return "auto was on $inner; post-quantum routes answer again, so they carry the traffic"
         }
@@ -1606,6 +1668,7 @@ function Invoke-PqSteer($Pub, [int]$Checks = 3, [int]$PauseSec = 15) {
         if (Test-PqGroup $secret) { $fails = 0; continue }
         $fails++
         if ($fails -ge 2) {
+            if (-not (Test-SteerStillWanted $secret 'pq-fastest')) { return '' }
             if (Invoke-ClashApi 'PUT' '/proxies/proxy' $secret '{"name":"auto"}') {
                 return 'post-quantum routes stopped answering: back to auto (it falls back to VLESS-Reality or the backup route)'
             }
@@ -1613,6 +1676,15 @@ function Invoke-PqSteer($Pub, [int]$Checks = 3, [int]$PauseSec = 15) {
         }
     }
     return ''
+}
+
+function Test-SteerStillWanted([string]$Secret, [string]$Expect) {
+    # Right before steering: the checks above took up to a minute, and meanwhile the user may
+    # have chosen another protocol or mode (the core restarts with another picker). Steer only
+    # while the choice is still auto in a VPN mode and the picker still shows what was decided on.
+    try { $pub = Get-Content -Path $StatusFile -Raw -ErrorAction Stop | ConvertFrom-Json } catch { return $false }
+    if ([string]$pub.protocol -ne 'auto' -or [string]$pub.mode -notin @('full', 'traffic')) { return $false }
+    return ([string](Invoke-ClashApi 'GET' '/proxies/proxy' $Secret).now -eq $Expect)
 }
 
 function Write-SteerLog([string]$Text) {
@@ -1667,7 +1739,7 @@ function Set-KillSwitch([string]$State) {
     Assert-Admin
     if ($State -notin @('on', 'off')) { throw "Usage: fortress.ps1 killswitch on|off" }
     Set-Content -Path $KillSwitchFlag -Value $State -NoNewline
-    $mode = if (Test-Path $StateMode) { (Get-Content $StateMode -Raw).Trim() } else { 'off' }
+    $mode = Get-CurrentMode
     if ($State -eq 'on' -and $mode -in @('full', 'traffic')) { Enable-KillSwitch }
     if ($State -eq 'off') { Disable-KillSwitch }
     Write-PublicStatus $mode
@@ -1861,8 +1933,8 @@ function Install-Fortress {
     } catch { }
 
     Write-Output "[2/5] Installing binaries and templates to $InstallDir & $DataDir..."
-    New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-    New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
+    New-LockedDirectory $InstallDir -AllowUsersRead
+    New-LockedDirectory $DataDir
 
     foreach ($f in @('sing-box.exe', 'libcronet.dll', 'wstunnel.exe', 'fortress.ps1', 'full.template.json', 'traffic.template.json', 'doh-providers.json', 'fortress_app.py')) {
         $src = Join-Path $StageDir $f
@@ -1896,7 +1968,7 @@ function Install-Fortress {
     if (-not (Test-Path $StateMode)) { Set-Content -Path $StateMode -Value 'off' -NoNewline }
     if (-not (Test-Path $KillSwitchFlag)) { Set-Content -Path $KillSwitchFlag -Value $(if ($keepKillSwitch) { 'on' } else { 'off' }) -NoNewline }
     Set-Autostart $keepAutostart
-    Write-PublicStatus ((Get-Content $StateMode -Raw).Trim())
+    Write-PublicStatus (Get-CurrentMode)
 
     # B8: sing-box as a restart-on-failure Windows service (LocalSystem, manual start).
     New-Item -ItemType Directory -Path $SvcDir -Force | Out-Null
@@ -2029,7 +2101,7 @@ function Get-Status {
         try { $pub = Get-Content $StatusFile -Raw | ConvertFrom-Json } catch { $pub = $null }
     }
     $mode = if ($pub) { $pub.mode } elseif (Test-Path $StateMode -ErrorAction SilentlyContinue) {
-        (Get-Content $StateMode -Raw).Trim()
+        ([string](Get-Content $StateMode -Raw -ErrorAction SilentlyContinue)).Trim()
     } else { 'not_installed' }
     $sb = Get-Process -Name 'sing-box' -ErrorAction SilentlyContinue
     $svc = Get-Service -Name $CoreSvc -ErrorAction SilentlyContinue
