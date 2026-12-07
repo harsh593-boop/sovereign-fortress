@@ -37,7 +37,7 @@ Run `deploy.sh` again with the same arguments: every key is kept. Afterwards:
 - New portal and DoH tokens are 256-bit (existing devices keep theirs until `sudo fortressctl rotate tokens`).
 - Every pinned download is checked against SHA-256 and SHA-512 (server, Windows client and CI). `tools/bump_versions.py` checks each release against GitHub's digest and its signed build provenance (sing-box, lego) or signed release (wstunnel), and AdGuard Home against AdGuard's own site, before pinning it.
 - On Windows, `auto` no longer stays on VLESS-Reality (not post-quantum) after one failed check of the post-quantum routes: sing-box keeps a fallback until it fails itself, so the watchdog moves `auto` back to the post-quantum routes once they answer twice, and back to the fallback after two failures.
-- sing-box 1.14.7 and lego 5.9.0. Certificates keep P-256 keys (`--key-type ec256`), since lego 5.9 made P-384 its default.
+- sing-box 1.14.8 and lego 5.9.0. Certificates keep P-256 keys (`--key-type ec256`), since lego 5.9 made P-384 its default.
 - The live DNS checks read the A record in the answer section instead of the reply's last bytes, which broke when replies gained an EDNS record.
 - Independent automated security scanning (`.github/workflows/security.yml`): CodeQL, Bandit, Semgrep, zizmor (the workflows), pip-audit (Python dependencies), govulncheck (the exact pinned sing-box, lego and AdGuard Home builds) and the OpenSSF Scorecard on every push and weekly, every action pinned to a commit, results kept in the repository's Security tab.
 - Downloads accept only `https://` URLs; the vault's key check no longer relies on an `assert` (skipped under `python -O`); the AdGuard update's DNS check uses a random ID from `secrets`.
