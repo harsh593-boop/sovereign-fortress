@@ -7,12 +7,10 @@
 from __future__ import annotations
 
 import argparse
-import base64
 import html
 import importlib.util
 import json
 import pathlib
-import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 

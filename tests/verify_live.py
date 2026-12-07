@@ -113,7 +113,7 @@ def stun_mapped_ipv6(stun_ip6: str, stun_port: int = 3478, timeout: float = 4.0)
         val = data[pos + 4:pos + 4 + attr_len]
         if attr_type == 0x0020 and len(val) >= 20 and val[1] == 0x02:  # XOR-MAPPED-ADDRESS IPv6
             key = struct.pack("!I", magic) + tx_id
-            return str(ipaddress.IPv6Address(bytes(a ^ b for a, b in zip(val[4:20], key))))
+            return str(ipaddress.IPv6Address(bytes(a ^ b for a, b in zip(val[4:20], key, strict=False))))
         if attr_type == 0x0001 and len(val) >= 20 and val[1] == 0x02:  # MAPPED-ADDRESS IPv6
             return str(ipaddress.IPv6Address(val[4:20]))
         pos += 4 + ((attr_len + 3) & ~3)
@@ -397,7 +397,7 @@ def mlkem768_encapsulation_key() -> bytes:
     a 32-byte seed). Only its form matters: the probe never decapsulates the server's answer."""
     coeffs = [int.from_bytes(os.urandom(2), "big") % 3329 for _ in range(768)]
     packed = bytearray()
-    for a, b in zip(coeffs[0::2], coeffs[1::2]):
+    for a, b in zip(coeffs[0::2], coeffs[1::2], strict=False):
         packed += bytes((a & 0xFF, (a >> 8) | ((b & 0x0F) << 4), b >> 4))
     return bytes(packed) + os.urandom(32)
 
@@ -1114,7 +1114,7 @@ def verify_parallel_lookups(clients: int = 5, each: int = 5) -> list[str]:
 
     with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
         got = list(pool.map(ask, jobs))
-    bad = [f"{r}:{n}" for (r, n), ip in zip(jobs, got) if not re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", ip or "") or ip == "0.0.0.0"]
+    bad = [f"{r}:{n}" for (r, n), ip in zip(jobs, got, strict=True) if not re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", ip or "") or ip == "0.0.0.0"]
     ok = not bad
     print(f"  [{'PASS' if ok else 'FAIL'}] B7: {len(jobs)} DNS lookups at once through the VPN all answered"
           + ("" if ok else f" (failed: {', '.join(bad[:5])})"))

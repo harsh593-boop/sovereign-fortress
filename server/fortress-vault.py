@@ -24,7 +24,6 @@ import os
 import pathlib
 import re
 import secrets
-import shutil
 import struct
 import subprocess
 import sys
@@ -604,7 +603,7 @@ def validate_dns_vip(vip: str, wan_cidr: str = "") -> str:
     try:
         ip = ipaddress.IPv4Address(vip)
     except ValueError:
-        raise SystemExit(f"dns_vip {vip!r} is not an IPv4 address")
+        raise SystemExit(f"dns_vip {vip!r} is not an IPv4 address") from None
     if not ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_unspecified:
         raise SystemExit(f"dns_vip {vip} must be a private, routable address (e.g. {DEFAULT_DNS_VIP})")
     nets = [ipaddress.ip_network(n) for n in RESERVED_NETS]
@@ -743,7 +742,7 @@ def _plan_ids(rel: str, is_dir: bool) -> tuple[int | None, int | None, int]:
         try:
             gid = grp.getgrnam(TRAVERSE_GROUP).gr_gid
         except KeyError:
-            raise SystemExit(f"Service account {owner}/{group} missing; run server/ram-runtime.sh first")
+            raise SystemExit(f"Service account {owner}/{group} missing; run server/ram-runtime.sh first") from None
         print(f"WARNING: account {owner}/{group} missing; using legacy root:{TRAVERSE_GROUP} for {rel}",
               file=sys.stderr)
         uid = 0
@@ -1082,6 +1081,9 @@ def _restore_tls_tree(files: dict[str, str]) -> None:
         target = (RAM_DIR / rel).resolve()
         if root not in target.parents or rel.split("/", 1)[0] not in ("tls", "lego"):
             continue
+        # Checked on the resolved path, then spelled under RAM_DIR again, so the ownership plan
+        # finds it even when RAM_DIR itself is reached another way (a link, a short Windows name).
+        target = RAM_DIR / target.relative_to(root)
         target.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "wb") as f:
@@ -1122,7 +1124,7 @@ def adguard_settings(sec: dict) -> dict:
     try:
         ipaddress.IPv4Address(vnic)
     except ValueError:
-        raise SystemExit("Public DNS needs this VPS's own interface address (vnic_ip); re-run deploy.sh")
+        raise SystemExit("Public DNS needs this VPS's own interface address (vnic_ip); re-run deploy.sh") from None
     if vnic in ("127.0.0.1", vip):
         raise SystemExit(f"vnic_ip {vnic} must be the VPS's network address, not loopback or the DNS VIP")
     ids = sorted(validate_client_id(c) for c in (sec.get("devices") or {}).values())
@@ -1650,7 +1652,7 @@ def _verified_passphrase(args: argparse.Namespace, confirm_new: bool = True) -> 
         try:
             unseal_vault(pw)
         except Exception:
-            raise SystemExit("That passphrase does not open the existing vault; nothing changed.")
+            raise SystemExit("That passphrase does not open the existing vault; nothing changed.") from None
     return pw
 
 
@@ -2221,7 +2223,7 @@ def _vault_lock(wait: int = 600) -> object | None:
         except BlockingIOError:
             if time.monotonic() > end:
                 os.close(fd)
-                raise SystemExit("Another vault change is still running; try again in a few minutes")
+                raise SystemExit("Another vault change is still running; try again in a few minutes") from None
             time.sleep(0.5)
 
 

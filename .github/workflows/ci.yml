@@ -96,5 +96,5 @@ jobs:
           mkdir -p "$RUNNER_TEMP/gl"
           tar -xzf "$RUNNER_TEMP/gl.tgz" -C "$RUNNER_TEMP/gl"
           gl="$(find "$RUNNER_TEMP/gl" -type f -name gitleaks | head -n 1)"
-          "$gl" git --no-banner --redact .
-          "$gl" dir --no-banner --redact .
+          "$gl" git --no-banner --redact --verbose .
+          "$gl" dir --no-banner --redact --verbose .

@@ -193,13 +193,13 @@ function Get-HookFiles([switch]$All) {
     } | Sort-Object Name)
 }
 
-function Invoke-Hooks([string]$Event, [switch]$All) {
+function Invoke-Hooks([string]$HookEvent, [switch]$All) {
     # -All: undo steps run whether or not a hook is still enabled (putting things back is safe).
     # Each hook runs in its own scope, so their functions never mix.
     foreach ($f in Get-HookFiles -All:$All) {
         try {
-            & { param($File, $E) . $File; if (Get-Command Invoke-FortressHook -ErrorAction SilentlyContinue) { Invoke-FortressHook $E } } $f.FullName $Event
-        } catch { Write-Warning "Hook $($f.Name) ($Event) failed: $($_.Exception.Message)" }
+            & { param($File, $E) . $File; if (Get-Command Invoke-FortressHook -ErrorAction SilentlyContinue) { Invoke-FortressHook $E } } $f.FullName $HookEvent
+        } catch { Write-Warning "Hook $($f.Name) ($HookEvent) failed: $($_.Exception.Message)" }
     }
 }
 

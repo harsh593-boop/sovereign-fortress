@@ -195,7 +195,8 @@ class OfflineSuiteTests(unittest.TestCase):
             vault.seal_vault(bundle, "CorrectHorseBatteryStaple!", vp)
             restored = vault.unseal_vault("CorrectHorseBatteryStaple!", vp)
             self.assertEqual(restored["secrets"]["uuid"], MOCK_PARAMS["uuid"])
-            with self.assertRaises(Exception):
+            from cryptography.exceptions import InvalidTag
+            with self.assertRaises(InvalidTag):   # wrong passphrase: the AES-GCM tag fails
                 vault.unseal_vault("WrongPassword!", vp)
 
     def test_vault_argon2id_and_old_vaults(self) -> None:
@@ -213,7 +214,8 @@ class OfflineSuiteTests(unittest.TestCase):
             self.assertEqual(struct.unpack("!BIBB", hdr[:7]), (1, 65536, 3, 4))
             got, hdr2, key2 = vault.unseal_vault_with_key(pw, vp)
             self.assertEqual((got, hdr2, key2), (bundle, hdr, key))
-            with self.assertRaises(Exception):
+            from cryptography.exceptions import InvalidTag
+            with self.assertRaises(InvalidTag):
                 vault.unseal_vault("wrong-pass", vp)
             # Unattended re-seal with the RAM key: same header, same format, fresh nonce.
             before = vp.read_bytes()
@@ -225,7 +227,7 @@ class OfflineSuiteTests(unittest.TestCase):
             raw = bytearray(vp.read_bytes())
             raw[9 + 5] = 1
             vp.write_bytes(bytes(raw))
-            with self.assertRaises(Exception):
+            with self.assertRaises(InvalidTag):   # the header is authenticated
                 vault.unseal_vault(pw, vp)
             # Absurd memory is refused before any work.
             raw[9 + 5] = 3
@@ -1342,7 +1344,7 @@ class KeyRotationTests(unittest.TestCase):
             self.assertEqual(vault.scheduled_rotation(sec, t0 + 104 * day), "expired")
             self.assertFalse(any(lg.get("previous") for lg in sec["device_logins"].values()))
             users, wg = rendered()
-            for n, (u, tu, pub, _) in old.items():
+            for u, tu, pub, _ in old.values():
                 self.assertFalse({u, tu} & users, "the old keys no longer connect")
                 self.assertNotIn(pub, wg)
             # The next rotation counts from the last one; switching the setting off stops rotating
@@ -3584,7 +3586,7 @@ class ClientProfileFixTests(unittest.TestCase):
             groups = {o["tag"]: o for o in cfg["outbounds"] if o["type"] == "urltest"}
 
             def members(tag: str) -> set:   # through groups inside groups ("pq-fastest")
-                return set().union(*(members(m) if m in groups else {m} for m in groups[tag]["outbounds"]))
+                return set().union(*(members(m) if m in groups else {m} for m in groups[tag]["outbounds"]))  # noqa: B023 (used in this pass only)
             proxies = {o["tag"] for o in cfg["outbounds"] if o["type"] not in ("urltest", "selector", "direct")}
             # every transport except Shadowsocks-2022 (no forward secrecy: picked by hand only)
             self.assertEqual(members("auto"), proxies - {"ss2022"}, f"{label}: every transport in the automatic choice")
@@ -5391,7 +5393,7 @@ class CdnFallbackTests(unittest.TestCase):
             groups = {o["tag"]: o for o in cfg["outbounds"] if o["type"] == "urltest"}
 
             def inside(tag: str) -> set:
-                return set().union(*(inside(m) if m in groups else {m} for m in groups[tag]["outbounds"]))
+                return set().union(*(inside(m) if m in groups else {m} for m in groups[tag]["outbounds"]))  # noqa: B023 (used in this pass only)
             proxies = {o["tag"] for o in cfg["outbounds"] if o["type"] not in ("urltest", "selector", "direct")}
             self.assertEqual(inside("auto"), proxies - {"ss2022"}, label)
             cdn = next(o for o in cfg["outbounds"] if o["tag"] == "cdn-vmess")

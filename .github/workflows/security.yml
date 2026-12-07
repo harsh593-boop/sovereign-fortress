@@ -181,7 +181,7 @@ jobs:
   lint:
     # Code linters, each pinned: Ruff (Python bugs such as undefined names and unused results) and
     # PSScriptAnalyzer (the Windows PowerShell client). ShellCheck runs in ci.yml.
-    # Their reports go to the run's summary page.
+    # Their reports go to the run's summary page, and any finding fails the run.
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -195,10 +195,12 @@ jobs:
       - name: Ruff (pinned)
         run: |
           python -m pip install "ruff==0.17.6"
+          rc=0
           out="$(ruff check --no-cache --output-format concise --select F,E9,B,PLE,S307,S102 \
-            --target-version py310 server tools client tests 2>&1 || true)"
+            --target-version py310 server tools client tests 2>&1)" || rc=$?
           echo "$out"
           { echo "### Ruff"; echo '```'; echo "$out" | tail -n 200; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
       - name: PSScriptAnalyzer (pinned)
         shell: pwsh
         run: |
@@ -206,11 +208,17 @@ jobs:
             Install-Module PSScriptAnalyzer -RequiredVersion 1.24.0 -Scope CurrentUser -Force
           }
           Import-Module PSScriptAnalyzer -RequiredVersion 1.24.0
-          $r = Invoke-ScriptAnalyzer -Path client/windows -Recurse -Severity Error,Warning
+          # Naming and style rules left out on purpose: the function names are part of the tested
+          # interface, every empty catch is a deliberate best-effort step (cleanup that must not
+          # stop a restore), and the script-level parameters are read inside functions.
+          $skip = 'PSUseApprovedVerbs', 'PSUseSingularNouns', 'PSUseShouldProcessForStateChangingFunctions',
+                  'PSAvoidUsingEmptyCatchBlock', 'PSReviewUnusedParameter'
+          $r = Invoke-ScriptAnalyzer -Path client/windows -Recurse -Severity Error,Warning -ExcludeRule $skip
           $text = ($r | ForEach-Object { "$($_.ScriptName):$($_.Line) [$($_.Severity)] $($_.RuleName): $($_.Message)" }) -join "`n"
-          if (-not $text) { $text = 'no warnings' }
+          if (-not $text) { $text = 'no findings' }
           $text
           "### PSScriptAnalyzer`n``````n$text`n``````" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          if ($r) { exit 1 }
 
   scorecard:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'

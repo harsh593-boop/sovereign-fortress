@@ -78,7 +78,7 @@ def initial_crypto(datagram: bytes, dcid: bytes, side: str) -> list[tuple[int, b
         mask = Cipher(algorithms.AES(hp), modes.ECB()).encryptor().update(sample)
         f = first ^ (mask[0] & 0x0F)
         pn_len = (f & 0x03) + 1
-        pn = bytes(a ^ b for a, b in zip(datagram[p:p + pn_len], mask[1:1 + pn_len]))
+        pn = bytes(a ^ b for a, b in zip(datagram[p:p + pn_len], mask[1:1 + pn_len], strict=False))
         header = bytes([f]) + datagram[start + 1:p] + pn
         nonce = (int.from_bytes(iv, "big") ^ int.from_bytes(pn, "big")).to_bytes(12, "big")
         try:

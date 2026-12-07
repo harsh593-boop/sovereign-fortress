@@ -14,7 +14,6 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.request
 
 SB = sys.argv[1]
 key = lambda: base64.b64encode(os.urandom(32)).decode()  # noqa: E731
