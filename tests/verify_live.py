@@ -1030,6 +1030,19 @@ def all_txt(msg: bytes) -> list[str]:
     return out
 
 
+def nextdns_full_mode_ok(ndata: dict, vps_ip: str) -> tuple[bool, str]:
+    """Full mode: test.nextdns.io must be reached from the server, and its name must not have
+    been looked up by this PC's own NextDNS. AdGuard may pick anonymous NextDNS
+    (dns.nextdns.io) as one of its upstreams: then NextDNS says "ok" for a lookup the server
+    sent, with no profile. This PC's own NextDNS (YogaDNS, the app, Windows DoH) carries its
+    profile ID."""
+    server_upstream = (ndata.get("status") == "ok" and not ndata.get("profile")
+                       and ndata.get("client") == vps_ip)
+    ok = (ndata.get("status") != "ok" or server_upstream) and ndata.get("srcIP") == vps_ip
+    seen = "the server's anonymous upstream" if server_upstream else f"resolver={ndata.get('resolver')}"
+    return ok, seen
+
+
 def network_filters_plain_dns(vps_ip: str, timeout: float = 4.0) -> list[str]:
     """When a direct question to 8.8.8.8 comes back as 0.0.0.0, who answered? Google's
     o-o.myaddr name tells which client subnet reached it. Fortress's path always leaves from the
@@ -1271,8 +1284,8 @@ def verify_client_mode(p: dict, mode: str, baseline: dict | None = None) -> list
         try:
             _, nb = https_get(uncached_nextdns_url, timeout=8)
             ndata = json.loads(nb.decode("utf-8"))
-            ok_no_nd = (ndata.get("status") != "ok" and ndata.get("srcIP") == vps_ip)
-            print(f"  [{'PASS' if ok_no_nd else 'FAIL'}] Mode A NextDNS check (status={ndata.get('status')}, srcIP={ndata.get('srcIP')}, resolver={ndata.get('resolver')})")
+            ok_no_nd, seen = nextdns_full_mode_ok(ndata, vps_ip)
+            print(f"  [{'PASS' if ok_no_nd else 'FAIL'}] Mode A NextDNS check (status={ndata.get('status')}, srcIP={ndata.get('srcIP')}, {seen})")
             if not ok_no_nd:
                 failures.append(f"Mode A NextDNS/srcIP check failed: {ndata}")
         except Exception as e:

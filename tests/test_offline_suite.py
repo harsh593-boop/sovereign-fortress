@@ -4595,6 +4595,19 @@ class LiveCheckScriptTests(unittest.TestCase):
             self.assertNotIn("a[-4:]", text, sh)
             self.assertIn("def first_a(m):", text, sh)
 
+    def test_full_mode_nextdns_check_allows_the_servers_upstream(self) -> None:
+        """Full mode: anonymous NextDNS picked by the server's AdGuard is fine (seen live); this
+        PC's own NextDNS profile, or the page reached from anywhere but the server, is not."""
+        v = self._verify_live()
+        vps = "192.0.2.10"
+        cases = (({"status": "unconfigured", "srcIP": vps, "resolver": "198.51.100.7"}, True),
+                 ({"status": "ok", "protocol": "DOH", "client": vps, "srcIP": vps, "clientName": "unknown-doh"}, True),
+                 ({"status": "ok", "protocol": "DOH", "profile": "abc123", "client": vps, "srcIP": vps}, False),
+                 ({"status": "ok", "client": "203.0.113.5", "srcIP": vps}, False),
+                 ({"status": "unconfigured", "srcIP": "203.0.113.5"}, False))
+        for data, want in cases:
+            self.assertEqual(v.nextdns_full_mode_ok(data, vps)[0], want, data)
+
     def test_network_dns_filter_is_told_apart_from_fortress(self) -> None:
         """Traffic mode: 8.8.8.8 answering an ad name with 0.0.0.0 is this network's own filter
         (as with the VPN off, seen live) only when Google sees a client subnet that is not the
