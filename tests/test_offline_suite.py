@@ -4408,6 +4408,12 @@ class DocumentationTests(unittest.TestCase):
         for rules in re.findall(r"--config (p/[\w-]+)", wf):
             self.assertIn(rules, ("p/security-audit", "p/python", "p/secrets", "p/github-actions"), rules)
         self.assertNotIn("id-token: write", wf)   # nothing is published outside this repository
+        # Dependabot keeps both pin sets current, waiting a week before adopting any release.
+        dep = (ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8")
+        for needle in ("package-ecosystem: github-actions", "package-ecosystem: pip",
+                       "directory: /.github/requirements"):
+            self.assertIn(needle, dep)
+        self.assertEqual(dep.count("default-days: 7"), 2)
 
     def test_public_pages_carry_no_fix_plan_codes(self) -> None:
         # The owner's request: the fix plan's internal codes (S1, B8, P5, F3...) mean nothing to
