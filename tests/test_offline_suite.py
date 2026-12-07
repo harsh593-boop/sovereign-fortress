@@ -4616,7 +4616,8 @@ class CiWorkflowTests(unittest.TestCase):
         for needle in ('FORTRESS_CI: "1"', "fetch-depth: 0", "python -m unittest tests.test_offline_suite",
                        "FORTRESS_SINGBOX=", "FORTRESS_ADGUARDHOME=", "pwsh --version",
                        "shellcheck -S error server/*.sh", '"$gl" git --no-banner --redact --verbose .',
-                       '"$gl" dir --no-banner --redact --verbose .',
+                       '"$gl" dir --no-banner --redact --verbose .', 'PYTHONDONTWRITEBYTECODE: "1"',
+                       "-name __pycache__ -type d -prune -exec rm -rf {} +",
                        "python tools/check_repo_privacy.py", "sha256sum -c -",
                        "install -y -qq --no-install-recommends unbound"):
             self.assertIn(needle, self.CI)
