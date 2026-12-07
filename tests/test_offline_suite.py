@@ -4615,7 +4615,8 @@ class CiWorkflowTests(unittest.TestCase):
     def test_every_offline_check_is_in_ci(self) -> None:
         for needle in ('FORTRESS_CI: "1"', "fetch-depth: 0", "python -m unittest tests.test_offline_suite",
                        "FORTRESS_SINGBOX=", "FORTRESS_ADGUARDHOME=", "pwsh --version",
-                       "shellcheck -S error server/*.sh", '"$gl" git --no-banner --redact .',
+                       "shellcheck -S error server/*.sh", '"$gl" git --no-banner --redact --verbose .',
+                       '"$gl" dir --no-banner --redact --verbose .',
                        "python tools/check_repo_privacy.py", "sha256sum -c -",
                        "install -y -qq --no-install-recommends unbound"):
             self.assertIn(needle, self.CI)
