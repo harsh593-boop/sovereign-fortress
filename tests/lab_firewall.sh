@@ -40,7 +40,9 @@ expect "POSTROUTING holds only the jump" "$(run iptables -t nat -S POSTROUTING |
 expect "INPUT policy DROP" "$(run iptables -S INPUT | head -n1)" "-P INPUT DROP"
 expect "SSH open" "$(run iptables -S FORTRESS-IN | grep -c -- '--dport 22 -j ACCEPT')" "1"
 expect "public DNS ports open" "$(run iptables -S FORTRESS-IN | grep -c -- '--dport 853 -j ACCEPT')" "2"
-expect "plain DNS never open from the WAN" "$(run iptables -S FORTRESS-IN | grep -v wg0 | grep -c -- '--dport 53 ')" "0"
+expect "plain DNS never open from the WAN" "$(run iptables -S FORTRESS-IN | grep -v wg0 | grep -- '--dport 53 ' | grep -c -- '-j ACCEPT')" "0"
+expect "plain DNS dropped even if another tool opens it" "$(run iptables -S FORTRESS-IN | grep -c -- '! -i lo -p udp -m udp --dport 53 -j DROP')" "1"
+expect "WireGuard peers reach nothing over IPv6" "$(run ip6tables -S FORTRESS-IN6 | grep -c -- '-i wg0 -j DROP')" "1"
 
 run iptables -A INPUT -p tcp --dport 9999 -j ACCEPT
 run iptables -t nat -A POSTROUTING -s 172.17.0.0/16 -j MASQUERADE

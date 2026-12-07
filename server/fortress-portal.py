@@ -85,6 +85,34 @@ HANDSHAKE_TIMEOUT_SEC = 10.0    # S2: TLS handshake and per-read timeout
 MAX_CONNECTIONS = 256           # S2: global concurrent connection cap
 MAX_CONNECTIONS_PER_IP = 64     # S2: one host cannot take every slot
 REQUEST_DEADLINE_SEC = 30       # S2: handshake to answer, however slowly a client sends
+MAX_REQUEST_BYTES = 16 * 1024   # request line + headers per connection (the portal answers GETs)
+
+
+class _CappedReader:
+    """A connection's input, cut off after `left` bytes: the standard parser would otherwise
+    hold up to ~6 MB of headers (100 lines of 64 KB) per connection before any check runs, and
+    256 connections of that would exceed the portal's memory cap."""
+
+    def __init__(self, raw, left: int) -> None:
+        self._raw = raw
+        self._left = left
+
+    def _take(self, read, size) -> bytes:
+        if self._left <= 0:
+            return b""
+        n = self._left if size is None or size < 0 else min(size, self._left)
+        data = read(n)
+        self._left -= len(data)
+        return data
+
+    def readline(self, size: int = -1) -> bytes:
+        return self._take(self._raw.readline, size)
+
+    def read(self, size: int = -1) -> bytes:
+        return self._take(self._raw.read, size)
+
+    def __getattr__(self, name: str):
+        return getattr(self._raw, name)   # close(), closed, ...
 
 
 def is_rate_limited(ip: str, limit: int = 15, window_sec: float = FAIL_WINDOW_SEC) -> bool:
@@ -696,6 +724,10 @@ class PortalHandler(BaseHTTPRequestHandler):
     server_version = "nginx"
     sys_version = ""
     timeout = HANDSHAKE_TIMEOUT_SEC  # S2: idle or slow clients are dropped
+
+    def setup(self) -> None:
+        super().setup()
+        self.rfile = _CappedReader(self.rfile, MAX_REQUEST_BYTES)
 
     def log_message(self, format: str, *args) -> None:
         # Zero disk logging / zero PII logging

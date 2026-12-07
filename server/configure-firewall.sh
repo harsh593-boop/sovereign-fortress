@@ -65,7 +65,7 @@ own_chain() {
 }
 
 # Before B13 this script owned INPUT, FORWARD and nat POSTROUTING outright (it flushed them on
-# every run), so on the first run with chains, every rule left there is an old copy of ours.
+# every run), so on a host it ran on, every rule left there is an old copy of ours.
 # They are deleted one by one AFTER the jump to the new chain is in place: no gap for SSH.
 migrate_builtin() {
   local ipt="$1" table="$2" parent="$3" chain="$4" spec rules
@@ -78,6 +78,15 @@ migrate_builtin() {
 }
 FIRST_RUN=0
 iptables -n -L FORTRESS-IN >/dev/null 2>&1 || FIRST_RUN=1
+# Only a host that ran the old script has old copies of our rules: they name the WireGuard
+# subnet. On a fresh host the built-in chains hold someone else's rules, which are left alone.
+OLD_FORTRESS=0
+if (( FIRST_RUN )); then
+  # Read whole first: grep -q ending a pipe early can SIGPIPE iptables under pipefail.
+  builtin_rules="$( { iptables -S INPUT; iptables -S FORWARD; iptables -t nat -S POSTROUTING; } 2>/dev/null || true)"
+  if [[ "$builtin_rules" == *"10.8.0.0/24"* ]]; then OLD_FORTRESS=1; fi
+fi
+FIRST_RUN="$OLD_FORTRESS"
 
 echo "[1/3] IPv4 rules in FORTRESS-IN / FORTRESS-FWD / FORTRESS-NAT (WAN ${WAN_IF})..."
 own_chain iptables filter FORTRESS-IN INPUT
@@ -159,12 +168,21 @@ sysctl -w net.ipv4.conf.default.route_localnet=0 >/dev/null
 
 echo "[2/3] IPv6: drop all unsolicited WAN IPv6 (FORTRESS-IN6 / FORTRESS-FWD6)..."
 FIRST_RUN6=0
-ip6tables -n -L FORTRESS-IN6 >/dev/null 2>&1 || FIRST_RUN6=1
+# The old script's IPv6 rules (its DHCPv6 rule is the mark) are migrated; anyone else's are kept.
+if ! ip6tables -n -L FORTRESS-IN6 >/dev/null 2>&1; then
+  builtin6="$(ip6tables -S INPUT 2>/dev/null || true)"
+  if (( OLD_FORTRESS )) || [[ "$builtin6" == *"--sport 547 --dport 546"* ]]; then
+    FIRST_RUN6=1
+  fi
+fi
 own_chain ip6tables filter FORTRESS-IN6 INPUT
 ip6tables -A FORTRESS-IN6 -i lo -j ACCEPT
 ip6tables -A FORTRESS-IN6 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
 ip6tables -A FORTRESS-IN6 -p ipv6-icmp -j ACCEPT
 ip6tables -A FORTRESS-IN6 -p udp --sport 547 --dport 546 -j ACCEPT
+# WireGuard peers use this host only over IPv4 (DNS on the VIP, the service ports above): over
+# IPv6 they reach nothing on it, SSH included.
+ip6tables -A FORTRESS-IN6 -i wg0 -j DROP
 ip6tables -A FORTRESS-IN6 ! -i lo -p tcp -m multiport --dports 53,3001 -j DROP
 ip6tables -A FORTRESS-IN6 ! -i lo -p udp --dport 53 -j DROP
 # SSH, rate-limited per /64 like IPv4 per address (one IPv6 host usually owns a whole /64).

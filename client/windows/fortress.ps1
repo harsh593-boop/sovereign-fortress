@@ -347,7 +347,10 @@ function Get-KillSwitchRuleSpecs {
     $specs = @(
         @{ DisplayName = 'SovereignFortress KS - sing-box core'; Program = "$InstallDir\sing-box.exe"; Core = $true },
         @{ DisplayName = 'SovereignFortress KS - wstunnel client'; Program = "$InstallDir\wstunnel.exe"; Core = $true },
-        @{ DisplayName = 'SovereignFortress KS - tunnel interface'; InterfaceAlias = 'fortress0'; Core = $true },
+        # The tunnel by its own addresses (the templates' tun "address"): Windows refuses a rule
+        # for an adapter that does not exist yet, and the block goes up before the tunnel starts.
+        @{ DisplayName = 'SovereignFortress KS - tunnel address'; LocalAddress = @('172.19.0.0/30', 'fdfe:dcba:9876::/126'); Core = $true },
+        @{ DisplayName = 'SovereignFortress KS - tunnel interface'; InterfaceAlias = 'fortress0' },
         @{ DisplayName = 'SovereignFortress KS - LAN'; RemoteAddress = @('LocalSubnet', '10.0.0.0/8', '172.16.0.0/12',
             '192.168.0.0/16', '169.254.0.0/16', 'fe80::/10', 'fc00::/7') },
         @{ DisplayName = 'SovereignFortress KS - LAN discovery'; RemoteAddress = @('224.0.0.0/4', '255.255.255.255',
@@ -359,12 +362,18 @@ function Get-KillSwitchRuleSpecs {
 
 function Add-KillSwitchRule([hashtable]$Spec) {
     $rule = $Spec.Clone()
+    $core = [bool]$rule.Core
     $rule.Remove('Core')
     try {
         New-NetFirewallRule @rule -ErrorAction Stop | Out-Null
         return
     } catch {
-        if (-not $rule.ContainsKey('RemoteAddress')) { throw }
+        if ($core) { throw }
+        if (-not $rule.ContainsKey('RemoteAddress')) {
+            # An extra rule (the tunnel adapter before it exists): the core rules cover it.
+            Write-Warning "Kill switch: $($rule.DisplayName) skipped: $($_.Exception.Message)"
+            return
+        }
     }
     # Windows rejects some special addresses in some builds; keep every one it accepts.
     foreach ($addr in $rule.RemoteAddress) {
@@ -994,6 +1003,10 @@ function Apply-Mode([string]$Mode) {
         Step-Exclusive "${Mode}: stop the old tunnel"
         if ($Mode -eq 'full') { Invoke-Hooks 'full' }   # P1 (opt-in); F4: Traffic mode stops no other program
         $stopped = $true
+        # Kill switch armed: the block goes up before the tunnel starts, so nothing leaves this PC
+        # outside a tunnel while it starts, nor if the start dies half-way (a failed start keeps
+        # it up as well: Stop-FailedStart). Not armed: returns at once.
+        Enable-KillSwitch
         Stop-FortressCore
         Move-Item -Path $staged -Destination $ActiveConfig -Force
         # WireGuard over TCP: the local wstunnel client carries it to the server (TCP 8080).

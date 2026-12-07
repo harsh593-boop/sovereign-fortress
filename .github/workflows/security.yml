@@ -60,14 +60,23 @@ jobs:
           python-version: "3.12"
       - name: Bandit (pinned)
         run: |
-          python -m pip install "bandit[sarif]==1.9.4"
+          python -m pip install --require-hashes --only-binary=:all: --no-deps -r .github/requirements/bandit.txt
+          python -m pip check
           bandit --version
-          bandit -r server tools client tests -f sarif -o bandit.sarif --exit-zero
-          bandit -r server tools client tests -f screen --exit-zero -ll
+          bandit -r server tools client -f sarif -o bandit.sarif --exit-zero
+          bandit -r server tools client -f screen --exit-zero -ll
+          # The tests on their own, without the rules that only make sense for shipped code: they
+          # run fixed commands (B404/B603/B607), use fake passwords and addresses on purpose
+          # (B104/B105/B106/B107), assert (B101) and ignore cleanup errors (B110).
+          bandit -r tests --skip B101,B104,B105,B106,B107,B110,B404,B603,B607 -f sarif -o bandit-tests.sarif --exit-zero
       - uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: bandit.sarif
           category: bandit
+      - uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: bandit-tests.sarif
+          category: bandit-tests
 
   deps:
     # PyPA pip-audit: known vulnerabilities in the Python packages requirements.txt allows.
@@ -194,7 +203,7 @@ jobs:
           python-version: "3.12"
       - name: Ruff (pinned)
         run: |
-          python -m pip install "ruff==0.17.6"
+          python -m pip install --require-hashes --only-binary=:all: --no-deps -r .github/requirements/ruff.txt
           rc=0
           out="$(ruff check --no-cache --output-format concise --select F,E9,B,PLE,S307,S102 \
             --target-version py310 server tools client tests 2>&1)" || rc=$?

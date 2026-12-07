@@ -89,8 +89,8 @@ A "leak" is anything that goes around the tunnel and shows your real address or 
 In Traffic mode, DNS deliberately leaves from your own connection (that is the point of the mode); every other kind of traffic is protected the same way.
 
 ### The kill switch
-`fortress.ps1 killswitch on` arms it; it is active only while Full or Traffic mode is on. It sets Windows Firewall's default for outgoing traffic to **block**, then allows only:
-- the tunnel programs (`sing-box.exe`, `wstunnel.exe`) and the tunnel adapter `fortress0`;
+`fortress.ps1 killswitch on` arms it; it is active only while Full or Traffic mode is on, from before the tunnel starts. It sets Windows Firewall's default for outgoing traffic to **block**, then allows only:
+- the tunnel programs (`sing-box.exe`, `wstunnel.exe`) and the tunnel itself (its adapter `fortress0` and its own addresses, so the rule holds before the adapter exists);
 - the local network (printers, file shares, the router) and DHCP, so the PC keeps its address.
 
 So when the tunnel core crashes or restarts, other programs have no way out until it is back; nothing leaves "around" the VPN. One limit: a program that Windows Firewall already allows by a rule of its own (some Windows services and store apps come with such rules; `Get-NetFirewallRule -Direction Outbound -Action Allow -Enabled True` lists them) is not stopped by the default block. The core runs as a Windows service that restarts 2 seconds after every crash (back within about 3 seconds, even after several crashes in a row). When the rules change, new ones are added before old ones are removed, so there is never a gap. **Off** puts the firewall back exactly as it was.

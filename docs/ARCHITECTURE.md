@@ -208,9 +208,9 @@ Rule order matters; each rule is placed where it is for a reason:
 In Traffic mode the same building blocks are used in the opposite sense: DNS traffic, the DoH services and the PC's DNS programs are routed **direct**, so DNS behaves exactly as without the VPN, while everything else is tunnelled.
 
 ### 4.4 Kill switch
-When armed, the kill switch is active only while Full or Traffic mode is on. It sets Windows Firewall's default outbound action to **Block** on all profiles and allows only:
+When armed, the kill switch is active only while Full or Traffic mode is on; a start puts it up before the tunnel starts, so nothing leaves outside the tunnel during the start. It sets Windows Firewall's default outbound action to **Block** on all profiles and allows only:
 - `sing-box.exe` and `wstunnel.exe`;
-- the tunnel interface `fortress0`;
+- the tunnel: its own addresses (`172.19.0.0/30`, `fdfe:dcba:9876::/126`), which Windows accepts before the adapter exists, and the interface `fortress0` once it does;
 - local-network ranges, link-local discovery and DHCP.
 
 Windows Firewall gives block rules precedence over allow rules. Using "default block + allow list" rather than explicit block rules means that no other program can bypass the tunnel, even while the core restarts. When the rule set changes, new rules are added before old ones are removed, so there is no unprotected gap. The previous firewall defaults are restored on Off.

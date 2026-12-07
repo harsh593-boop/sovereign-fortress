@@ -59,6 +59,14 @@ Run `deploy.sh` again with the same arguments: every key is kept. Afterwards:
   - The privacy gate also catches public IPv6 addresses, e-mail addresses, cloud and GitHub keys, WireGuard pre-shared keys, YAML and single-quoted secrets, and Unix home paths, and scans the extensionless files too.
   - The live checker says how many checks it skipped.
   - CI runs the root-only certificate test as root, and Ruff and PSScriptAnalyzer join the scanners.
+- Fixes for what GitHub's code scanners found:
+  - WireGuard peers reach nothing on the server over IPv6 either (SSH included), as over IPv4.
+  - The firewall's one-time move to its own chains deletes old rules from the built-in chains only on a server the old version ran on. On a fresh server, rules someone else put there are left alone.
+  - A deploy stops if disk swap cannot be turned off, instead of carrying on with secrets that could be written to disk.
+  - The portal reads at most 16 KB of a request, so many connections sending huge headers cannot exhaust its memory.
+  - `fortress_sync.py` writes `params.json` and the rendered profiles owner-only on Linux and macOS.
+  - Windows: with the kill switch on, the block goes up before the tunnel starts, so nothing leaves outside the tunnel while it starts. The tunnel is allowed by its own addresses as well as by its adapter, so the block also holds when the adapter is not there yet.
+  - Bandit and Ruff are installed from hash-pinned lists. The tests get their own Bandit run without the rules meant for shipped code. A security policy says how to report a problem privately.
 - Documentation brought up to date: the architecture document now covers Argon2id, key rotation and the Windows refresh, the post-quantum steering, and which post-quantum steps wait on other projects (ML-KEM Reality in sing-box, post-quantum SSH host keys in the distributions, CloudFront's connection to the origin, post-quantum certificates).
 - Scheduled key rotation (`key_rotation_days`, off by default): every N days the server gives each device new UUIDs and WireGuard keys, and keeps the previous ones 14 more days. The Windows client's new daily `refresh` task fetches the new keys from the portal and switches to them, falling back to the previous ones if they do not connect; phones use the sing-box app's profile auto-update.
 - The live checks report, for each TLS listener (portal, wstunnel, DoT, DoH), whether it agrees on the post-quantum X25519MLKEM768 key exchange, and check that the portal sends no session tickets.

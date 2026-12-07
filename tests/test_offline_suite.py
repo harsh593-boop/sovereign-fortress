@@ -464,6 +464,25 @@ class PortalSlowClientTests(unittest.TestCase):
                     raise AssertionError("still connected after 20 s")
         self.assertLess(time.monotonic() - t0, 10)
 
+    def test_header_flood_is_cut_at_the_request_cap(self) -> None:
+        """A client sending megabytes of headers gets at most MAX_REQUEST_BYTES read per
+        connection, so parallel connections cannot exhaust the portal's 96 MB memory cap."""
+        cap = self.portal.MAX_REQUEST_BYTES
+        flood = b"GET / HTTP/1.1\r\n" + b"".join(f"X-{i}: {'a' * 60000}\r\n".encode() for i in range(100)) + b"\r\n"
+        reader = self.portal._CappedReader(io.BytesIO(flood), cap)
+        got = b""
+        while line := reader.readline(65537):
+            got += line
+        self.assertLessEqual(len(got), cap)
+        self.assertEqual((reader.read(), reader.readline()), (b"", b""))
+        self.assertFalse(reader.closed)
+        src = (ROOT / "server" / "fortress-portal.py").read_text(encoding="utf-8")
+        self.assertIn("self.rfile = _CappedReader(self.rfile, MAX_REQUEST_BYTES)", src)
+        # A normal request still gets its answer through the capped reader.
+        _, port = self._start()
+        data, _ = self._https_get(port)
+        self.assertIn(b" 200 ", data.split(b"\r\n", 1)[0])
+
     def test_per_ip_connection_cap_drops_excess(self) -> None:
         _, port = self._start(_max_per_ip=2)
         held = [socket.create_connection(("127.0.0.1", port), timeout=5) for _ in range(2)]
@@ -970,6 +989,81 @@ class TunnelReachTests(unittest.TestCase):
         self.assertLess(drop, fw.index("iptables -A FORTRESS-IN -p tcp --dport 22 -j ACCEPT"))
         self.assertLess(drop, fw.index('for p in "${TCP_PORTS[@]}"; do iptables -A FORTRESS-IN'))
         self.assertLess(fw.index("--dports 53,3001 -j DROP"), fw.index("--dport 22 -j ACCEPT"))
+        # Over IPv6 too: peers reach nothing on this host, SSH included.
+        drop6 = fw.index("ip6tables -A FORTRESS-IN6 -i wg0 -j DROP")
+        self.assertLess(drop6, fw.index("ip6tables -A FORTRESS-IN6 -p tcp --dport 22 -j ACCEPT"))
+
+
+class SyncPrivateFilesTests(unittest.TestCase):
+    """The staged params.json and rendered profiles hold this device's keys: owner-only on
+    Linux/macOS whatever the umask (Windows keeps them in the user's own AppData)."""
+
+    def test_keys_are_owner_only(self) -> None:
+        if os.name == "nt":
+            self.skipTest("POSIX file modes")
+        sync = _load_mod("fortress_sync_private", ROOT / "tools" / "fortress_sync.py")
+        old = os.umask(0o022)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                p = pathlib.Path(td) / "params.json"
+                p.write_text("old", encoding="utf-8")
+                p.chmod(0o644)   # an older, readable copy is tightened too
+                sync._write_private(p, '{"uuid": "x"}')
+                self.assertEqual(p.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(p.read_text(encoding="utf-8"), '{"uuid": "x"}')
+                fresh = pathlib.Path(td) / "full.json"
+                sync._write_private(fresh, "{}")
+                self.assertEqual(fresh.stat().st_mode & 0o777, 0o600)
+        finally:
+            os.umask(old)
+        src = (ROOT / "tools" / "fortress_sync.py").read_text(encoding="utf-8")
+        self.assertIn('_write_private(stage_dir / "params.json"', src)
+        self.assertIn('_write_private(out_dir / f"{mode}.json", txt)', src)
+        self.assertIn("os.chmod(stage_dir, 0o700)", src)
+
+
+class FirewallFirstRunTests(unittest.TestCase):
+    """The first run with our own chains removes old copies of our rules from the built-in chains
+    only on a host the old script ran on; anyone else's rules there are left alone."""
+
+    FAKE_IPT = r"""#!/usr/bin/env bash
+echo "$(basename "$0") $*" >> "$FAKE_LOG"
+case " $* " in
+  *" -n -L FORTRESS-"*) exit 1 ;;                      # our chains do not exist yet
+  *" -C "*) exit 1 ;;
+  *" -S INPUT "*) [[ "$(basename "$0")" == iptables ]] && printf '%s\n' "-P INPUT ACCEPT" "$FAKE_INPUT" ;;
+esac
+exit 0
+"""
+
+    def _run(self, input_rule: str) -> str:
+        bash = shutil.which("bash")
+        if os.name == "nt" or not bash:
+            self.skipTest("needs bash (Linux)")
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            fakes = {"iptables": self.FAKE_IPT, "ip6tables": self.FAKE_IPT,
+                     "ip": '#!/usr/bin/env bash\n[[ "$*" == "-4 route show default" ]] && echo "default via 10.0.0.1 dev ens3"\nexit 0\n',
+                     "id": "#!/usr/bin/env bash\necho 1000\n", "sysctl": "#!/usr/bin/env bash\nexit 0\n"}
+            for name, body in fakes.items():
+                (d / name).write_text(body, encoding="utf-8")
+                (d / name).chmod(0o755)
+            log = d / "log"
+            env = {**os.environ, "PATH": f"{d}:{os.environ['PATH']}", "FAKE_LOG": str(log),
+                   "FAKE_INPUT": input_rule, "FORTRESS_FW_NO_SAVE": "1", "FORTRESS_IPV6": "0"}
+            res = subprocess.run([bash, str(ROOT / "server" / "configure-firewall.sh")], env=env,
+                                 capture_output=True, text=True, timeout=60)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            return log.read_text(encoding="utf-8")
+
+    def test_someone_elses_rules_stay(self) -> None:
+        log = self._run("-A INPUT -s 198.51.100.0/24 -p tcp --dport 22 -j DROP")
+        self.assertNotIn("-D INPUT", log, "a fresh host's own rules are not deleted")
+        self.assertIn("iptables -P INPUT DROP", log)
+
+    def test_old_copies_of_ours_go(self) -> None:
+        log = self._run("-A INPUT -i wg0 -s 10.8.0.0/24 -j ACCEPT")
+        self.assertIn("iptables -t filter -D INPUT -i wg0 -s 10.8.0.0/24 -j ACCEPT", log)
 
 
 class VaultHardeningTests(unittest.TestCase):
@@ -3665,6 +3759,10 @@ class ServerHardeningTests(unittest.TestCase):
         ram = (ROOT / "server" / "ram-runtime.sh").read_text(encoding="utf-8")
         self.assertIn("grep -v '^/dev/zram' | xargs -r swapoff", ram, "disk swap off, zram kept")
         self.assertNotIn("swapoff -a", ram)
+        # A swapoff that failed (too little free memory) stops the deploy: disk swap never stays.
+        check = ram[ram.index("xargs -r swapoff"):ram.index("sed -i '/[[:space:]]swap[[:space:]]/d'")]
+        self.assertIn('disk_swap="$(swapon --show=NAME --noheadings 2>/dev/null | grep -v \'^/dev/zram\' || true)"', check)
+        self.assertIn("exit 1", check)
         self.assertIn("zram-size = min(ram / 2, 1024)", ram)
         agh = self.DEPLOY[self.DEPLOY.index("/etc/systemd/system/adguardhome.service"):]
         self.assertIn("MemoryMax=256M", agh[:agh.index("\nEOF")])
@@ -3796,9 +3894,13 @@ class NeverStrandThePcTests(unittest.TestCase):
         dns = self.SRC[self.SRC.index("function Test-TunnelDns"):]
         self.assertIn("Wait-DnsServer '172.19.0.2'", dns[:600])
 
-    def test_kill_switch_only_after_a_verified_tunnel(self) -> None:
+    def test_kill_switch_up_before_the_tunnel_starts(self) -> None:
+        """Armed, it blocks before the start (no window outside a tunnel) and is applied again
+        once the tunnel works (then the adapter exists for its own rule as well)."""
         apply = self._apply()
-        self.assertLess(apply.index("if ($problem) {"), apply.index("Enable-KillSwitch"))
+        first = apply.index("Enable-KillSwitch")
+        self.assertLess(first, apply.index("Start-FortressCore"))
+        self.assertLess(apply.index("if ($problem) {"), apply.index("Enable-KillSwitch", first + 1))
 
 
 class WindowsFailClosedTests(unittest.TestCase):
@@ -3839,13 +3941,20 @@ class WindowsFailClosedTests(unittest.TestCase):
         self.assertTrue(all(r["Action"] == "Allow" and r["Direction"] == "Outbound" for r in rules))
         self.assertTrue(all(r["Group"] == "SovereignFortress-KillSwitch" for r in rules))
         names = " ".join(r["DisplayName"] for r in rules)
-        for part in ("sing-box core", "tunnel interface", "LAN", "LAN discovery", "DHCP"):
+        for part in ("sing-box core", "tunnel address", "tunnel interface", "LAN", "LAN discovery", "DHCP"):
             self.assertIn(part, names)
         addrs = [a for r in rules for a in (r.get("RemoteAddress") or [])]
         for bad in ("::1", "127.0.0.0/8", "ff00::/8"):
             self.assertNotIn(bad, addrs, "Windows Firewall rejects loopback/multicast ranges (seen live)")
+        # The adapter rule cannot be made before the adapter exists (Windows refuses it, seen
+        # live), so the core rule allows the tunnel by its own addresses: the templates' ones.
         self.assertEqual({r["DisplayName"].split(" - ")[1] for r in rules if r.get("Core")},
-                         {"sing-box core", "wstunnel client", "tunnel interface", "DHCP"})
+                         {"sing-box core", "wstunnel client", "tunnel address", "DHCP"})
+        local = next(r["LocalAddress"] for r in rules if r["DisplayName"].endswith("tunnel address"))
+        for tpl in ("full", "traffic"):
+            cfg = json.loads((ROOT / "client" / "windows" / f"{tpl}.template.json").read_text(encoding="utf-8"))
+            tun = next(i for i in cfg["inbounds"] if i["type"] == "tun")
+            self.assertEqual(sorted(str(ipaddress.ip_interface(a).network) for a in tun["address"]), sorted(local), tpl)
         programs = {r.get("Program") for r in rules if r.get("Program")}
         self.assertEqual(programs, {"C:\\Program Files\\SovereignFortress\\sing-box.exe",
                                     "C:\\Program Files\\SovereignFortress\\wstunnel.exe"})
@@ -3867,8 +3976,14 @@ class WindowsFailClosedTests(unittest.TestCase):
         add = self._body("Add-KillSwitchRule")
         self.assertIn("does not accept $addr; skipped", add, "one rejected address must not sink the rule")
         apply = self._body("Apply-Mode")
-        self.assertLess(apply.index("Test-TunnelDns"), apply.index("Enable-KillSwitch"),
-                        "the kill switch is only armed on a tunnel that has proven it works")
+        # Armed: the block goes up before the old tunnel stops and the new one starts, so nothing
+        # leaves outside a tunnel during a start (a failed start keeps it: Stop-FailedStart).
+        first = apply.index("        Enable-KillSwitch\r\n" if "\r\n" in apply else "        Enable-KillSwitch\n")
+        self.assertLess(apply.index("$stopped = $true"), first)
+        self.assertLess(first, apply.index("Stop-FortressCore"))
+        self.assertLess(first, apply.index("Start-FortressCore"))
+        add = self._body("Add-KillSwitchRule")
+        self.assertIn("if ($core) { throw }", add, "a core rule that fails stops the kill switch")
         self.assertIn("Disable-KillSwitch", self._body("Apply-Off"))
         self.assertIn("$keepKillSwitch = Test-KillSwitchEnabled", self.SRC, "a reinstall keeps the user's choice")
         self.assertIn("-Value $(if ($keepKillSwitch) { 'on' } else { 'off' })", self.SRC, "default off at first install")
@@ -4277,7 +4392,15 @@ class DocumentationTests(unittest.TestCase):
             self.assertTrue(uses, f.name)
             for u in uses:
                 self.assertRegex(u, r"@[0-9a-f]{40}$", f"{f.name}: {u}: pin every action to a commit")
-        for needle in ("codeql-action/init", "bandit[sarif]==", "ossf/scorecard-action", "publish_results: false",
+        # Bandit and Ruff come from hash-pinned requirement files.
+        for tool in ("bandit", "ruff"):
+            self.assertIn(f"--require-hashes --only-binary=:all: --no-deps -r .github/requirements/{tool}.txt", wf)
+            pins = (ROOT / ".github" / "requirements" / f"{tool}.txt").read_text(encoding="utf-8")
+            reqs = re.findall(r"^([A-Za-z0-9_.\-\[\],]+)==\S+ \\$", pins, re.M)
+            self.assertTrue(reqs, tool)
+            for block in re.split(r"\n(?=[A-Za-z])", pins.split("\n", 3)[3].strip()):
+                self.assertRegex(block, r"--hash=sha256:[0-9a-f]{64}", block.splitlines()[0])
+        for needle in ("codeql-action/init", "ossf/scorecard-action", "publish_results: false",
                        "persist-credentials: false", "pip-audit==", "semgrep==", "--metrics off", "zizmor==",
                        "govulncheck@v", "sha512sum -c -"):
             self.assertIn(needle, wf)

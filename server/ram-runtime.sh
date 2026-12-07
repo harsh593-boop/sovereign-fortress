@@ -49,6 +49,14 @@ echo "[3/4] Disk swap off, compressed RAM swap (zram) on; core dumps off; BBR + 
 # Disk swap could write tmpfs secrets to disk, so it stays off. B12: zram is compressed RAM
 # (never disk) and gives a 1 GB VM room for AdGuard's block lists and sing-box.
 swapon --show=NAME --noheadings 2>/dev/null | grep -v '^/dev/zram' | xargs -r swapoff || true
+# swapoff fails when RAM cannot take back what is swapped out: then stop, never carry on with
+# secrets that could be written to disk.
+disk_swap="$(swapon --show=NAME --noheadings 2>/dev/null | grep -v '^/dev/zram' || true)"
+if [[ -n "$disk_swap" ]]; then
+  echo "ERROR: disk swap is still on (${disk_swap//$'\n'/ }): too little free memory to turn it off." >&2
+  echo "       Secrets in RAM could reach the disk, so this stops here. Free memory, then retry." >&2
+  exit 1
+fi
 sed -i '/[[:space:]]swap[[:space:]]/d' /etc/fstab || true
 # The config is written first, so systemd-zram-generator (installed by install-binaries.sh,
 # which runs after this on a fresh host) starts zram with these settings, not its defaults.

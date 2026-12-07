@@ -670,10 +670,24 @@ def load_hook_settings(cfg_path: pathlib.Path) -> dict:
     return hooks
 
 
+def _write_private(path: pathlib.Path, text: str) -> None:
+    """A file holding this device's keys: owner-only on Linux/macOS whatever the umask (the
+    user's own AppData already keeps it private on Windows)."""
+    if os.name == "nt":
+        path.write_text(text, encoding="utf-8")
+        return
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        os.fchmod(f.fileno(), 0o600)   # an older file keeps its mode through O_CREAT
+        f.write(text)
+
+
 def stage_client_files(stage_dir: pathlib.Path, params: dict | None = None,
                        traffic: dict | None = None, hooks: dict | None = None, protocol: str = "auto",
                        start_on_boot: bool = True, hooks_dir: pathlib.Path | None = None) -> None:
     stage_dir.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        os.chmod(stage_dir, 0o700)   # it holds params.json (this device's keys)
     # P11: what is staged, as "<version> <sha256>" per binary, so a new pin is re-downloaded.
     stamp_path = stage_dir / ".pins.json"
     try:
@@ -742,10 +756,10 @@ def stage_client_files(stage_dir: pathlib.Path, params: dict | None = None,
     (stage_dir / "client-settings.json").write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
 
     if params is not None:
-        (stage_dir / "params.json").write_text(json.dumps(params, indent=2), encoding="utf-8")
+        _write_private(stage_dir / "params.json", json.dumps(params, indent=2))
         if DEFAULT_PROGRAM_DATA.exists():
             try:
-                (DEFAULT_PROGRAM_DATA / "params.json").write_text(json.dumps(params, indent=2), encoding="utf-8")
+                _write_private(DEFAULT_PROGRAM_DATA / "params.json", json.dumps(params, indent=2))
                 print(f"Updated {DEFAULT_PROGRAM_DATA / 'params.json'}")
             except PermissionError:
                 print(f"Saved {stage_dir / 'params.json'} (an elevated 'fortress.ps1 install' copies it to ProgramData)")
@@ -845,7 +859,7 @@ def render_configs_local(params: dict, out_dir: pathlib.Path, dns_path: str = "d
         txt = expand_anytls_placeholders(txt, p)
         txt = expand_wg_placeholders(txt, p, protocol)
         txt = expand_ipv6_placeholders(txt, p)
-        (out_dir / f"{mode}.json").write_text(txt, encoding="utf-8")
+        _write_private(out_dir / f"{mode}.json", txt)   # profiles carry the keys too
 
 
 def _profile_replacements(params: dict, dns_outbound: str) -> dict:
