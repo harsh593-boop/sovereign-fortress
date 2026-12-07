@@ -1008,6 +1008,50 @@ def dns_answer_ipv4(server: str, qname: str, timeout: float = 4.0) -> str:
     return first_a_record(ans)
 
 
+def all_txt(msg: bytes) -> list[str]:
+    """Every TXT string in a DNS reply's answer section."""
+    out: list[str] = []
+    try:
+        qd, an = struct.unpack("!HH", msg[4:8])
+        i = 12
+        for _ in range(qd):
+            i = _skip_name(msg, i) + 4
+        for _ in range(an):
+            i = _skip_name(msg, i)
+            rtype, _cls, _ttl, rdlen = struct.unpack("!HHIH", msg[i:i + 10])
+            i += 10
+            end = i + rdlen
+            while rtype == 16 and i < end:
+                out.append(msg[i + 1:i + 1 + msg[i]].decode("ascii", "replace"))
+                i += 1 + msg[i]
+            i = end
+    except (IndexError, struct.error):
+        pass
+    return out
+
+
+def network_filters_plain_dns(vps_ip: str, timeout: float = 4.0) -> list[str]:
+    """When a direct question to 8.8.8.8 comes back as 0.0.0.0, who answered? Google's
+    o-o.myaddr name tells which client subnet reached it. Fortress's path always leaves from the
+    server and its AdGuard sends no client subnet; a subnet that is not the server's means the
+    question went through this PC's own network, whose filter answered (as with the VPN off).
+    Returns those subnets, or [] when that cannot be shown."""
+    q = build_dns_query("o-o.myaddr.l.google.com", 16)
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.settimeout(timeout)
+            s.sendto(q, ("8.8.8.8", 53))
+            ans, _ = s.recvfrom(4096)
+        server_net = ipaddress.ip_network(f"{vps_ip}/24", strict=False)
+        subnets = [t.split(None, 1)[1] for t in all_txt(ans) if t.startswith("edns0-client-subnet ")]
+        nets = [ipaddress.ip_network(n.strip(), strict=False) for n in subnets]
+        if nets and not any(n.version == 4 and n.overlaps(server_net) for n in nets):
+            return subnets
+    except (OSError, ValueError, IndexError):
+        pass
+    return []
+
+
 def verify_full_mode_bypasses() -> list[str]:
     """F2: no DNS path around Fortress AdGuard while Full mode is on."""
     failures: list[str] = []
@@ -1063,6 +1107,9 @@ def verify_traffic_dns_matrix(vps_ip: str, baseline: dict | None = None) -> list
             # example.com with its real address, so this is not Fortress capturing DNS.
             print("  [PASS] hard-coded 8.8.8.8: a DNS program on this PC answers all direct queries with 0.0.0.0 "
                   "(the same without the VPN), not Fortress")
+        elif ip == "0.0.0.0" and (subnets := network_filters_plain_dns(vps_ip)):
+            print(f"  [PASS] hard-coded 8.8.8.8: this network filters plain DNS itself (Google sees the question "
+                  f"from {', '.join(subnets)}, not the server), so ad names get 0.0.0.0 as without the VPN; not Fortress")
         else:
             check("hard-coded 8.8.8.8 is answered by Google itself, not captured by Fortress", ip not in ("", "0.0.0.0"), ip)
     except OSError as e:

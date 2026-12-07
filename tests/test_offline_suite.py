@@ -4589,6 +4589,39 @@ class LiveCheckScriptTests(unittest.TestCase):
             self.assertNotIn("a[-4:]", text, sh)
             self.assertIn("def first_a(m):", text, sh)
 
+    def test_network_dns_filter_is_told_apart_from_fortress(self) -> None:
+        """Traffic mode: 8.8.8.8 answering an ad name with 0.0.0.0 is this network's own filter
+        (as with the VPN off, seen live) only when Google sees a client subnet that is not the
+        server's; no subnet, or the server's, still counts as Fortress capturing DNS."""
+        from unittest import mock
+        v = self._verify_live()
+        q = v.build_dns_query("o-o.myaddr.l.google.com", 16)
+
+        def reply(*texts: str) -> bytes:
+            recs = b"".join(b"\xc0\x0c" + struct.pack("!HHIH", 16, 1, 60, len(t) + 1) + bytes([len(t)]) + t.encode()
+                            for t in texts)
+            return q[:2] + b"\x81\x80" + struct.pack("!HHHH", 1, len(texts), 0, 0) + q[12:] + recs
+
+        self.assertEqual(v.all_txt(reply("edns0-client-subnet 198.51.100.0/24", "203.0.113.9")),
+                         ["edns0-client-subnet 198.51.100.0/24", "203.0.113.9"])
+
+        class FakeSock:
+            answer = b""
+
+            def __init__(self, *a): pass
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def settimeout(self, t): pass
+            def sendto(self, data, addr): pass
+            def recvfrom(self, n): return FakeSock.answer, ("8.8.8.8", 53)
+
+        for texts, want in ((("edns0-client-subnet 198.51.100.0/24", "203.0.113.9"), ["198.51.100.0/24"]),
+                            (("edns0-client-subnet 192.0.2.0/24", "203.0.113.9"), []),   # the server's own /24
+                            (("203.0.113.9",), [])):                                     # no subnet: cannot tell
+            FakeSock.answer = reply(*texts)
+            with mock.patch.object(v.socket, "socket", FakeSock):
+                self.assertEqual(v.network_filters_plain_dns("192.0.2.10"), want, texts)
+
     def test_post_quantum_probe_offers_a_valid_ml_kem_key(self) -> None:
         v = self._verify_live()
         key = v.mlkem768_encapsulation_key()

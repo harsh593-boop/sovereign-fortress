@@ -3,8 +3,13 @@
 ## Reporting a vulnerability
 
 Please report security problems privately, never in a public issue, pull request or discussion:
-open this repository's **Security** tab and choose **Report a vulnerability**. Only the owner sees
-the report.
+open this repository's **Security** tab and choose
+[**Report a vulnerability**](../../security/advisories/new). Only the owner sees the report.
+GitHub explains the steps here:
+<https://docs.github.com/en/code-security/security-advisories/guidance-on-reporting-and-writing-information-about-vulnerabilities/privately-reporting-a-security-vulnerability>.
+
+A confirmed vulnerability is fixed on `main` first and disclosed afterwards in a GitHub security
+advisory, crediting the reporter unless they prefer otherwise.
 
 Helpful to include: what is affected (server, Windows client, phone profiles, tools), how to
 reproduce it, and what an attacker gains. Please do not test against servers you do not run
