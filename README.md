@@ -95,6 +95,8 @@ It is on by default (`fortress.ps1 killswitch off` disarms it, `killswitch on` a
 
 So when the tunnel core crashes or restarts, other programs have no way out until it is back; nothing leaves "around" the VPN. One limit: a program that Windows Firewall already allows by a rule of its own (some Windows services and store apps come with such rules; `Get-NetFirewallRule -Direction Outbound -Action Allow -Enabled True` lists them) is not stopped by the default block. The core runs as a Windows service that restarts 2 seconds after every crash (back within about 3 seconds, even after several crashes in a row). When the rules change, new ones are added before old ones are removed, so there is never a gap. **Off** puts the firewall back exactly as it was.
 
+The firewall's block stops new connections only; a TCP connection a program opened before Full or Traffic started would keep sending outside the tunnel. So once the tunnel works, `fortress.ps1` resets every IPv4 TCP connection that does not go through the tunnel (local network, the server's address and the tunnel programs are left alone), and the programs reconnect through the tunnel. The start's output says how many were reset. Limits: IPv6 TCP connections and UDP sockets (QUIC) opened before the start cannot be reset this way and end by themselves.
+
 ### Secrets and the vault
 Everything secret (VPN keys, passwords, device logins, TLS private keys, the AdGuard login) exists on the server **only in RAM**, in a small `tmpfs`. On disk there is only one encrypted file, the vault (AES-256-GCM, with a key made from your passphrase). Swap to disk and crash dumps are off, so RAM never spills onto the disk.
 

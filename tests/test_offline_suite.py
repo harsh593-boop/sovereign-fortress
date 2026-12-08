@@ -18,7 +18,7 @@ import io
 import json
 import datetime
 import functools
-import http.server
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import os
 import pathlib
@@ -1525,8 +1525,8 @@ class KeyRotationTests(unittest.TestCase):
             self.skipTest("no sing-box binary")
         with tempfile.TemporaryDirectory() as td:
             (pathlib.Path(td) / "p.txt").write_text("params-ok", encoding="utf-8")
-            handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=td)
-            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            handler = functools.partial(SimpleHTTPRequestHandler, directory=td)
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
             threading.Thread(target=srv.serve_forever, daemon=True).start()
             try:
                 url = f"http://fortress-probe.invalid:{srv.server_address[1]}/p.txt"
@@ -1545,6 +1545,75 @@ class KeyRotationTests(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+
+class OutsideConnectionTests(unittest.TestCase):
+    """Seen live 2026-12-08 (packet capture on the Wi-Fi card in Full mode): TCP connections opened
+    before the tunnel kept running outside it. Full and Traffic now reset them, so programs
+    reconnect through the tunnel."""
+
+    PS1 = ROOT / "client" / "windows" / "fortress.ps1"
+    FNS = ["Test-LocalAddress", "Get-OutsideTcpConnections", "Close-OutsideConnections"]
+
+    def test_only_connections_outside_the_tunnel_are_reset(self) -> None:
+        if os.name != "nt":
+            self.skipTest("PowerShell on Windows")
+        rows = [  # local, lport, remote, rport, pid
+            ("192.168.1.5", 50001, "198.51.100.20", 443, 100),   # opened before: reset
+            ("192.168.1.5", 50002, "198.51.100.30", 443, 101),   # opened before: reset (fails here)
+            ("192.168.1.5", 50003, "203.0.113.10", 443, 102),    # the server: kept
+            ("192.168.1.5", 50004, "198.51.100.9", 443, 7),      # sing-box itself: kept
+            ("172.19.0.1", 50005, "192.0.2.34", 443, 103),    # inside the tunnel: kept
+            ("192.168.1.5", 50006, "192.168.1.20", 445, 104),    # the LAN: kept
+            ("127.0.0.1", 50007, "127.0.0.1", 9090, 105),        # loopback: kept
+            ("2001:db8::5", 50008, "2001:db8:1::1", 443, 106),    # IPv6: counted, cannot be reset
+        ]
+        objs = ",".join(f"[pscustomobject]@{{LocalAddress='{a}';LocalPort={b};RemoteAddress='{c}';RemotePort={d};OwningProcess={e}}}"
+                        for a, b, c, d, e in rows)
+        pre = ("function Get-NetIPAddress { [pscustomobject]@{IPAddress='172.19.0.1'} }\n"
+               "function Get-Process { [pscustomobject]@{Id=7} }\n"
+               f"function Get-NetTCPConnection {{ @({objs}) }}\n"
+               "$global:resets=@()\n"
+               "function Reset-TcpConnection($la,$lp,$ra,$rp) { $global:resets += \"$ra`:$rp\"; if ($ra -eq '198.51.100.30') { 87 } else { 0 } }\n")
+        call = "$s = Close-OutsideConnections '203.0.113.10'\n@{s=$s; r=@($global:resets)} | ConvertTo-Json -Compress"
+        res = _run_ps_functions(self.PS1, self.FNS, call, pre)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        out = json.loads(res.stdout.strip().splitlines()[-1])
+        self.assertEqual(out["r"], ["198.51.100.20:443", "198.51.100.30:443"])
+        self.assertEqual(out["s"], "connections opened before the tunnel: 1 reset, 1 could not be reset, 1 over IPv6 left to end by themselves")
+
+    def test_reset_happens_once_the_tunnel_works(self) -> None:
+        src = self.PS1.read_text(encoding="utf-8")
+        apply = src[src.index("function Apply-Mode("):src.index("function Test-LocalAddress(")]
+        ok_path = apply[apply.index('Step-Exclusive "${Mode}: kill switch and status"'):]
+        self.assertLess(ok_path.index("Enable-KillSwitch"), ok_path.index("Close-OutsideConnections"),
+                        "new connections are blocked outside the tunnel before the old ones are reset")
+        self.assertLess(apply.index("if ($problem)"), apply.index("Close-OutsideConnections"), "only once the tunnel works")
+
+    def test_reset_really_ends_a_connection(self) -> None:
+        """The SetTcpEntry call itself, on a loopback connection (needs an elevated prompt)."""
+        if os.name != "nt":
+            self.skipTest("PowerShell on Windows")
+        import ctypes
+        if not ctypes.windll.shell32.IsUserAnAdmin():
+            self.skipTest("resetting a TCP connection needs administrator rights")
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        cli = socket.create_connection(srv.getsockname(), timeout=10)
+        conn, _ = srv.accept()
+        try:
+            la, lp = cli.getsockname()
+            ra, rp = srv.getsockname()
+            res = _run_ps_functions(self.PS1, ["Reset-TcpConnection"], f"Reset-TcpConnection '{la}' {lp} '{ra}' {rp}")
+            self.assertEqual(res.stdout.strip().splitlines()[-1:], ["0"], res.stderr)
+            with self.assertRaises(OSError):
+                cli.sendall(b"x")
+                cli.recv(1)
+                cli.sendall(b"x")
+        finally:
+            for s in (cli, conn, srv):
+                s.close()
 
 
 class FailedStartKillSwitchTests(unittest.TestCase):

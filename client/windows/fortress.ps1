@@ -1066,12 +1066,16 @@ function Apply-Mode([string]$Mode) {
 
         Step-Exclusive "${Mode}: kill switch and status"
         Enable-KillSwitch
+        # Connections that programs opened before the tunnel would carry on outside it: reset them,
+        # so they reconnect through the tunnel.
+        $closed = $(try { Close-OutsideConnections ([string]$p.server_ipv4) } catch { "connections opened before the tunnel: not checked ($($_.Exception.Message))" })
         Set-Content -Path $StateMode -Value $Mode -NoNewline
         $script:TrafficStrictRoute = if ($Mode -eq 'traffic') { $strict } else { $null }
         Write-PublicStatus $Mode
 
         Clear-DnsClientCache -ErrorAction SilentlyContinue
         Write-Output "Sovereign Fortress active mode: $Mode$(if ($Mode -eq 'traffic') { " (DNS left to this PC; strict_route=$($strict.ToString().ToLower()))" })"
+        Write-Output "  $closed"
     } catch {
         $err = $_
         if ($stopped -and -not $handled) {
@@ -1086,6 +1090,63 @@ function Apply-Mode([string]$Mode) {
         Write-PublicStatus (Get-CurrentMode) ("Switch to '$Mode' failed: " + $err.Exception.Message)
         throw $err
     }
+}
+
+function Test-LocalAddress([string]$Address) {
+    # The LAN, loopback, link-local and similar: never a destination on the internet.
+    $ip = $null
+    if (-not [System.Net.IPAddress]::TryParse(($Address -replace '%.*$', ''), [ref]$ip)) { return $true }
+    if ([System.Net.IPAddress]::IsLoopback($ip) -or $ip.IsIPv6LinkLocal -or $ip.IsIPv6SiteLocal -or $ip.IsIPv6Multicast) { return $true }
+    $b = $ip.GetAddressBytes()
+    if ($ip.AddressFamily -eq 'InterNetworkV6') {
+        if ($ip.IsIPv4MappedToIPv6) { return (Test-LocalAddress $ip.MapToIPv4().ToString()) }
+        return (($b[0] -band 0xFE) -eq 0xFC) -or ($b | Where-Object { $_ -ne 0 }).Count -eq 0   # ULA, ::
+    }
+    return ($b[0] -eq 10) -or ($b[0] -eq 172 -and $b[1] -ge 16 -and $b[1] -le 31) -or ($b[0] -eq 192 -and $b[1] -eq 168) -or
+        ($b[0] -eq 169 -and $b[1] -eq 254) -or ($b[0] -eq 100 -and $b[1] -ge 64 -and $b[1] -le 127) -or ($b[0] -eq 0) -or ($b[0] -ge 224)
+}
+
+function Get-OutsideTcpConnections([string]$ServerIpv4) {
+    # TCP connections that were opened before the tunnel came up and still run outside it: Windows
+    # keeps sending them from the network card's address (strong host model), around the tunnel
+    # and the kill switch, whose block applies to new connections only (seen live 2026-12-08).
+    # Not: the tunnel itself (sing-box, wstunnel), connections inside the tunnel, the LAN.
+    $tun = @(Get-NetIPAddress -InterfaceAlias 'fortress0' -ErrorAction SilentlyContinue | ForEach-Object { $_.IPAddress -replace '%.*$', '' })
+    $ours = @(Get-Process -Name 'sing-box', 'wstunnel' -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+    @(Get-NetTCPConnection -State Established -ErrorAction SilentlyContinue | Where-Object {
+        ($tun -notcontains ($_.LocalAddress -replace '%.*$', '')) -and [string]$_.RemoteAddress -ne $ServerIpv4 -and
+        ($ours -notcontains $_.OwningProcess) -and -not (Test-LocalAddress ([string]$_.RemoteAddress))
+    })
+}
+
+function Reset-TcpConnection([string]$LocalAddress, [int]$LocalPort, [string]$RemoteAddress, [int]$RemotePort) {
+    # Windows' SetTcpEntry(DELETE_TCB): the connection ends with a reset and the program opens a
+    # new one, which now goes through the tunnel. IPv4 only: Windows offers no such call for IPv6.
+    if (-not ('Fortress.TcpReset' -as [type])) {
+        Add-Type -Namespace Fortress -Name TcpReset -UsingNamespace System.Net -MemberDefinition @'
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+public struct MibTcpRow { public uint State, LocalAddr, LocalPort, RemoteAddr, RemotePort; }
+[System.Runtime.InteropServices.DllImport("iphlpapi.dll")] static extern int SetTcpEntry(ref MibTcpRow row);
+static uint Addr(string a) { return System.BitConverter.ToUInt32(IPAddress.Parse(a).GetAddressBytes(), 0); }
+static uint Port(int p) { return (uint)(ushort)IPAddress.HostToNetworkOrder(unchecked((short)p)); }
+public static int Reset(string la, int lp, string ra, int rp) {
+    var row = new MibTcpRow { State = 12, LocalAddr = Addr(la), LocalPort = Port(lp), RemoteAddr = Addr(ra), RemotePort = Port(rp) };
+    return SetTcpEntry(ref row);
+}
+'@
+    }
+    return [Fortress.TcpReset]::Reset($LocalAddress, $LocalPort, $RemoteAddress, $RemotePort)
+}
+
+function Close-OutsideConnections([string]$ServerIpv4) {
+    # Full/Traffic: every connection must run through the tunnel, also those opened before it.
+    $reset, $failed, $v6 = 0, 0, 0
+    foreach ($c in (Get-OutsideTcpConnections $ServerIpv4)) {
+        $la, $ra = ([string]$c.LocalAddress -replace '%.*$', ''), [string]$c.RemoteAddress
+        if ($la.Contains(':') -or $ra.Contains(':')) { $v6++; continue }
+        if ((Reset-TcpConnection $la ([int]$c.LocalPort) $ra ([int]$c.RemotePort)) -eq 0) { $reset++ } else { $failed++ }
+    }
+    return "connections opened before the tunnel: $reset reset$(if ($failed) { ", $failed could not be reset" })$(if ($v6) { ", $v6 over IPv6 left to end by themselves" })"
 }
 
 function Stop-FailedStart([string]$Mode, [string]$Problem) {

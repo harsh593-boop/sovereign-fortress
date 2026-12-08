@@ -215,6 +215,8 @@ The kill switch is armed by default (`killswitch off` disarms it). When armed, i
 
 Windows Firewall gives block rules precedence over allow rules. Using "default block + allow list" rather than explicit block rules means that no other program can bypass the tunnel, even while the core restarts. When the rule set changes, new rules are added before old ones are removed, so there is no unprotected gap. The previous firewall defaults are restored on Off.
 
+The default block applies to new flows only; a TCP connection opened before the start keeps leaving by the physical adapter (Windows' strong host model keeps its source address). Once the tunnel works, the start therefore resets every IPv4 TCP connection whose local address is not the tunnel's, except local-network peers, the server's own address and the tunnel programs (`SetTcpEntry` with state `DELETE_TCB`); programs reconnect through the tunnel. Windows offers no such call for IPv6 TCP or for UDP, so those sockets end by themselves.
+
 ### 4.5 Start-up and self-healing
 The `autostart` task runs at boot as SYSTEM, waits for a physical network adapter to be up, and starts the last chosen mode. It then checks the mode every 10 seconds:
 - **After three failed checks in a row**, it restarts the tunnel, at most once a minute. The kill switch stays armed meanwhile.
