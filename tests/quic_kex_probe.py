@@ -179,12 +179,15 @@ class QuicKexRelay:
             self.dcid = data[6:6 + data[5]]
         if not self.dcid or (self.client_groups and self.server_group):
             return
-        if side == "server" and data and data[0] & 0x80 and (data[0] >> 4) & 3 == 3:
+        if side == "server" and len(data) > 6 and data[0] & 0x80 and (data[0] >> 4) & 3 == 3 \
+                and data[1:5] == b"\x00\x00\x00\x01":
             # Retry (QUIC v1, RFC 9000 17.2.5): the client starts again with the server's new
             # connection ID, which also changes the Initial keys (RFC 9001 5.2). Large public
-            # resolvers send one; without this the server's choice could not be read.
+            # resolvers send one; without this the server's choice could not be read. Version 1
+            # only: scrambled packets (Salamander) look random and must never be taken for one.
             d = 6 + data[5]
-            self.dcid, self._c, self._s = data[d + 1:d + 1 + data[d]], [], []
+            if d < len(data) and data[d] <= 20 and d + 1 + data[d] <= len(data):
+                self.dcid, self._c, self._s = data[d + 1:d + 1 + data[d]], [], []
             return
         try:
             frames = initial_crypto(data, self.dcid, side)
@@ -198,13 +201,20 @@ class QuicKexRelay:
             elif kind == "server" and groups and not is_client:
                 self.server_group = groups[0]
 
+    def _safe_read(self, data: bytes, side: str) -> None:
+        # Reading is best effort; relaying must never stop because a packet could not be read.
+        try:
+            self._read(data, side)
+        except Exception:  # noqa: BLE001
+            pass
+
     def _down(self) -> None:
         while not self._stop:
             try:
                 data = self.up.recv(65536)
             except OSError:
                 return
-            self._read(data, "server")
+            self._safe_read(data, "server")
             if self.client_addr:
                 self.sock.sendto(data, self.client_addr)
 
@@ -215,7 +225,7 @@ class QuicKexRelay:
             except OSError:
                 return
             self.client_addr = addr
-            self._read(data, "client")
+            self._safe_read(data, "client")
             try:
                 self.up.send(data)
             except OSError:
