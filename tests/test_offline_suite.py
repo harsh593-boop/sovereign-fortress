@@ -1547,6 +1547,92 @@ class KeyRotationTests(unittest.TestCase):
                 srv.server_close()
 
 
+class NetworkCardBlockTests(unittest.TestCase):
+    """Seen live 2026-12-08: while Full started, programs that Windows Firewall allows by rules of
+    their own (and Windows' DNS client, by its built-in rule) sent outside the tunnel; the default
+    block does not stop them. Full now adds a BLOCK rule on the physical cards for every address
+    except the server, the LAN and special ranges (block rules beat allow rules)."""
+
+    PS1 = ROOT / "client" / "windows" / "fortress.ps1"
+
+    @staticmethod
+    def _ranges(text: list[str]) -> list[tuple]:
+        out = []
+        for r in text:
+            a, _, b = r.partition("-")
+            out.append((ipaddress.ip_address(a), ipaddress.ip_address(b or a)))
+        return out
+
+    def _inside(self, ranges, addr: str) -> bool:
+        a = ipaddress.ip_address(addr)
+        return any(lo.version == a.version and lo <= a <= hi for lo, hi in ranges)
+
+    def test_outside_ranges_are_the_exact_complement(self) -> None:
+        keep4 = ["203.0.113.10/32", "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+                 "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/3", "198.51.100.7/24"]
+        keep6 = ["::/127", "fe80::/10", "fc00::/7", "ff00::/8"]
+        call = ("@{ v4 = @(Get-OutsideRanges @('" + "','".join(keep4) + "') 4); v6 = @(Get-OutsideRanges @('"
+                + "','".join(keep6) + "') 6) } | ConvertTo-Json -Compress")
+        res = _run_ps_functions(self.PS1, ["Get-OutsideRanges"], call)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        out = json.loads(res.stdout.strip().splitlines()[-1])
+        for fam, keep, total in ((out["v4"], keep4, 2 ** 32), (out["v6"], keep6, 2 ** 128)):
+            rng = self._ranges(fam)
+            nets = [ipaddress.ip_network(k, strict=False) for k in keep]
+            # disjoint from every kept prefix, and together they cover the whole address space
+            for lo, hi in rng:
+                for n in nets:
+                    self.assertFalse(int(lo) <= int(n[-1]) and int(n[0]) <= int(hi), f"{lo}-{hi} overlaps {n}")
+            merged = sorted({(int(n[0]), int(n[-1])) for n in nets})
+            kept, end = 0, -1
+            for a, b in merged:
+                if b > end:
+                    kept += b - max(a, end + 1) + 1
+                    end = b
+            self.assertEqual(sum(int(hi) - int(lo) + 1 for lo, hi in rng) + kept, total)
+        v4, v6 = self._ranges(out["v4"]), self._ranges(out["v6"])
+        for addr, blocked in (("8.8.8.8", True), ("1.1.1.1", True), ("203.0.113.9", True), ("203.0.113.11", True),
+                              ("203.0.113.10", False), ("198.51.100.200", False), ("192.168.1.5", False),
+                              ("100.64.0.1", False), ("255.255.255.255", False), ("239.255.255.250", False)):
+            self.assertEqual(self._inside(v4, addr), blocked, addr)
+        for addr, blocked in (("2001:db8::1", True), ("2606:4700::1111", True), ("fe80::1", False),
+                              ("fd00::1", False), ("ff02::1", False), ("::1", False)):
+            self.assertEqual(self._inside(v6, addr), blocked, addr)
+
+    def _spec(self, mode: str, choice: str, cards: str = "@([pscustomobject]@{Name='Wi-Fi'})") -> dict | None:
+        with tempfile.TemporaryDirectory() as td:
+            params = pathlib.Path(td) / "params.json"
+            params.write_text(json.dumps(CDN_PARAMS), encoding="utf-8")
+            pre = (f"$ParamsPath = '{params}'; $FwGroup = 'SovereignFortress KS'\n"
+                   "$ProtocolChoices = @('auto', 'stealth', 'quantum-safe', 'vless-reality', 'hy2-std', 'tuic-v5', 'ss2022', 'hy2-sal', 'anytls', 'cdn-vmess', 'wg', 'wg-tcp')\n"
+                   f"function Get-ProtocolChoice {{ '{choice}' }}\n"
+                   f"function Get-NetAdapter {{ {cards} }}\n"
+                   "function Get-NetIPAddress { @([pscustomobject]@{IPAddress='198.51.100.7'; PrefixLength=24; AddressFamily='IPv4'},"
+                   " [pscustomobject]@{IPAddress='fe80::5%7'; PrefixLength=64; AddressFamily='IPv6'}) }\n")
+            res = _run_ps_functions(self.PS1, ["Get-OutsideBlockSpec", "Get-OutsideRanges", "Resolve-Protocol", "Test-WgParams"],
+                                    f"$s = Get-OutsideBlockSpec '{mode}'; if ($s) {{ $s | ConvertTo-Json -Compress }} else {{ 'none' }}", pre)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            last = res.stdout.strip().splitlines()[-1]
+            return None if last == "none" else json.loads(last)
+
+    def test_full_blocks_the_card_for_everything_but_the_server(self) -> None:
+        s = self._spec("full", "quantum-safe")
+        self.assertIsNotNone(s)
+        self.assertEqual((s["Action"], s["Direction"], s["InterfaceAlias"]), ("Block", "Outbound", ["Wi-Fi"]))
+        rng = self._ranges(s["RemoteAddress"])
+        server = CDN_PARAMS["server_ipv4"]
+        self.assertFalse(self._inside(rng, server), "the tunnel itself")
+        self.assertFalse(self._inside(rng, "198.51.100.42"), "the card's own subnet (LAN)")
+        self.assertTrue(self._inside(rng, "45.90.28.119"), "a public DNS server")
+        self.assertTrue(self._inside(rng, "2001:db8::1"))
+
+    def test_no_card_block_where_traffic_must_leave_the_card(self) -> None:
+        self.assertIsNone(self._spec("traffic", "quantum-safe"), "Traffic: DNS leaves this PC's own way")
+        for choice in ("auto", "stealth", "cdn-vmess"):
+            self.assertIsNone(self._spec("full", choice), f"{choice}: the backup route's CDN addresses are not known")
+        self.assertIsNone(self._spec("full", "quantum-safe", "@()"), "never a block rule without an interface")
+
+
 class OutsideConnectionTests(unittest.TestCase):
     """Seen live 2026-12-08 (packet capture on the Wi-Fi card in Full mode): TCP connections opened
     before the tunnel kept running outside it. Full and Traffic now reset them, so programs
@@ -1588,16 +1674,32 @@ class OutsideConnectionTests(unittest.TestCase):
         ok_path = apply[apply.index('Step-Exclusive "${Mode}: kill switch and status"'):]
         self.assertLess(ok_path.index("Enable-KillSwitch"), ok_path.index("Close-OutsideConnections"),
                         "new connections are blocked outside the tunnel before the old ones are reset")
-        self.assertLess(apply.index("if ($problem)"), apply.index("Close-OutsideConnections"),
-                        "only once the tunnel works (reset earlier, programs with their own firewall rules reconnect outside)")
+        self.assertLess(apply.index("if ($problem)"), apply.index("$closed = $(try { Close-OutsideConnections"),
+                        "without the card block: only once the tunnel works (earlier, programs with their own firewall rules reconnect outside)")
 
     def test_reset_count_is_logged(self) -> None:
         """The start runs as a scheduled task whose output nobody sees: the count goes to the
         start-up log (counts only, no addresses), so a live run can show what was reset."""
         src = self.PS1.read_text(encoding="utf-8")
         apply = src[src.index("function Apply-Mode("):src.index("function Test-LocalAddress(")]
-        ok_path = apply[apply.index("Close-OutsideConnections"):apply.index("$err = $_", apply.index("Close-OutsideConnections"))]
-        self.assertRegex(ok_path, r'Write-AutostartLog "\$\{Mode\}: \$closed"')
+        at = apply.index("$closed = $(try { Close-OutsideConnections")
+        ok_path = apply[at:apply.index("$err = $_", at)]
+        self.assertRegex(ok_path, r'Write-AutostartLog "\$\{Mode\}: .*\$closedEarly.*\$closed"')
+
+    def test_full_resets_as_soon_as_the_card_block_is_up(self) -> None:
+        """With Full's network-card block (block beats allow) programs cannot reconnect outside,
+        so old connections are reset right when the block goes up; without it, only later."""
+        src = self.PS1.read_text(encoding="utf-8")
+        apply = src[src.index("function Apply-Mode("):src.index("function Test-LocalAddress(")]
+        start = apply[apply.index('Step-Exclusive "${Mode}: stop the old tunnel"'):apply.index("Stop-FortressCore")]
+        self.assertIn("Enable-KillSwitch $Mode", start, "the block for the mode being started")
+        early = start[start.index("Enable-KillSwitch $Mode"):]
+        self.assertRegex(early, r"\$closedEarly = if \(@\(Get-NetFirewallRule -Group \$FwGroup .*'Block' \}\)\.Count\) \{\s*"
+                                r"\$\(try \{ Close-OutsideConnections")
+        ok_path = apply[apply.index('Step-Exclusive "${Mode}: kill switch and status"'):]
+        self.assertIn("Enable-KillSwitch $Mode", ok_path)
+        failed = src[src.index("function Stop-FailedStart("):src.index("\nfunction ", src.index("function Stop-FailedStart(") + 1)]
+        self.assertIn("Enable-KillSwitch $Mode", failed, "a failed Full start keeps the card block too")
 
     def test_reset_really_ends_a_connection(self) -> None:
         """The SetTcpEntry call itself, on a loopback connection (needs an elevated prompt)."""
@@ -4221,7 +4323,8 @@ class WindowsFailClosedTests(unittest.TestCase):
         if os.name != "nt":
             self.skipTest("PowerShell on Windows")
         res = _run_ps_function(self.PS1, "Get-KillSwitchRuleSpecs", "Get-KillSwitchRuleSpecs | ConvertTo-Json -Depth 4",
-                               "$InstallDir='C:\\Program Files\\SovereignFortress'; $FwGroup='SovereignFortress-KillSwitch'")
+                               "$InstallDir='C:\\Program Files\\SovereignFortress'; $FwGroup='SovereignFortress-KillSwitch'\n"
+                               "function Get-OutsideBlockSpec($m) { $null }   # Full's card block: NetworkCardBlockTests")
         self.assertEqual(res.returncode, 0, res.stderr)
         rules = json.loads(res.stdout)
         self.assertTrue(all(r["Action"] == "Allow" and r["Direction"] == "Outbound" for r in rules))
@@ -4264,7 +4367,7 @@ class WindowsFailClosedTests(unittest.TestCase):
         apply = self._body("Apply-Mode")
         # Armed: the block goes up before the old tunnel stops and the new one starts, so nothing
         # leaves outside a tunnel during a start (a failed start keeps it: Stop-FailedStart).
-        first = apply.index("        Enable-KillSwitch\r\n" if "\r\n" in apply else "        Enable-KillSwitch\n")
+        first = apply.index("        Enable-KillSwitch $Mode\r\n" if "\r\n" in apply else "        Enable-KillSwitch $Mode\n")
         self.assertLess(apply.index("$stopped = $true"), first)
         self.assertLess(first, apply.index("Stop-FortressCore"))
         self.assertLess(first, apply.index("Start-FortressCore"))
@@ -5761,9 +5864,10 @@ class CdnFallbackTests(unittest.TestCase):
     def _client_profiles(self, params: dict, windows_protocol: str | None = None) -> list[tuple[str, dict]]:
         portal = _load_mod("fortress_portal_f6p", ROOT / "server" / "fortress-portal.py")
         sync = _load_mod("fortress_sync_f6p", ROOT / "tools" / "fortress_sync.py")
-        out = [(f"portal {m}", portal.build_singbox_client_config(params, m)) for m in ("full", "traffic")]
+        proto = windows_protocol or sync.DEFAULT_PROTOCOL
+        out = [(f"portal {m}", portal.build_singbox_client_config(params, m, "direct", proto)) for m in ("full", "traffic")]
         with tempfile.TemporaryDirectory() as td:
-            sync.render_configs_local(params, pathlib.Path(td), protocol=windows_protocol or sync.DEFAULT_PROTOCOL)
+            sync.render_configs_local(params, pathlib.Path(td), protocol=proto)
             for m in ("full", "traffic"):
                 txt = (pathlib.Path(td) / f"{m}.json").read_text(encoding="utf-8")
                 self.assertNotIn("__CDN_", txt, f"windows {m}: CDN placeholders filled or removed")
@@ -5848,8 +5952,8 @@ class CdnFallbackTests(unittest.TestCase):
                     v.render_configs(sec2)
 
     def test_client_profiles_carry_the_backup_route_last(self) -> None:
-        # Windows with 'auto' chosen: its automatic groups hold the backup route only while the
-        # choice uses it (test_windows_start_tests_nothing_dialed_by_name).
+        # Profiles made for 'auto': automatic groups hold the backup route only while the choice
+        # uses it (test_windows_start_tests_nothing_dialed_by_name).
         for label, cfg in self._client_profiles(CDN_PARAMS, "auto"):
             for group in ("proxy", "auto", "stealth"):
                 g = next(o for o in cfg["outbounds"] if o["tag"] == group)
@@ -6187,12 +6291,14 @@ class ProtocolPickerTests(unittest.TestCase):
                 pq = ["hy2-std", "tuic-v5", "hy2-sal", *(["anytls"] if "anytls" in members else [])]
                 self.assertEqual((g["pq-fastest"]["outbounds"], g["pq-fastest"]["tolerance"], g["pq-fastest"]["interval"]),
                                  (pq, 80, "1m"), label)
-                # auto: post-quantum first, then Reality, then the backup route; never Shadowsocks-2022
+                # auto: post-quantum first, then Reality, then the backup route; never Shadowsocks-2022.
+                # The backup route only in profiles made for auto/stealth/it (phones here: quantum-safe).
+                tested_cdn = ["cdn-vmess"] if "cdn-vmess" in members and not phone else []
                 self.assertEqual((g["auto"]["outbounds"], g["auto"]["tolerance"], g["auto"]["interval"]),
-                                 (["pq-fastest", "vless-reality", *(["cdn-vmess"] if "cdn-vmess" in members else [])],
+                                 (["pq-fastest", "vless-reality", *tested_cdn],
                                   portal.PRIORITY_TOLERANCE, "1m"), label)
                 # stealth: only what looks like ordinary HTTPS, VLESS-Reality first, the backup route next
-                want = ["vless-reality", *(["cdn-vmess"] if "cdn-vmess" in members else [])]
+                want = ["vless-reality", *tested_cdn]
                 self.assertEqual(g["stealth"]["outbounds"], want, label)
                 self.assertEqual(g["stealth"]["tolerance"], portal.STEALTH_TOLERANCE, label)
                 # quantum-safe: only post-quantum; WireGuard (pre-shared key) only as the last resort
@@ -6213,9 +6319,12 @@ class ProtocolPickerTests(unittest.TestCase):
         the tunnel and opened a VMess test connection through the CDN. Windows renders the profile
         again on every protocol switch, so the relay is in those groups only when the choice uses it."""
         sync = _load_mod("fortress_sync_f7cdn", ROOT / "tools" / "fortress_sync.py")
+        portal = _load_mod("fortress_portal_f7cdn", ROOT / "server" / "fortress-portal.py")
         uses_cdn = ("auto", "stealth", "cdn-vmess")
         for choice in sync.PROTOCOL_CHOICES:
-            for label, cfg in self._windows(CDN_PARAMS, choice):
+            phones = [(f"portal {m} {c}", portal.for_core(portal.build_singbox_client_config(CDN_PARAMS, m, "direct", choice), c))
+                      for m in ("full", "traffic") for c in ("1.14", "1.12")]
+            for label, cfg in self._windows(CDN_PARAMS, choice) + phones:
                 with self.subTest(choice=choice, profile=label):
                     g = self._groups(cfg)
                     self.assertIn("cdn-vmess", g["proxy"]["outbounds"], "still a manual pick")

@@ -1,4 +1,4 @@
-﻿# Copyright (c) 2026 the owner of this repository. All rights reserved.
+# Copyright (c) 2026 the owner of this repository. All rights reserved.
 # SPDX-License-Identifier: LicenseRef-PolyForm-Strict-1.0.0 -- see LICENSE and NOTICE.
 # No commercial or corporate use, redistribution or modification without written permission.
 #Requires -Version 5.1
@@ -344,7 +344,7 @@ function Test-KillSwitchEnabled {
     return ([string]$v).Trim() -ne 'off'
 }
 
-function Get-KillSwitchRuleSpecs {
+function Get-KillSwitchRuleSpecs([string]$Mode = '') {
     # B8: with DefaultOutboundAction=Block, only these may leave the machine. Windows Firewall
     # lets block rules win over allow rules, so the kill switch is "default block + allow list".
     # Loopback needs no rule: Windows Firewall never filters it (and rejects loopback addresses).
@@ -362,7 +362,61 @@ function Get-KillSwitchRuleSpecs {
             'ff02::1', 'ff02::2', 'ff02::fb', 'ff02::1:2', 'ff02::1:3') },
         @{ DisplayName = 'SovereignFortress KS - DHCP'; Protocol = 'UDP'; LocalPort = @('68', '546'); RemotePort = @('67', '547'); Core = $true }
     )
-    return $specs | ForEach-Object { $_ + $common }
+    $specs = @($specs | ForEach-Object { $_ + $common })
+    $block = Get-OutsideBlockSpec $Mode
+    if ($block) { $specs += $block }
+    return $specs
+}
+
+function Get-OutsideBlockSpec([string]$Mode) {
+    # Full mode: a BLOCK rule on the physical network cards for every address except the server,
+    # the LAN and special ranges. Block rules beat allow rules, so this also stops programs that
+    # Windows Firewall allows by rules of their own (some services, store apps, Windows' DNS
+    # client): seen live 2026-12-08 sending outside while the tunnel started. Full sends nothing
+    # else out of the card (its only 'direct' routes are the server and private ranges). Not in
+    # Traffic (its DNS leaves this PC's own way), and not while the choice can use the backup route
+    # (its CDN addresses are not known in advance).
+    if ($Mode -ne 'full' -or -not (Test-Path $ParamsPath)) { return $null }
+    $p = Get-Content -Path $ParamsPath -Raw | ConvertFrom-Json
+    $server = [string]$p.server_ipv4
+    if ($server -notmatch '^\d{1,3}(\.\d{1,3}){3}$') { return $null }
+    if ((Resolve-Protocol (Get-ProtocolChoice) ([bool][string]$p.cdn_host) (Test-WgParams $p) ([bool][string]$p.anytls_host)) -in @('auto', 'stealth', 'cdn-vmess')) { return $null }
+    $cards = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.Name } | Where-Object { $_ })
+    if ($cards.Count -eq 0) { return $null }   # never a block rule without an interface: it would hit the tunnel too
+    $keep4 = @("$server/32", '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16', '172.16.0.0/12',
+        '192.168.0.0/16', '224.0.0.0/3')
+    $keep6 = @('::/127', 'fe80::/10', 'fc00::/7', 'ff00::/8')
+    foreach ($a in @(Get-NetIPAddress -InterfaceAlias $cards -ErrorAction SilentlyContinue)) {
+        $ip = ([string]$a.IPAddress) -replace '%.*$', ''
+        if ($a.AddressFamily -eq 'IPv4') { $keep4 += "$ip/$($a.PrefixLength)" } elseif ($a.PrefixLength -lt 128) { $keep6 += "$ip/$($a.PrefixLength)" }
+    }
+    return @{ DisplayName = 'SovereignFortress KS - nothing else leaves the network card (Full)'; Group = $FwGroup; Direction = 'Outbound';
+        Action = 'Block'; Profile = 'Any'; InterfaceAlias = $cards; RemoteAddress = @((Get-OutsideRanges $keep4 4) + (Get-OutsideRanges $keep6 6)) }
+}
+
+function Get-OutsideRanges([string[]]$Keep, [int]$Family) {
+    # Every address of the family that is in none of the $Keep prefixes, as 'first-last' ranges.
+    Add-Type -AssemblyName System.Numerics
+    $bits = if ($Family -eq 4) { 32 } else { 128 }
+    $toInt = { param([string]$s) $b = [System.Net.IPAddress]::Parse($s).GetAddressBytes(); [array]::Reverse($b); [System.Numerics.BigInteger]::new([byte[]]($b + 0)) }
+    $toIp = { param($n)
+        $b = $n.ToByteArray(); $len = $bits / 8
+        $b = [byte[]](@($b) + @(0) * $len)[0..($len - 1)]; [array]::Reverse($b); ([System.Net.IPAddress]::new([byte[]]$b)).ToString() }
+    $iv = foreach ($c in $Keep) {
+        $addr, $len = $c.Split('/'); $len = [int]$len
+        $size = [System.Numerics.BigInteger]::Pow(2, $bits - $len)
+        $start = (& $toInt $addr) / $size * $size
+        , @($start, ($start + $size - 1))
+    }
+    $iv = @($iv | Sort-Object { $_[0] })
+    $out = @(); $next = [System.Numerics.BigInteger]::Zero
+    $max = [System.Numerics.BigInteger]::Pow(2, $bits) - 1
+    foreach ($r in $iv) {
+        if ($r[0] -gt $next) { $out += "$(& $toIp $next)-$(& $toIp ($r[0] - 1))" }
+        if ($r[1] + 1 -gt $next) { $next = $r[1] + 1 }
+    }
+    if ($next -le $max) { $out += "$(& $toIp $next)-$(& $toIp $max)" }
+    return $out
 }
 
 function Add-KillSwitchRule([hashtable]$Spec) {
@@ -468,10 +522,12 @@ function Restore-BrowserDoh {
     Remove-Item -Path $DohBackup -Force -ErrorAction SilentlyContinue
 }
 
-function Enable-KillSwitch {
-    # Opt-in (default off). When off, the tunnel relies on sing-box's routes and its in-memory
-    # WFP filters, which vanish if sing-box dies; the service restarts it within seconds.
+function Enable-KillSwitch([string]$Mode = '') {
+    # On by default (only 'killswitch off' disarms it). Disarmed, the tunnel relies on sing-box's
+    # routes and its in-memory WFP filters, which vanish if sing-box dies; the service restarts it.
+    # $Mode: the mode being started (default: the current one); Full adds the network-card block.
     if (-not (Test-KillSwitchEnabled)) { return }
+    if (-not $Mode) { $Mode = Get-CurrentMode }
     if (-not (Test-Path $FwBackup)) {
         $snap = @{}
         foreach ($p in Get-NetFirewallProfile -Name Domain, Private, Public) { $snap[$p.Name] = [string]$p.DefaultOutboundAction }
@@ -482,7 +538,7 @@ function Enable-KillSwitch {
     # for a moment under the still-active Block (live finding, F9).
     $old = @(Get-NetFirewallRule -Group $FwGroup -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.Name })
     try {
-        foreach ($spec in Get-KillSwitchRuleSpecs) { Add-KillSwitchRule $spec }
+        foreach ($spec in Get-KillSwitchRuleSpecs $Mode) { Add-KillSwitchRule $spec }
     } catch {
         # A core allow rule failed: take the new rules back; never switch to Block with an
         # incomplete allow list.
@@ -1016,10 +1072,13 @@ function Apply-Mode([string]$Mode) {
         # Kill switch armed: the block goes up before the tunnel starts, so nothing leaves this PC
         # outside a tunnel while it starts, nor if the start dies half-way (a failed start keeps
         # it up as well: Stop-FailedStart). Not armed: returns at once.
-        Enable-KillSwitch
-        # Old connections are reset only once the tunnel works (below), not here: tried 2026-12-08,
-        # programs that Windows Firewall allows by rules of their own reconnected at once outside
-        # the tunnel, which was more traffic outside than letting the old connections run on.
+        Enable-KillSwitch $Mode
+        # Old connections keep sending outside until reset. With Full's network-card block in place
+        # (block rules beat every allow rule) they are reset now, as their programs cannot reconnect
+        # outside; without it only once the tunnel works (below): tried 2026-12-08, programs that
+        # Windows Firewall allows by rules of their own reconnected at once outside the tunnel.
+        $closedEarly = if (@(Get-NetFirewallRule -Group $FwGroup -ErrorAction SilentlyContinue | Where-Object { [string]$_.Action -eq 'Block' }).Count) {
+            $(try { Close-OutsideConnections ([string]$p.server_ipv4) } catch { "not checked ($($_.Exception.Message))" }) }
         Stop-FortressCore
         Move-Item -Path $staged -Destination $ActiveConfig -Force
         # WireGuard over TCP: the local wstunnel client carries it to the server (TCP 8080).
@@ -1072,7 +1131,7 @@ function Apply-Mode([string]$Mode) {
         }
 
         Step-Exclusive "${Mode}: kill switch and status"
-        Enable-KillSwitch
+        Enable-KillSwitch $Mode
         # Connections that programs opened before the tunnel would carry on outside it: reset them,
         # so they reconnect through the tunnel.
         $closed = $(try { Close-OutsideConnections ([string]$p.server_ipv4) } catch { "connections opened before the tunnel: not checked ($($_.Exception.Message))" })
@@ -1083,7 +1142,7 @@ function Apply-Mode([string]$Mode) {
         Clear-DnsClientCache -ErrorAction SilentlyContinue
         Write-Output "Sovereign Fortress active mode: $Mode$(if ($Mode -eq 'traffic') { " (DNS left to this PC; strict_route=$($strict.ToString().ToLower()))" })"
         Write-Output "  $closed"
-        Write-AutostartLog "${Mode}: $closed"   # counts only, no addresses
+        Write-AutostartLog "${Mode}: $(if ($closedEarly) { "when the block went up, $closedEarly; once the tunnel worked, " })$closed"   # counts only, no addresses
     } catch {
         $err = $_
         if ($stopped -and -not $handled) {
@@ -1165,7 +1224,7 @@ function Stop-FailedStart([string]$Mode, [string]$Problem) {
     # Otherwise: Off, so a failed start never strands this PC without internet.
     if ((Test-KillSwitchEnabled) -and $Mode -in @('full', 'traffic')) {
         try {
-            Enable-KillSwitch | Out-Null
+            Enable-KillSwitch $Mode | Out-Null
             Set-Content -Path $StateMode -Value $Mode -NoNewline
             return "Could not start '$Mode': $Problem. The kill switch is blocking traffic until the tunnel works (it keeps retrying); choose Off for your normal connection. Logs: $LogDir"
         } catch {

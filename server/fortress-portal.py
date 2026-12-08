@@ -398,22 +398,28 @@ def build_singbox_client_config(p: dict, mode: str, dns_path: str = "direct", pr
     # F6: the backup route is last everywhere. It is slower than a direct protocol, so "auto"
     # picks it only when the server's own address no longer answers.
     members = [*(m for m in PROTOCOLS if m != ANYTLS_TAG or anytls), *([CDN_TAG] if cdn else [])]
-    stealth = [m for m in STEALTH_PROTOCOLS if m in members]
-    pq = [m for m in PQ_PROTOCOLS if m in members]
     wg = wireguard_endpoint(p)
+    chosen = effective_protocol(protocol, bool(cdn), bool(wg), bool(anytls))
+    # sing-box tests every urltest group when it starts, chosen or not, and the backup route is
+    # dialed by name through the CDN: in auto/stealth it would be looked up outside the tunnel and
+    # connected to at every start (seen on Windows 2026-12-08). So it is in those groups only when
+    # the profile is made for one of them or for it; it stays in the picker.
+    tested = [m for m in members if m != CDN_TAG or chosen in ("auto", "stealth", CDN_TAG)]
+    stealth = [m for m in STEALTH_PROTOCOLS if m in tested]
+    pq = [m for m in PQ_PROTOCOLS if m in members]
 
     outbounds = [
         {
             "type": "selector",
             "tag": "proxy",
             "outbounds": ["auto", "stealth", QUANTUM_TAG, *members, *([WG_TAG] if wg else [])],
-            "default": effective_protocol(protocol, bool(cdn), bool(wg), bool(anytls)),
+            "default": chosen,
             "interrupt_exist_connections": True,
         },
         # B20: checked every minute, so failover is quick. Post-quantum first (whichever of
         # them is fastest on this network, UDP or TCP), then Reality, then the backup route.
         {"type": "urltest", "tag": "auto",
-         "outbounds": [PQ_FAST_TAG, *(m for m in members if m not in PQ_PROTOCOLS and m not in NOT_IN_AUTO)],
+         "outbounds": [PQ_FAST_TAG, *(m for m in tested if m not in PQ_PROTOCOLS and m not in NOT_IN_AUTO)],
          "url": URLTEST_URL, "interval": "1m", "tolerance": PRIORITY_TOLERANCE},
         {"type": "urltest", "tag": "stealth", "outbounds": stealth, "url": URLTEST_URL, "interval": "1m",
          "tolerance": STEALTH_TOLERANCE},
@@ -821,8 +827,9 @@ class PortalHandler(BaseHTTPRequestHandler):
             cdn_note = ""
             if p.get("cdn_host"):  # F6
                 cdn_note = ("<p><strong>Backup route:</strong> the sing-box and NekoBox profiles also connect through "
-                            f"<code>{html.escape(str(p['cdn_host']))}</code> (a CDN); they switch to it "
-                            "automatically when this server's own address is blocked.</p>")
+                            f"<code>{html.escape(str(p['cdn_host']))}</code> (a CDN). A profile made for Automatic or "
+                            "Stealth switches to it by itself when this server's own address is blocked; other profiles "
+                            "keep it as a manual pick, so their app never looks the CDN name up unless you pick it.</p>")
             if p.get("traffic_login"):
                 traffic_link += (f' | <a href="{html.escape(sub_base)}?mode=traffic&dns=tunnel&format=singbox">JSON, DNS through the VPN</a> '
                                  '<em>(the same resolver, reached from the server)</em>')
