@@ -555,8 +555,14 @@ UPSTREAM_PRESETS = {
     "nextdns": "https://dns.nextdns.io/dns-query",                  # anonymous use, no filtering
     "dns4eu": "https://protective.joindns4.eu/dns-query",           # EU resolver; malware
 }
-DEFAULT_UPSTREAMS = ("quad9", "mullvad", "cloudflare", "controld")
-# The v3 default before presets: replaced by DEFAULT_UPSTREAMS on upgrade (a custom list stays).
+# Owner 2026-12-08: post-quantum only, also on the hop from this server to the DNS services.
+# Measured 2026-12-08 (a TLS 1.3 ClientHello offering X25519MLKEM768): these four agree on it;
+# quad9, mullvad, controld and dns4eu answer with classical X25519 only, so they are refused
+# until they offer it (re-measure: docs in README "Upstream DNS").
+PQ_PRESETS = ("cloudflare", "google", "adguard", "nextdns")
+DEFAULT_UPSTREAMS = ("cloudflare", "adguard", "nextdns")
+# Earlier defaults: replaced by DEFAULT_UPSTREAMS on upgrade (a custom list stays).
+CLASSICAL_DEFAULT_UPSTREAMS = ("quad9", "mullvad", "cloudflare", "controld")
 V3_FIRST_UPSTREAMS = (
     "https://dns.quad9.net/dns-query",
     "tls://dns.quad9.net",
@@ -575,6 +581,9 @@ def validate_upstreams(upstreams) -> list[str]:
         raise SystemExit("upstreams: at least one encrypted DNS upstream is required")
     for u in items:
         if u.lower() in UPSTREAM_PRESETS:
+            if u.lower() not in PQ_PRESETS:
+                raise SystemExit(f"upstream {u!r} refused: it offers no post-quantum key exchange (measured "
+                                 f"2026-12-08); use {', '.join(PQ_PRESETS)} or an encrypted DNS address")
             continue
         if not u.startswith(ENCRYPTED_SCHEMES) or not re.fullmatch(r"[A-Za-z0-9:/.\-_\[\]%{}=+~@]+", u):
             raise SystemExit(f"upstream {u!r} refused: a preset ({', '.join(UPSTREAM_PRESETS)}) or encrypted "
@@ -1045,8 +1054,15 @@ def upgrade_secrets(sec: dict) -> bool:
     if not sec.get("dns_vip"):
         sec["dns_vip"] = DEFAULT_DNS_VIP  # F1
         changed = True
-    if not sec.get("upstreams") or tuple(sec["upstreams"]) == V3_FIRST_UPSTREAMS:
+    if not sec.get("upstreams") or tuple(sec["upstreams"]) in (V3_FIRST_UPSTREAMS, CLASSICAL_DEFAULT_UPSTREAMS):
         sec["upstreams"] = list(DEFAULT_UPSTREAMS)  # B17; the first v3 default becomes the presets
+        changed = True
+    elif any(str(u).lower() in UPSTREAM_PRESETS and str(u).lower() not in PQ_PRESETS for u in sec["upstreams"]):
+        # Owner 2026-12-08: post-quantum only. A stored list keeps its post-quantum services and
+        # custom addresses; classical presets go (all gone: the defaults).
+        kept = [u for u in sec["upstreams"] if str(u).lower() not in UPSTREAM_PRESETS or str(u).lower() in PQ_PRESETS]
+        sec["upstreams"] = kept or list(DEFAULT_UPSTREAMS)
+        print(f"DNS services: classical-only presets removed; now {', '.join(sec['upstreams'])} (post-quantum).")
         changed = True
     if sec.get("acme_email") == f"admin@{sec.get('domain', '')}":
         sec["acme_email"] = ""  # P14: that address was invented by v2 and never received mail

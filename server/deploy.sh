@@ -17,8 +17,8 @@
 #   FORTRESS_SSH_USER          account allowed to run fortressctl via sudo (default: $SUDO_USER)
 #   FORTRESS_ACME_SERVER       letsencrypt (default) or letsencrypt-staging for tests
 #   FORTRESS_DNS_VIP           DNS address every tunnel uses (F1; default 10.255.255.53)
-#   FORTRESS_DNS_UPSTREAMS     comma-separated upstreams for AdGuard: presets (quad9, mullvad,
-#                              cloudflare, controld, google, adguard, nextdns, dns4eu) or encrypted
+#   FORTRESS_DNS_UPSTREAMS     comma-separated upstreams for AdGuard: presets (cloudflare,
+#                              adguard, nextdns, google: post-quantum only) or encrypted
 #                              DNS addresses (B17; empty = keep)
 #   FORTRESS_DNS_RESOLVER      spread (default): each lookup to ONE of the upstreams | recursive:
 #                              Unbound on this server, no DNS service at all (empty = keep)
@@ -789,7 +789,7 @@ if systemctl is-active --quiet systemd-resolved && [[ "${FORTRESS_SYSTEM_DOT:-1}
 # Sovereign Fortress: this server's own lookups, encrypted (DNS over TLS, certificate checked)
 # to services that validate DNSSEC; no plain fallback.
 [Resolve]
-DNS=9.9.9.9#dns.quad9.net 149.112.112.112#dns.quad9.net 1.1.1.1#cloudflare-dns.com 1.0.0.1#cloudflare-dns.com
+DNS=1.1.1.1#cloudflare-dns.com 1.0.0.1#cloudflare-dns.com 94.140.14.140#unfiltered.adguard-dns.com 94.140.14.141#unfiltered.adguard-dns.com
 DNSOverTLS=yes
 Domains=~.
 FallbackDNS=
@@ -810,7 +810,7 @@ if (( SYSTEM_DOT )); then
   if [[ "$RESOLVED_GLOBAL" == *"+DNSOverTLS"* ]] \
      && resolvectl query --cache=no api.github.com >/dev/null 2>&1 \
      && resolvectl query --cache=no acme-v02.api.letsencrypt.org >/dev/null 2>&1; then
-    echo "  this server's own DNS: DNS over TLS only (Quad9, Cloudflare)"
+    echo "  this server's own DNS: DNS over TLS only (Cloudflare, AdGuard DNS)"
   else
     echo "WARNING: DNS over TLS for this server's own lookups does not work here; put back as it was." >&2
     OVERRIDES="$(grep -lE '^[[:space:]]*(DNS|DNSOverTLS)=' /etc/systemd/resolved.conf /etc/systemd/resolved.conf.d/*.conf \

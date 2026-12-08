@@ -42,12 +42,13 @@ dns_vip = "10.255.255.53"
 # deploy.sh reads FORTRESS_DNS_RESOLVER; leaving it unset keeps the stored choice.
 dns_resolver = "spread"
 
-# The DNS services for "spread", by name or address. Names: quad9 (Swiss non-profit, no
-# IP logs), mullvad (no logs), cloudflare (logs deleted within 25 h), controld (free, no logs on
-# the free plan) - each in its malware-blocking variant - and google, adguard, nextdns, dns4eu.
-# Addresses: https:// (DoH), tls:// (DoT), quic:// (DoQ), h3:// or sdns:// only; plain DNS is
-# refused. deploy.sh reads FORTRESS_DNS_UPSTREAMS (comma-separated); unset keeps the stored list.
-upstreams = ["quad9", "mullvad", "cloudflare", "controld"]
+# The DNS services for "spread", by name or address. Names (post-quantum key exchange only, as
+# measured 2026-12-08): cloudflare (malware-blocking, logs deleted within 25 h), adguard
+# (unfiltered), nextdns (anonymous use) and google (keeps some logs). quad9, mullvad, controld and
+# dns4eu are refused: they offer classical key exchange only. Addresses: https:// (DoH), tls://
+# (DoT), quic:// (DoQ), h3:// or sdns:// only; plain DNS is refused, and an address's key exchange
+# is your choice. deploy.sh reads FORTRESS_DNS_UPSTREAMS (comma-separated); unset keeps the list.
+upstreams = ["cloudflare", "adguard", "nextdns"]
 
 # Let's Encrypt contact address. Empty (the default) registers without one: renewal
 # is automatic, you just get no expiry warning emails. deploy.sh reads FORTRESS_ACME_EMAIL

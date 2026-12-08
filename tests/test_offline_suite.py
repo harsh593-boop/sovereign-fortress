@@ -1599,39 +1599,65 @@ class NetworkCardBlockTests(unittest.TestCase):
                               ("fd00::1", False), ("ff02::1", False), ("::1", False)):
             self.assertEqual(self._inside(v6, addr), blocked, addr)
 
-    def _spec(self, mode: str, choice: str, cards: str = "@([pscustomobject]@{Name='Wi-Fi'})") -> dict | None:
+    def _spec(self, mode: str, choice: str, cards: str = "@([pscustomobject]@{Name='Wi-Fi'})", start: bool = False):
         with tempfile.TemporaryDirectory() as td:
             params = pathlib.Path(td) / "params.json"
             params.write_text(json.dumps(CDN_PARAMS), encoding="utf-8")
-            pre = (f"$ParamsPath = '{params}'; $FwGroup = 'SovereignFortress KS'\n"
+            (pathlib.Path(td) / "doh-providers.json").write_text(
+                json.dumps({"domains": ["dns.example"], "ipv4": ["45.90.28.0/24", "9.9.9.0/24"]}), encoding="utf-8")
+            pre = (f"$ParamsPath = '{params}'; $InstallDir = '{td}'; $FwGroup = 'SovereignFortress KS'\n"
                    "$ProtocolChoices = @('auto', 'stealth', 'quantum-safe', 'vless-reality', 'hy2-std', 'tuic-v5', 'ss2022', 'hy2-sal', 'anytls', 'cdn-vmess', 'wg', 'wg-tcp')\n"
                    f"function Get-ProtocolChoice {{ '{choice}' }}\n"
                    f"function Get-NetAdapter {{ {cards} }}\n"
+                   "function Resolve-DnsName { @([pscustomobject]@{Type='A'; IPAddress='192.0.2.77'}, [pscustomobject]@{Type='CNAME'; IPAddress=$null}) }\n"
                    "function Get-NetIPAddress { @([pscustomobject]@{IPAddress='198.51.100.7'; PrefixLength=24; AddressFamily='IPv4'},"
                    " [pscustomobject]@{IPAddress='fe80::5%7'; PrefixLength=64; AddressFamily='IPv6'}) }\n")
+            sw = " -StartWindow" if start else ""
             res = _run_ps_functions(self.PS1, ["Get-OutsideBlockSpec", "Get-OutsideRanges", "Resolve-Protocol", "Test-WgParams"],
-                                    f"$s = Get-OutsideBlockSpec '{mode}'; if ($s) {{ $s | ConvertTo-Json -Compress }} else {{ 'none' }}", pre)
+                                    f"$s = @(Get-OutsideBlockSpec '{mode}'{sw} | Where-Object {{ $_ }}); "
+                                    "if ($s.Count) { ConvertTo-Json -InputObject $s -Compress -Depth 4 } else { 'none' }", pre)
             self.assertEqual(res.returncode, 0, res.stderr)
             last = res.stdout.strip().splitlines()[-1]
             return None if last == "none" else json.loads(last)
 
     def test_full_blocks_the_card_for_everything_but_the_server(self) -> None:
-        s = self._spec("full", "quantum-safe")
-        self.assertIsNotNone(s)
-        self.assertEqual((s["Action"], s["Direction"], s["InterfaceAlias"]), ("Block", "Outbound", ["Wi-Fi"]))
-        rng = self._ranges(s["RemoteAddress"])
-        server = CDN_PARAMS["server_ipv4"]
-        self.assertFalse(self._inside(rng, server), "the tunnel itself")
-        self.assertFalse(self._inside(rng, "198.51.100.42"), "the card's own subnet (LAN)")
-        self.assertTrue(self._inside(rng, "45.90.28.119"), "a public DNS server")
-        self.assertTrue(self._inside(rng, "2001:db8::1"))
+        for start in (False, True):
+            specs = self._spec("full", "quantum-safe", start=start)
+            self.assertEqual(len(specs), 1)
+            s = specs[0]
+            self.assertEqual((s["Action"], s["Direction"], s["InterfaceAlias"]), ("Block", "Outbound", ["Wi-Fi"]))
+            self.assertNotIn("starts", s["DisplayName"], "Full on a direct choice: always, not lifted after the start")
+            rng = self._ranges(s["RemoteAddress"])
+            self.assertFalse(self._inside(rng, CDN_PARAMS["server_ipv4"]), "the tunnel itself")
+            self.assertFalse(self._inside(rng, "198.51.100.42"), "the card's own subnet (LAN)")
+            self.assertTrue(self._inside(rng, "45.90.28.119"), "a public DNS server")
+            self.assertTrue(self._inside(rng, "2001:db8::1"))
 
-    def test_no_card_block_where_traffic_must_leave_the_card(self) -> None:
-        self.assertIsNone(self._spec("traffic", "quantum-safe"), "Traffic: DNS leaves this PC's own way")
+    def test_traffic_and_backup_route_block_the_card_while_the_tunnel_starts(self) -> None:
+        # SPEC 1 "prohibited on the physical NIC": Traffic = Full plus this PC's own DNS; backup route = + CloudFront.
+        self.assertIsNone(self._spec("traffic", "quantum-safe"), "after the start Traffic's DNS leaves this PC's own way")
         for choice in ("auto", "stealth", "cdn-vmess"):
-            self.assertIsNone(self._spec("full", choice), f"{choice}: the backup route's CDN addresses are not known")
-        self.assertIsNone(self._spec("full", "quantum-safe", "@()"), "never a block rule without an interface")
-
+            self.assertIsNone(self._spec("full", choice), f"{choice}: lifted after the start")
+        specs = self._spec("traffic", "quantum-safe", start=True)
+        self.assertEqual(sorted(s["Protocol"] for s in specs), ["TCP", "UDP"])
+        for s in specs:
+            self.assertEqual((s["Action"], s["InterfaceAlias"]), ("Block", ["Wi-Fi"]))
+            self.assertIn("while the tunnel starts", s["DisplayName"])
+            self.assertEqual(s["RemotePort"], ["1-52", "54-852", "854-65535"], "DNS ports 53/853 stay open")
+            rng = self._ranges(s["RemoteAddress"])
+            self.assertFalse(self._inside(rng, CDN_PARAMS["server_ipv4"]))
+            self.assertFalse(self._inside(rng, "45.90.28.119"), "DoH providers stay open in Traffic")
+            self.assertTrue(self._inside(rng, "203.0.113.50"), "an ordinary site")
+        for mode in ("full", "traffic"):
+            for choice in ("auto", "cdn-vmess"):
+                specs = self._spec(mode, choice, start=True)
+                for s in specs:
+                    self.assertIn("while the tunnel starts", s["DisplayName"])
+                    rng = self._ranges(s["RemoteAddress"])
+                    self.assertFalse(self._inside(rng, "192.0.2.77"), f"{mode} {choice}: the CDN's current address")
+                    self.assertTrue(self._inside(rng, "203.0.113.50"))
+        self.assertIsNone(self._spec("full", "quantum-safe", "@()", start=True), "never a block rule without an interface")
+        self.assertIsNone(self._spec("traffic", "quantum-safe", "@()", start=True))
 
 class OutsideConnectionTests(unittest.TestCase):
     """Seen live 2026-12-08 (packet capture on the Wi-Fi card in Full mode): TCP connections opened
@@ -3173,12 +3199,14 @@ class EncryptedUpstreamTests(unittest.TestCase):
             agh = (ram / "adguard" / "AdGuardHome.yaml").read_text(encoding="utf-8")
         block = re.search(r"(?m)^  upstream_dns:\n((?:    - [^\n]*\n)+)", agh).group(1)
         self.assertEqual([ln.strip()[2:] for ln in block.splitlines()],
-                         ["https://dns.quad9.net/dns-query", "https://base.dns.mullvad.net/dns-query",
-                          "https://security.cloudflare-dns.com/dns-query", "https://freedns.controld.com/p1"])
-        # Fallback: Quad9's main service (dns11 would pass this server's subnet on, ECS).
-        self.assertIn("  fallback_dns:\n    - https://dns.quad9.net/dns-query\n", agh)
-        # Bootstrap encrypted too: no lookup leaves the server in plain text.
-        self.assertIn("  bootstrap_dns:\n    - tls://9.9.9.9\n    - tls://149.112.112.112\n    - tls://1.1.1.1\n", agh)
+                         ["https://security.cloudflare-dns.com/dns-query", "https://unfiltered.adguard-dns.com/dns-query",
+                          "https://dns.nextdns.io/dns-query"])
+        # Owner 2026-12-08: post-quantum only; fallback and bootstrap are services measured to agree
+        # on X25519MLKEM768 (Quad9's offer only classical X25519).
+        self.assertIn("  fallback_dns:\n    - https://cloudflare-dns.com/dns-query\n", agh)
+        self.assertIn("  bootstrap_dns:\n    - tls://1.1.1.1\n    - tls://1.0.0.1\n    - tls://94.140.14.140\n", agh)
+        for classical in ("quad9", "9.9.9.9", "149.112.112.112", "mullvad", "controld", "joindns4"):
+            self.assertNotIn(classical, agh)
         boot = re.search(r"(?m)^  bootstrap_dns:\n((?:    - [^\n]*\n)+)", agh).group(1)
         self.assertTrue(all(ln.strip().startswith("- tls://") for ln in boot.splitlines()), boot)
         self.assertIn("  safebrowsing_enabled: false\n", agh)
@@ -3222,22 +3250,34 @@ class DnsPrivacyTests(unittest.TestCase):
 
     def test_presets_resolve_dedupe_and_unknown_names_are_refused(self) -> None:
         vault = _load_mod("fortress_vault_dnsp_a", ROOT / "server" / "fortress-vault.py")
-        self.assertEqual(vault.validate_upstreams("Quad9, mullvad, tls://dns.example.net"),
-                         ["quad9", "mullvad", "tls://dns.example.net"])
-        self.assertEqual(vault.upstream_addresses(["quad9", "https://dns.quad9.net/dns-query", "google"]),
-                         ["https://dns.quad9.net/dns-query", "https://dns.google/dns-query"])
-        for bad in ("dns0", "quad9x", "8.8.8.8"):
+        self.assertEqual(vault.validate_upstreams("Cloudflare, nextdns, tls://dns.example.net"),
+                         ["cloudflare", "nextdns", "tls://dns.example.net"])
+        self.assertEqual(vault.upstream_addresses(["adguard", "https://unfiltered.adguard-dns.com/dns-query", "google"]),
+                         ["https://unfiltered.adguard-dns.com/dns-query", "https://dns.google/dns-query"])
+        # Owner 2026-12-08: post-quantum only; these offer classical key exchange only (measured).
+        for bad in ("dns0", "quad9x", "8.8.8.8", "quad9", "Mullvad", "controld", "dns4eu"):
             with self.subTest(bad=bad), self.assertRaises(SystemExit):
                 vault.validate_upstreams(bad)
         for name, url in vault.UPSTREAM_PRESETS.items():
             self.assertTrue(url.startswith("https://"), name)
-        self.assertEqual(vault.DEFAULT_UPSTREAMS, ("quad9", "mullvad", "cloudflare", "controld"))
+        self.assertEqual(vault.DEFAULT_UPSTREAMS, ("cloudflare", "adguard", "nextdns"))
+        self.assertTrue(set(vault.DEFAULT_UPSTREAMS) <= set(vault.PQ_PRESETS))
 
     def test_first_v3_default_becomes_the_presets_but_a_custom_list_stays(self) -> None:
         vault = _load_mod("fortress_vault_dnsp_b", ROOT / "server" / "fortress-vault.py")
         old = {**MOCK_PARAMS, "upstreams": list(vault.V3_FIRST_UPSTREAMS)}
         _quiet(vault.upgrade_secrets, old)
         self.assertEqual(old["upstreams"], list(vault.DEFAULT_UPSTREAMS))
+        classical = {**MOCK_PARAMS, "upstreams": ["quad9", "mullvad", "cloudflare", "controld"]}
+        _quiet(vault.upgrade_secrets, classical)
+        self.assertEqual(classical["upstreams"], list(vault.DEFAULT_UPSTREAMS), "the old default becomes post-quantum")
+        # The live server's list after the dnsfix stage: classical presets go, the rest stays.
+        mixed = {**MOCK_PARAMS, "upstreams": ["quad9", "cloudflare", "controld", "tls://dns.example.net"]}
+        _quiet(vault.upgrade_secrets, mixed)
+        self.assertEqual(mixed["upstreams"], ["cloudflare", "tls://dns.example.net"])
+        only = {**MOCK_PARAMS, "upstreams": ["quad9", "mullvad"]}
+        _quiet(vault.upgrade_secrets, only)
+        self.assertEqual(only["upstreams"], list(vault.DEFAULT_UPSTREAMS))
         custom = {**MOCK_PARAMS, "upstreams": ["tls://dns.quad9.net"]}
         _quiet(vault.upgrade_secrets, custom)
         self.assertEqual(custom["upstreams"], ["tls://dns.quad9.net"])
@@ -4102,6 +4142,11 @@ class StrictLoglessServerTests(unittest.TestCase):
 
     def test_os_logs_are_pruned_every_day_and_sysstat_is_off(self) -> None:
         self.assertIn("systemctl enable --now fortress-logprune.timer", self.RAM)
+        # Live 2026-12-08: /var/log/letsencrypt came back after the prune; an old certbot's timer
+        # (apt or snap) writes it. It is stopped before the first prune runs.
+        stop = self.RAM.index("systemctl disable --now certbot.timer")
+        self.assertIn("snap.certbot.renew.timer", self.RAM[stop:stop + 200])
+        self.assertLess(stop, self.RAM.index("\n/usr/local/sbin/fortress-logprune"))
         timer = re.search(r"cat >/etc/systemd/system/fortress-logprune\.timer <<'EOF'\n(.*?)\nEOF", self.RAM, re.S).group(1)
         self.assertIn("OnCalendar=daily", timer)
         self.assertIn("Persistent=true", timer, "a day missed while the server was off is caught up")
@@ -4286,9 +4331,16 @@ class NeverStrandThePcTests(unittest.TestCase):
         """Armed, it blocks before the start (no window outside a tunnel) and is applied again
         once the tunnel works (then the adapter exists for its own rule as well)."""
         apply = self._apply()
-        first = apply.index("Enable-KillSwitch")
+        first = apply.index("Enable-KillSwitch $Mode -StartWindow")
         self.assertLess(first, apply.index("Start-FortressCore"))
-        self.assertLess(apply.index("if ($problem) {"), apply.index("Enable-KillSwitch", first + 1))
+        status = apply.index('kill switch and status"')
+        self.assertLess(apply.index("if ($problem) {"), status)
+        self.assertLess(status, apply.index("Enable-KillSwitch $Mode", status))
+        # The start-window-only card block (Traffic, backup route) goes once the adapter is up,
+        # before the checks that use this PC's own DNS.
+        lift = apply.index("*while the tunnel starts*")
+        self.assertLess(apply.index("Wait-TunInterface"), lift)
+        self.assertLess(lift, apply.index('check the tunnel"'))
 
 
 class WindowsFailClosedTests(unittest.TestCase):
@@ -4324,7 +4376,7 @@ class WindowsFailClosedTests(unittest.TestCase):
             self.skipTest("PowerShell on Windows")
         res = _run_ps_function(self.PS1, "Get-KillSwitchRuleSpecs", "Get-KillSwitchRuleSpecs | ConvertTo-Json -Depth 4",
                                "$InstallDir='C:\\Program Files\\SovereignFortress'; $FwGroup='SovereignFortress-KillSwitch'\n"
-                               "function Get-OutsideBlockSpec($m) { $null }   # Full's card block: NetworkCardBlockTests")
+                               "function Get-OutsideBlockSpec($m, [switch]$StartWindow) { }   # Full's card block: NetworkCardBlockTests")
         self.assertEqual(res.returncode, 0, res.stderr)
         rules = json.loads(res.stdout)
         self.assertTrue(all(r["Action"] == "Allow" and r["Direction"] == "Outbound" for r in rules))
@@ -4367,7 +4419,7 @@ class WindowsFailClosedTests(unittest.TestCase):
         apply = self._body("Apply-Mode")
         # Armed: the block goes up before the old tunnel stops and the new one starts, so nothing
         # leaves outside a tunnel during a start (a failed start keeps it: Stop-FailedStart).
-        first = apply.index("        Enable-KillSwitch $Mode\r\n" if "\r\n" in apply else "        Enable-KillSwitch $Mode\n")
+        first = apply.index("        Enable-KillSwitch $Mode -StartWindow")
         self.assertLess(apply.index("$stopped = $true"), first)
         self.assertLess(first, apply.index("Stop-FortressCore"))
         self.assertLess(first, apply.index("Start-FortressCore"))

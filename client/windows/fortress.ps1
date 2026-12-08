@@ -344,7 +344,7 @@ function Test-KillSwitchEnabled {
     return ([string]$v).Trim() -ne 'off'
 }
 
-function Get-KillSwitchRuleSpecs([string]$Mode = '') {
+function Get-KillSwitchRuleSpecs([string]$Mode = '', [switch]$StartWindow) {
     # B8: with DefaultOutboundAction=Block, only these may leave the machine. Windows Firewall
     # lets block rules win over allow rules, so the kill switch is "default block + allow list".
     # Loopback needs no rule: Windows Firewall never filters it (and rejects loopback addresses).
@@ -363,26 +363,31 @@ function Get-KillSwitchRuleSpecs([string]$Mode = '') {
         @{ DisplayName = 'SovereignFortress KS - DHCP'; Protocol = 'UDP'; LocalPort = @('68', '546'); RemotePort = @('67', '547'); Core = $true }
     )
     $specs = @($specs | ForEach-Object { $_ + $common })
-    $block = Get-OutsideBlockSpec $Mode
-    if ($block) { $specs += $block }
+    $block = @(Get-OutsideBlockSpec $Mode -StartWindow:$StartWindow | Where-Object { $_ })
+    if ($block.Count) { $specs += $block }
     return $specs
 }
 
-function Get-OutsideBlockSpec([string]$Mode) {
-    # Full mode: a BLOCK rule on the physical network cards for every address except the server,
-    # the LAN and special ranges. Block rules beat allow rules, so this also stops programs that
-    # Windows Firewall allows by rules of their own (some services, store apps, Windows' DNS
-    # client): seen live 2026-12-08 sending outside while the tunnel started. Full sends nothing
-    # else out of the card (its only 'direct' routes are the server and private ranges). Not in
-    # Traffic (its DNS leaves this PC's own way), and not while the choice can use the backup route
-    # (its CDN addresses are not known in advance).
-    if ($Mode -ne 'full' -or -not (Test-Path $ParamsPath)) { return $null }
+function Get-OutsideBlockSpec([string]$Mode, [switch]$StartWindow) {
+    # SPEC 1 "prohibited on the physical NIC": BLOCK rules on the physical network cards for every
+    # address except the server, the LAN and special ranges. Block rules beat allow rules, so this
+    # also stops programs that Windows Firewall allows by rules of their own (some services, store
+    # apps, Windows' DNS client): seen live 2026-12-08 sending outside while the tunnel started.
+    #  - Full on a choice that never uses the backup route: always (its only 'direct' routes are
+    #    the server and private ranges).
+    #  - Traffic, and Full on auto/stealth/cdn-vmess: only while the tunnel starts ($StartWindow);
+    #    Apply-Mode lifts it once the tunnel adapter is up. Traffic leaves this PC's own DNS out:
+    #    ports 53/853 anywhere and the DoH-provider addresses; DNS programs sending elsewhere wait
+    #    those seconds. The backup route keeps the CDN name's current addresses.
+    if ($Mode -notin @('full', 'traffic') -or -not (Test-Path $ParamsPath)) { return }
     $p = Get-Content -Path $ParamsPath -Raw | ConvertFrom-Json
     $server = [string]$p.server_ipv4
-    if ($server -notmatch '^\d{1,3}(\.\d{1,3}){3}$') { return $null }
-    if ((Resolve-Protocol (Get-ProtocolChoice) ([bool][string]$p.cdn_host) (Test-WgParams $p) ([bool][string]$p.anytls_host)) -in @('auto', 'stealth', 'cdn-vmess')) { return $null }
+    if ($server -notmatch '^\d{1,3}(\.\d{1,3}){3}$') { return }
+    $cdnChoice = (Resolve-Protocol (Get-ProtocolChoice) ([bool][string]$p.cdn_host) (Test-WgParams $p) ([bool][string]$p.anytls_host)) -in @('auto', 'stealth', 'cdn-vmess')
+    $always = $Mode -eq 'full' -and -not $cdnChoice
+    if (-not $always -and -not $StartWindow) { return }
     $cards = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.Name } | Where-Object { $_ })
-    if ($cards.Count -eq 0) { return $null }   # never a block rule without an interface: it would hit the tunnel too
+    if ($cards.Count -eq 0) { return }   # never a block rule without an interface: it would hit the tunnel too
     $keep4 = @("$server/32", '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16', '172.16.0.0/12',
         '192.168.0.0/16', '224.0.0.0/3')
     $keep6 = @('::/127', 'fe80::/10', 'fc00::/7', 'ff00::/8')
@@ -390,8 +395,29 @@ function Get-OutsideBlockSpec([string]$Mode) {
         $ip = ([string]$a.IPAddress) -replace '%.*$', ''
         if ($a.AddressFamily -eq 'IPv4') { $keep4 += "$ip/$($a.PrefixLength)" } elseif ($a.PrefixLength -lt 128) { $keep6 += "$ip/$($a.PrefixLength)" }
     }
-    return @{ DisplayName = 'SovereignFortress KS - nothing else leaves the network card (Full)'; Group = $FwGroup; Direction = 'Outbound';
-        Action = 'Block'; Profile = 'Any'; InterfaceAlias = $cards; RemoteAddress = @((Get-OutsideRanges $keep4 4) + (Get-OutsideRanges $keep6 6)) }
+    if ($cdnChoice -and [string]$p.cdn_host) {
+        foreach ($r in @(Resolve-DnsName -Name ([string]$p.cdn_host) -ErrorAction SilentlyContinue)) {
+            if ($r.Type -eq 'A' -and [string]$r.IPAddress -match '^\d{1,3}(\.\d{1,3}){3}$') { $keep4 += "$($r.IPAddress)/32" }
+            elseif ($r.Type -eq 'AAAA' -and [string]$r.IPAddress) { $keep6 += "$($r.IPAddress)/128" }
+        }
+    }
+    $label = if ($always) { 'Full' } else { "$Mode, while the tunnel starts" }
+    $base = @{ Group = $FwGroup; Direction = 'Outbound'; Action = 'Block'; Profile = 'Any'; InterfaceAlias = $cards }
+    if ($Mode -eq 'traffic') {
+        $doh = Join-Path $InstallDir 'doh-providers.json'
+        if (Test-Path $doh) {
+            $keep4 += @((Get-Content -Path $doh -Raw | ConvertFrom-Json).ipv4 | Where-Object { $_ -match '^\d{1,3}(\.\d{1,3}){3}/\d{1,2}$' })
+        }
+        $ranges = @((Get-OutsideRanges $keep4 4) + (Get-OutsideRanges $keep6 6))
+        $notDns = @('1-52', '54-852', '854-65535')
+        foreach ($proto in 'TCP', 'UDP') {
+            $base + @{ DisplayName = "SovereignFortress KS - nothing else leaves the network card ($label, $proto)"; Protocol = $proto
+                RemotePort = $notDns; RemoteAddress = $ranges }
+        }
+        return
+    }
+    return $base + @{ DisplayName = "SovereignFortress KS - nothing else leaves the network card ($label)"
+        RemoteAddress = @((Get-OutsideRanges $keep4 4) + (Get-OutsideRanges $keep6 6)) }
 }
 
 function Get-OutsideRanges([string[]]$Keep, [int]$Family) {
@@ -522,10 +548,11 @@ function Restore-BrowserDoh {
     Remove-Item -Path $DohBackup -Force -ErrorAction SilentlyContinue
 }
 
-function Enable-KillSwitch([string]$Mode = '') {
+function Enable-KillSwitch([string]$Mode = '', [switch]$StartWindow) {
     # On by default (only 'killswitch off' disarms it). Disarmed, the tunnel relies on sing-box's
     # routes and its in-memory WFP filters, which vanish if sing-box dies; the service restarts it.
-    # $Mode: the mode being started (default: the current one); Full adds the network-card block.
+    # $Mode: the mode being started (default: the current one); Full adds the network-card block,
+    # and $StartWindow adds it for Traffic and the backup-route choices while the tunnel starts.
     if (-not (Test-KillSwitchEnabled)) { return }
     if (-not $Mode) { $Mode = Get-CurrentMode }
     if (-not (Test-Path $FwBackup)) {
@@ -538,7 +565,7 @@ function Enable-KillSwitch([string]$Mode = '') {
     # for a moment under the still-active Block (live finding, F9).
     $old = @(Get-NetFirewallRule -Group $FwGroup -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.Name })
     try {
-        foreach ($spec in Get-KillSwitchRuleSpecs $Mode) { Add-KillSwitchRule $spec }
+        foreach ($spec in Get-KillSwitchRuleSpecs $Mode -StartWindow:$StartWindow) { Add-KillSwitchRule $spec }
     } catch {
         # A core allow rule failed: take the new rules back; never switch to Block with an
         # incomplete allow list.
@@ -1072,8 +1099,8 @@ function Apply-Mode([string]$Mode) {
         # Kill switch armed: the block goes up before the tunnel starts, so nothing leaves this PC
         # outside a tunnel while it starts, nor if the start dies half-way (a failed start keeps
         # it up as well: Stop-FailedStart). Not armed: returns at once.
-        Enable-KillSwitch $Mode
-        # Old connections keep sending outside until reset. With Full's network-card block in place
+        Enable-KillSwitch $Mode -StartWindow
+        # Old connections keep sending outside until reset. With the network-card block in place
         # (block rules beat every allow rule) they are reset now, as their programs cannot reconnect
         # outside; without it only once the tunnel works (below): tried 2026-12-08, programs that
         # Windows Firewall allows by rules of their own reconnected at once outside the tunnel.
@@ -1106,6 +1133,11 @@ function Apply-Mode([string]$Mode) {
         else {
             Set-NetIPInterface -InterfaceAlias 'fortress0' -AddressFamily IPv4 -AutomaticMetric Disabled -InterfaceMetric 5 -ErrorAction SilentlyContinue
             Set-NetIPInterface -InterfaceAlias 'fortress0' -AddressFamily IPv6 -AutomaticMetric Disabled -InterfaceMetric 5 -ErrorAction SilentlyContinue
+            # The tunnel's routes now carry new connections: a start-window-only card block
+            # (Traffic, backup-route choices) goes, so this PC's own DNS and the CDN work freely.
+            if (@(Get-NetFirewallRule -Group $FwGroup -ErrorAction SilentlyContinue | Where-Object { [string]$_.DisplayName -like '*while the tunnel starts*' }).Count) {
+                Enable-KillSwitch $Mode
+            }
             Step-Exclusive "${Mode}: check the tunnel"
             if ($Mode -eq 'full') {
                 if (-not (Test-TunnelDns)) { $problem = 'DNS did not answer through the tunnel (is the server up and updated?)' }

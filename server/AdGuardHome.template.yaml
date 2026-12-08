@@ -48,14 +48,14 @@ dns:
   upstream_dns_file: ""
   # Bootstrap only resolves the upstream host names, and it is encrypted too (DNS over TLS to
   # fixed addresses whose certificates name them): no lookup ever leaves this server in plain text.
+  # Post-quantum key exchange measured on each (2026-12-08); Quad9's addresses offer none.
   bootstrap_dns:
-    - tls://9.9.9.9
-    - tls://149.112.112.112
     - tls://1.1.1.1
-  # Only when every upstream fails. Quad9's main service: dns11 would pass this server's
-  # subnet (ECS) on to the sites' name servers.
+    - tls://1.0.0.1
+    - tls://94.140.14.140
+  # Only when every upstream fails: Cloudflare's main service (post-quantum, no client subnet).
   fallback_dns:
-    - https://dns.quad9.net/dns-query
+    - https://cloudflare-dns.com/dns-query
   # Privacy: each lookup goes to ONE upstream, so no single DNS service sees all of them.
   upstream_mode: load_balance
   fastest_timeout: 1s

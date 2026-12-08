@@ -179,6 +179,13 @@ class QuicKexRelay:
             self.dcid = data[6:6 + data[5]]
         if not self.dcid or (self.client_groups and self.server_group):
             return
+        if side == "server" and data and data[0] & 0x80 and (data[0] >> 4) & 3 == 3:
+            # Retry (QUIC v1, RFC 9000 17.2.5): the client starts again with the server's new
+            # connection ID, which also changes the Initial keys (RFC 9001 5.2). Large public
+            # resolvers send one; without this the server's choice could not be read.
+            d = 6 + data[5]
+            self.dcid, self._c, self._s = data[d + 1:d + 1 + data[d]], [], []
+            return
         try:
             frames = initial_crypto(data, self.dcid, side)
         except (IndexError, ValueError, struct.error):

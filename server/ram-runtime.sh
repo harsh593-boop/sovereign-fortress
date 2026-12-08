@@ -104,6 +104,9 @@ if [[ -f /etc/default/sysstat ]]; then
   sed -i 's/^ENABLED=.*/ENABLED="false"/' /etc/default/sysstat
 fi
 systemctl disable --now sysstat.service sysstat-collect.timer sysstat-summary.timer >/dev/null 2>&1 || true
+# An old certbot's renewal timer (apt or snap) recreates /var/log/letsencrypt twice a day (live
+# 2026-12-08: the folder was back right after the prune). This server renews with lego.
+systemctl disable --now certbot.timer certbot.service snap.certbot.renew.timer snap.certbot.renew.service >/dev/null 2>&1 || true
 systemctl daemon-reload
 systemctl enable --now fortress-logprune.timer >/dev/null
 /usr/local/sbin/fortress-logprune
