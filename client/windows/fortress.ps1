@@ -724,13 +724,17 @@ function Render-Config([string]$Mode, [string]$OutPath = $ActiveConfig, [bool]$S
         $raw = $raw.Replace($k, [string]$map[$k])
     }
     $raw = Expand-DohLists $raw
-    # F6: the backup route, last in the urltest group (with the -traffic UUID in tunnel mode).
+    # F6: the backup route, in the picker and (with the -traffic UUID in tunnel mode) last in the
+    # auto/stealth groups. sing-box tests every urltest group at start, chosen or not, and this route
+    # is dialed by name through the CDN: so it is in those groups only when the choice uses it, or
+    # every start would look the relay up outside the tunnel and connect to it (seen 2026-12-08).
+    # A protocol switch renders the profile again.
     $cdn = Format-CdnOutbound $p
     if ($cdn) {
         $raw = $raw.Replace('"__CDN_MEMBER__"', '"cdn-vmess"').Replace('"__CDN_OUTBOUND__"', $cdn)
-    } else {
-        $raw = [regex]::Replace($raw, ',\s*"__CDN_(MEMBER|OUTBOUND)__"', '')
+        if ($map['__DEFAULT_PROTOCOL__'] -in @('auto', 'stealth', 'cdn-vmess')) { $raw = $raw.Replace('"__CDN_GROUP_MEMBER__"', '"cdn-vmess"') }
     }
+    $raw = [regex]::Replace($raw, ',\s*"__CDN_(MEMBER|OUTBOUND|GROUP_MEMBER)__"', '')
     # The post-quantum TCP route: in the picker and in the post-quantum group, or nowhere.
     $anytls = Format-AnyTlsOutbound $p
     if ($anytls) {
@@ -1013,6 +1017,9 @@ function Apply-Mode([string]$Mode) {
         # outside a tunnel while it starts, nor if the start dies half-way (a failed start keeps
         # it up as well: Stop-FailedStart). Not armed: returns at once.
         Enable-KillSwitch
+        # Old connections are reset only once the tunnel works (below), not here: tried 2026-12-08,
+        # programs that Windows Firewall allows by rules of their own reconnected at once outside
+        # the tunnel, which was more traffic outside than letting the old connections run on.
         Stop-FortressCore
         Move-Item -Path $staged -Destination $ActiveConfig -Force
         # WireGuard over TCP: the local wstunnel client carries it to the server (TCP 8080).
@@ -1076,6 +1083,7 @@ function Apply-Mode([string]$Mode) {
         Clear-DnsClientCache -ErrorAction SilentlyContinue
         Write-Output "Sovereign Fortress active mode: $Mode$(if ($Mode -eq 'traffic') { " (DNS left to this PC; strict_route=$($strict.ToString().ToLower()))" })"
         Write-Output "  $closed"
+        Write-AutostartLog "${Mode}: $closed"   # counts only, no addresses
     } catch {
         $err = $_
         if ($stopped -and -not $handled) {

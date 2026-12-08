@@ -85,7 +85,7 @@
       "outbounds": [
         "pq-fastest",
         "vless-reality",
-        "__CDN_MEMBER__"
+        "__CDN_GROUP_MEMBER__"
       ],
       "url": "https://www.gstatic.com/generate_204",
       "interval": "1m",
@@ -96,7 +96,7 @@
       "tag": "stealth",
       "outbounds": [
         "vless-reality",
-        "__CDN_MEMBER__"
+        "__CDN_GROUP_MEMBER__"
       ],
       "url": "https://www.gstatic.com/generate_204",
       "interval": "1m",

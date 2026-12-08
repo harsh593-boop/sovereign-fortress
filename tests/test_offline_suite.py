@@ -1588,7 +1588,16 @@ class OutsideConnectionTests(unittest.TestCase):
         ok_path = apply[apply.index('Step-Exclusive "${Mode}: kill switch and status"'):]
         self.assertLess(ok_path.index("Enable-KillSwitch"), ok_path.index("Close-OutsideConnections"),
                         "new connections are blocked outside the tunnel before the old ones are reset")
-        self.assertLess(apply.index("if ($problem)"), apply.index("Close-OutsideConnections"), "only once the tunnel works")
+        self.assertLess(apply.index("if ($problem)"), apply.index("Close-OutsideConnections"),
+                        "only once the tunnel works (reset earlier, programs with their own firewall rules reconnect outside)")
+
+    def test_reset_count_is_logged(self) -> None:
+        """The start runs as a scheduled task whose output nobody sees: the count goes to the
+        start-up log (counts only, no addresses), so a live run can show what was reset."""
+        src = self.PS1.read_text(encoding="utf-8")
+        apply = src[src.index("function Apply-Mode("):src.index("function Test-LocalAddress(")]
+        ok_path = apply[apply.index("Close-OutsideConnections"):apply.index("$err = $_", apply.index("Close-OutsideConnections"))]
+        self.assertRegex(ok_path, r'Write-AutostartLog "\$\{Mode\}: \$closed"')
 
     def test_reset_really_ends_a_connection(self) -> None:
         """The SetTcpEntry call itself, on a loopback connection (needs an elevated prompt)."""
@@ -5749,12 +5758,12 @@ class CdnFallbackTests(unittest.TestCase):
     def _inbound(sb: dict) -> dict | None:
         return next((i for i in sb["inbounds"] if i["tag"] == "cdn-vmess-in"), None)
 
-    def _client_profiles(self, params: dict) -> list[tuple[str, dict]]:
+    def _client_profiles(self, params: dict, windows_protocol: str | None = None) -> list[tuple[str, dict]]:
         portal = _load_mod("fortress_portal_f6p", ROOT / "server" / "fortress-portal.py")
         sync = _load_mod("fortress_sync_f6p", ROOT / "tools" / "fortress_sync.py")
         out = [(f"portal {m}", portal.build_singbox_client_config(params, m)) for m in ("full", "traffic")]
         with tempfile.TemporaryDirectory() as td:
-            sync.render_configs_local(params, pathlib.Path(td))
+            sync.render_configs_local(params, pathlib.Path(td), protocol=windows_protocol or sync.DEFAULT_PROTOCOL)
             for m in ("full", "traffic"):
                 txt = (pathlib.Path(td) / f"{m}.json").read_text(encoding="utf-8")
                 self.assertNotIn("__CDN_", txt, f"windows {m}: CDN placeholders filled or removed")
@@ -5839,7 +5848,9 @@ class CdnFallbackTests(unittest.TestCase):
                     v.render_configs(sec2)
 
     def test_client_profiles_carry_the_backup_route_last(self) -> None:
-        for label, cfg in self._client_profiles(CDN_PARAMS):
+        # Windows with 'auto' chosen: its automatic groups hold the backup route only while the
+        # choice uses it (test_windows_start_tests_nothing_dialed_by_name).
+        for label, cfg in self._client_profiles(CDN_PARAMS, "auto"):
             for group in ("proxy", "auto", "stealth"):
                 g = next(o for o in cfg["outbounds"] if o["tag"] == group)
                 # The picker lists WireGuard (picked by hand only) after it.
@@ -6195,6 +6206,40 @@ class ProtocolPickerTests(unittest.TestCase):
             self.assertEqual(g["proxy"]["default"], "quantum-safe", label)
             wg = next(e for e in cfg.get("endpoints", []) if e["tag"] == "wg")
             self.assertNotIn("persistent_keepalive_interval", json.dumps(wg), f"{label}: a spare sends nothing while unused")
+
+    def test_windows_start_tests_nothing_dialed_by_name(self) -> None:
+        """Seen live 2026-12-08: sing-box tests every urltest group at start, chosen or not. With the
+        backup route in auto/stealth, each Full start on quantum-safe looked the CDN relay up outside
+        the tunnel and opened a VMess test connection through the CDN. Windows renders the profile
+        again on every protocol switch, so the relay is in those groups only when the choice uses it."""
+        sync = _load_mod("fortress_sync_f7cdn", ROOT / "tools" / "fortress_sync.py")
+        uses_cdn = ("auto", "stealth", "cdn-vmess")
+        for choice in sync.PROTOCOL_CHOICES:
+            for label, cfg in self._windows(CDN_PARAMS, choice):
+                with self.subTest(choice=choice, profile=label):
+                    g = self._groups(cfg)
+                    self.assertIn("cdn-vmess", g["proxy"]["outbounds"], "still a manual pick")
+                    by_tag = {o["tag"]: o for o in cfg["outbounds"]}
+                    tested = {m for o in g.values() if o["type"] == "urltest" for m in o["outbounds"]}
+                    by_name = {t for t in tested if t in by_tag and "server" in by_tag[t]
+                               and not re.fullmatch(r"[0-9.]+|[0-9a-fA-F:]+", by_tag[t]["server"])}
+                    self.assertEqual(by_name, {"cdn-vmess"} if choice in uses_cdn else set())
+        # fortress.ps1's own renderer (the one the PC runs) does the same.
+        ps = _windows_powershell()
+        src = self.PS1.read_text(encoding="utf-8")
+        block = src[src.index("    $cdn = Format-CdnOutbound $p"):src.index("    # The post-quantum TCP route")]
+        tmpl = ROOT / "client" / "windows" / "full.template.json"
+        for choice in ("quantum-safe", "auto", "stealth", "cdn-vmess", "hy2-std"):
+            script = ("function Format-CdnOutbound($x) { '{\"type\": \"vmess\", \"tag\": \"cdn-vmess\"}' }\n$p = 1\n"
+                      f"$map = @{{ '__DEFAULT_PROTOCOL__' = '{choice}' }}\n"
+                      f"$raw = [IO.File]::ReadAllText('{tmpl}')\n{block}\n$raw")
+            res = subprocess.run([ps, "-NoProfile", "-NonInteractive", "-Command", "-"], input=script,
+                                 capture_output=True, text=True, timeout=60)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertNotIn("__CDN_", res.stdout)
+            for grp in ("auto", "stealth"):
+                members = re.search(r'"tag": "%s",\s*"outbounds": \[([^\]]*)\]' % grp, res.stdout).group(1)
+                self.assertEqual("cdn-vmess" in members, choice in uses_cdn, f"{choice} {grp}")
 
     def test_stealth_tolerance_is_a_priority_list_without_overflow(self) -> None:
         portal = _load_mod("fortress_portal_f7b", ROOT / "server" / "fortress-portal.py")

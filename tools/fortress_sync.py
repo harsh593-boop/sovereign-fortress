@@ -826,12 +826,16 @@ def cdn_outbound(params: dict) -> dict | None:
     }
 
 
-def expand_cdn_placeholders(txt: str, params: dict) -> str:
-    """F6: the backup route as the last urltest member and its outbound, or neither."""
+def expand_cdn_placeholders(txt: str, params: dict, protocol: str = DEFAULT_PROTOCOL) -> str:
+    """F6: the backup route in the picker and its outbound, or neither. It is the last member of
+    the auto/stealth groups only when the choice uses it: sing-box tests every urltest group at
+    start, so otherwise each start would look the relay up outside the tunnel (fortress.ps1)."""
     cdn = cdn_outbound(params)
-    if cdn is None:
-        return re.sub(r',\s*"__CDN_(MEMBER|OUTBOUND)__"', "", txt)
-    return txt.replace('"__CDN_MEMBER__"', json.dumps(CDN_TAG)).replace('"__CDN_OUTBOUND__"', json.dumps(cdn))
+    if cdn is not None:
+        txt = txt.replace('"__CDN_MEMBER__"', json.dumps(CDN_TAG)).replace('"__CDN_OUTBOUND__"', json.dumps(cdn))
+        if protocol in ("auto", "stealth", CDN_TAG):
+            txt = txt.replace('"__CDN_GROUP_MEMBER__"', json.dumps(CDN_TAG))
+    return re.sub(r',\s*"__CDN_(MEMBER|OUTBOUND|GROUP_MEMBER)__"', "", txt)
 
 
 def render_configs_local(params: dict, out_dir: pathlib.Path, dns_path: str = "direct",
@@ -857,7 +861,7 @@ def render_configs_local(params: dict, out_dir: pathlib.Path, dns_path: str = "d
         txt = txt.replace("__DEFAULT_PROTOCOL__", effective_protocol(protocol, p))   # F7
         txt = txt.replace("__CLASH_SECRET__", clash_secret)                          # F8
         txt = expand_list_placeholders(txt, doh)
-        txt = expand_cdn_placeholders(txt, p)   # with the -traffic login's UUID in tunnel mode
+        txt = expand_cdn_placeholders(txt, p, effective_protocol(protocol, p))   # -traffic UUID in tunnel mode
         txt = expand_anytls_placeholders(txt, p)
         txt = expand_wg_placeholders(txt, p, protocol)
         txt = expand_ipv6_placeholders(txt, p)
