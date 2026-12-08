@@ -527,14 +527,16 @@ HOOK_NAME_RE = re.compile(r"[a-z][a-z0-9_]{0,31}")
 PROTOCOL_CHOICES = ("auto", "stealth", "quantum-safe", "vless-reality", "hy2-std", "tuic-v5", "ss2022", "hy2-sal", "anytls",
                     "cdn-vmess", "wg", "wg-tcp")
 WG_CHOICES = ("wg", "wg-tcp")
+# The default, and the fallback for a choice this profile lacks: only post-quantum routes.
+DEFAULT_PROTOCOL = "quantum-safe"
 
 
 def load_protocol_setting(cfg_path: pathlib.Path) -> str:
-    """F7 [client] protocol: auto (default), stealth, or one protocol by name."""
+    """F7 [client] protocol: quantum-safe (default), auto, stealth, or one protocol by name."""
     if not cfg_path.is_file():
-        return "auto"
+        return DEFAULT_PROTOCOL
     data = _toml_loads(cfg_path.read_text(encoding="utf-8"))
-    choice = str(data.get("client", {}).get("protocol", "auto"))
+    choice = str(data.get("client", {}).get("protocol", DEFAULT_PROTOCOL))
     if choice not in PROTOCOL_CHOICES:
         raise ConfigError(f"[client] protocol must be one of {', '.join(PROTOCOL_CHOICES)}")
     return choice
@@ -555,7 +557,7 @@ def effective_protocol(choice: str, params: dict) -> str:
     if choice not in PROTOCOL_CHOICES or (choice == "cdn-vmess" and not params.get("cdn_host")) \
             or (choice in WG_CHOICES and wireguard_endpoint(params, choice) is None) \
             or (choice == "anytls" and not params.get("anytls_host")):
-        return "auto"
+        return DEFAULT_PROTOCOL
     return choice
 
 
@@ -683,7 +685,7 @@ def _write_private(path: pathlib.Path, text: str) -> None:
 
 
 def stage_client_files(stage_dir: pathlib.Path, params: dict | None = None,
-                       traffic: dict | None = None, hooks: dict | None = None, protocol: str = "auto",
+                       traffic: dict | None = None, hooks: dict | None = None, protocol: str = DEFAULT_PROTOCOL,
                        start_on_boot: bool = True, hooks_dir: pathlib.Path | None = None) -> None:
     stage_dir.mkdir(parents=True, exist_ok=True)
     if os.name != "nt":
@@ -751,7 +753,7 @@ def stage_client_files(stage_dir: pathlib.Path, params: dict | None = None,
             shutil.copy2((hooks_dir or hooks_dir_for(DEFAULT_CONFIG)) / f"{name}.ps1", stage_dir / "hooks" / f"{name}.ps1")
     settings = {"hooks": dict(hooks or {}),
                 "traffic": {"dns_path": (traffic or {}).get("dns_path") or "direct"},  # F4
-                "protocol": protocol if protocol in PROTOCOL_CHOICES else "auto",       # F7
+                "protocol": protocol if protocol in PROTOCOL_CHOICES else DEFAULT_PROTOCOL,  # F7
                 "start_on_boot": bool(start_on_boot)}                                    # F9
     (stage_dir / "client-settings.json").write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
 
@@ -833,7 +835,7 @@ def expand_cdn_placeholders(txt: str, params: dict) -> str:
 
 
 def render_configs_local(params: dict, out_dir: pathlib.Path, dns_path: str = "direct",
-                         protocol: str = "auto", clash_secret: str = "") -> None:
+                         protocol: str = DEFAULT_PROTOCOL, clash_secret: str = "") -> None:
     """The Windows profiles as fortress.ps1 renders them (tests and `sync --render-dir`). The
     clash_api secret is fortress.ps1's own at install; a throwaway one is used here."""
     import secrets as _secrets

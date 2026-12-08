@@ -34,7 +34,7 @@ systemctl daemon-reload
 systemctl enable "$MOUNT_UNIT"
 systemctl start "$MOUNT_UNIT"
 
-echo "[2/4] Logs: volatile journald (warnings and errors only, RuntimeMaxUse=8M), no login records..."
+echo "[2/4] Logs: volatile journald (warnings and errors only, RuntimeMaxUse=8M), no login records, old OS logs pruned daily..."
 mkdir -p /etc/systemd/journald.conf.d
 # Strict logless: RAM only, and only warnings and errors are kept (connection and login lines are
 # info level); nothing is handed on to a syslog daemon that could write it to disk. Drop-ins apply
@@ -63,6 +63,50 @@ for f in /var/log/wtmp /var/log/btmp /var/log/lastlog; do
   rm -f "$f" "$f".[0-9]* "$f".[0-9]*.gz
   ln -s /dev/null "$f"
 done
+
+# The OS's own logs on disk (owner 2026-12-08): rotated copies go every day, as do the logs of
+# an old certbot (this server uses lego; they hold domain names) and sysstat's history (CPU and
+# memory only). The current files of apt, dpkg, cloud-init and the like stay: they record the
+# system, not its users. LOG_ROOT is for the offline test.
+cat >/usr/local/sbin/fortress-logprune <<'EOF'
+#!/usr/bin/env bash
+# Sovereign Fortress: delete rotated OS log copies, old certbot logs and sysstat history.
+set -u
+root="${LOG_ROOT:-/var/log}"
+find "$root" -xdev -type f \( -name '*.[0-9]' -o -name '*.gz' -o -name '*.xz' -o -name '*.zst' \
+  -o -name '*.old' \) -delete
+rm -rf "$root/letsencrypt" "$root/sysstat"
+exit 0
+EOF
+chmod 0755 /usr/local/sbin/fortress-logprune
+cat >/etc/systemd/system/fortress-logprune.service <<'EOF'
+[Unit]
+Description=Sovereign Fortress: delete rotated OS logs
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/fortress-logprune
+EOF
+cat >/etc/systemd/system/fortress-logprune.timer <<'EOF'
+[Unit]
+Description=Sovereign Fortress: delete rotated OS logs every day
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+# sysstat only measures CPU and memory, but it is a history on disk nobody here reads.
+if [[ -f /etc/default/sysstat ]]; then
+  sed -i 's/^ENABLED=.*/ENABLED="false"/' /etc/default/sysstat
+fi
+systemctl disable --now sysstat.service sysstat-collect.timer sysstat-summary.timer >/dev/null 2>&1 || true
+systemctl daemon-reload
+systemctl enable --now fortress-logprune.timer >/dev/null
+/usr/local/sbin/fortress-logprune
 
 echo "[3/4] Disk swap off, compressed RAM swap (zram) on; core dumps off; BBR + kernel hardening..."
 # Disk swap could write tmpfs secrets to disk, so it stays off. B12: zram is compressed RAM
@@ -121,6 +165,22 @@ EOF
 # Only our file: the OS's own files are applied at boot, and some of their keys print
 # "Invalid argument" on Ubuntu 24.04 kernels, which hid real errors in this output.
 sysctl -q -p /etc/sysctl.d/99-fortress.conf >/dev/null
+
+# The kernel's connection table holds client addresses while their connections live; an idle
+# established TCP entry stays 5 days by default, now 1 hour (owner 2026-12-08). Tunnels are not
+# cut: sing-box (1.13+) sends TCP keepalives after 5 minutes idle on both ends, and QUIC/UDP
+# entries already expire within minutes. The module loads at boot before sysctl runs, so the
+# setting holds after a reboot.
+echo nf_conntrack >/etc/modules-load.d/fortress-conntrack.conf
+cat >/etc/sysctl.d/98-fortress-conntrack.conf <<'EOF'
+net.netfilter.nf_conntrack_tcp_timeout_established = 3600
+EOF
+if modprobe nf_conntrack 2>/dev/null; then
+  sysctl -q -p /etc/sysctl.d/98-fortress-conntrack.conf >/dev/null \
+    || echo "WARNING: connection-table timeout not set" >&2
+else
+  echo "WARNING: nf_conntrack not available; connection-table timeout not set" >&2
+fi
 
 cat >/etc/security/limits.d/99-fortress-nocore.conf <<'EOF'
 * hard core 0

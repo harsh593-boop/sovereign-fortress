@@ -213,7 +213,7 @@ def describe(status: dict, now: str) -> list[tuple[str, str]]:
     if not status:
         return [("Fortress", "not installed (run fortress.ps1 install as administrator)")]
     mode = str(status.get("mode") or "off")
-    choice = str(status.get("protocol") or "auto")
+    choice = str(status.get("protocol") or "quantum-safe")
     startup = str(status.get("startup_mode") or "off")   # F9
     rows = [("Mode", {"dns-only": "DNS only"}.get(mode, mode.capitalize())),
             ("Starts with Windows", "no (Off ends it)" if startup == "off"
@@ -306,7 +306,7 @@ def main() -> None:
         except (KeyError, tk.TclError):
             choosing = False
         if not choosing:
-            proto_var.set(LABELS.get(str(state["status"].get("protocol") or "auto"), LABELS["auto"]))
+            proto_var.set(LABELS.get(str(state["status"].get("protocol") or "quantum-safe"), LABELS["quantum-safe"]))
 
     def refresh() -> None:
         def work() -> None:

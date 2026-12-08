@@ -187,19 +187,20 @@ device = "pc"
 # Which protocol the VPN uses (the profiles' "proxy" group). Read by `fortress_sync.py stage`
 # and `sync`; `fortress.ps1 protocol <name>` (or the Fortress window) changes it until the next
 # install. Phones pick in the sing-box app, or add &protocol=<name> to the portal link.
-#   "auto"     (default) post-quantum first: the fastest of hy2-std, tuic-v5, hy2-sal (UDP) and
-#              anytls (TCP 443) that works, checked every minute; only when none gets through,
-#              VLESS-Reality, then cdn-vmess. Never ss2022 (no forward secrecy; by hand only).
+#   "quantum-safe"  (default) only post-quantum routes: the fastest of hy2-std, tuic-v5, hy2-sal
+#              (UDP) and anytls (TCP 443) that works, checked every minute (so it also works where
+#              UDP is blocked), WireGuard as the last resort. Never a classical or fixed-key route.
+#   "auto"     the same post-quantum routes first; only when none gets through, VLESS-Reality
+#              (classical X25519), then cdn-vmess. Never ss2022 (no forward secrecy; by hand only).
+#              For networks that block every post-quantum route.
 #   "stealth"  only the two that look like an ordinary HTTPS website: VLESS-Reality while it
 #              works, then cdn-vmess (the backup route, when cdn_host is set). Never the others,
 #              so on a network that blocks both there is no connection; use "auto" there.
-#   "quantum-safe"  only post-quantum routes: the fastest of hy2-std, tuic-v5, hy2-sal and
-#              anytls (so it also works where UDP is blocked), WireGuard as the last resort.
 #   or one protocol only: "vless-reality", "hy2-std", "tuic-v5", "ss2022", "hy2-sal", "anytls",
 #   or "cdn-vmess" (the backup route; only while the server has cdn_host set). A single protocol
-#   that gets blocked stays blocked, so "auto" or "stealth" is the safer choice.
+#   that gets blocked stays blocked, so a group is the safer choice.
 #   What each one is for: README, "Which protocol?" (also on the portal page and in the window).
-protocol = "auto"
+protocol = "quantum-safe"
 
 # Start the last chosen mode (Full, Traffic or DNS-only) when Windows starts, before anyone
 # logs in, and keep it working (the tunnel is restarted if it stops answering). Choosing Off

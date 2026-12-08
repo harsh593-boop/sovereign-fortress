@@ -3874,6 +3874,46 @@ class StrictLoglessServerTests(unittest.TestCase):
         self.assertLess(part.index("sshd -t"), part.index("ssh_reload"), "tested before sshd reloads")
         self.assertIn('rm -f "$SSH_QUIET_DROPIN"', part, "a refused setting is removed, so SSH stays usable")
 
+    RAM = (ROOT / "server" / "ram-runtime.sh").read_text(encoding="utf-8")
+
+    def test_connection_table_forgets_idle_clients_after_an_hour(self) -> None:
+        m = re.search(r"cat >/etc/sysctl\.d/([\w.-]+) <<'EOF'\n(.*?)\nEOF", self.RAM[self.RAM.index("nf_conntrack"):], re.S)
+        self.assertIsNotNone(m)
+        self.assertIn("net.netfilter.nf_conntrack_tcp_timeout_established = 3600", m.group(2))
+        # The key exists only once the module is loaded: loaded at boot (before systemd-sysctl)
+        # and now, before the file is applied, or the setting would silently not hold.
+        self.assertIn("echo nf_conntrack >/etc/modules-load.d/fortress-conntrack.conf", self.RAM)
+        self.assertLess(self.RAM.index("modprobe nf_conntrack"), self.RAM.index(f"sysctl -q -p /etc/sysctl.d/{m.group(1)}"))
+
+    def test_os_logs_are_pruned_every_day_and_sysstat_is_off(self) -> None:
+        self.assertIn("systemctl enable --now fortress-logprune.timer", self.RAM)
+        timer = re.search(r"cat >/etc/systemd/system/fortress-logprune\.timer <<'EOF'\n(.*?)\nEOF", self.RAM, re.S).group(1)
+        self.assertIn("OnCalendar=daily", timer)
+        self.assertIn("Persistent=true", timer, "a day missed while the server was off is caught up")
+        self.assertIn("systemctl disable --now sysstat.service sysstat-collect.timer", self.RAM)
+        self.assertIn("""sed -i 's/^ENABLED=.*/ENABLED="false"/' /etc/default/sysstat""", self.RAM)
+
+    def test_log_prune_removes_rotated_copies_only(self) -> None:
+        bash = shutil.which("bash")
+        if os.name == "nt" or not bash:
+            self.skipTest("needs bash (Linux)")
+        script = re.search(r"cat >/usr/local/sbin/fortress-logprune <<'EOF'\n(.*?)\nEOF", self.RAM, re.S).group(1)
+        keep = ("dpkg.log", "cloud-init.log", "apt/history.log", "syslog", "auth.log")
+        gone = ("dpkg.log.1", "dmesg.0", "apt/history.log.2.gz", "apt/eipp.log.xz", "oracle-cloud-agent/agent-2026-12-01.log.gz",
+                "letsencrypt/letsencrypt.log", "letsencrypt/letsencrypt.log.1.gz", "sysstat/sa08", "sysstat/sar07", "old.log.old")
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            for n in keep + gone:
+                (d / n).parent.mkdir(parents=True, exist_ok=True)
+                (d / n).write_text("198.51.100.7", encoding="utf-8")
+            os.symlink("/dev/null", d / "wtmp")
+            for _ in range(2):   # every day again, without error
+                res = subprocess.run([bash, "-c", script], env={**os.environ, "LOG_ROOT": td},
+                                     capture_output=True, text=True, timeout=30)
+                self.assertEqual(res.returncode, 0, res.stderr)
+            left = sorted(str(p.relative_to(d)).replace(os.sep, "/") for p in d.rglob("*") if p.is_file() or p.is_symlink())
+            self.assertEqual(left, sorted((*keep, "wtmp")), "rotated copies, certbot logs and sysstat go; current logs stay")
+
 
 class ServerHardeningTests(unittest.TestCase):
     """P4 supported OS check, B12 memory, B13 firewall in its own chains (tests/lab_firewall.sh
@@ -6021,12 +6061,13 @@ class ProtocolPickerTests(unittest.TestCase):
                 label = f"{label} {sorted(set(members) - set(self.MEMBERS))}"
                 g = self._groups(cfg)
                 phone = label.startswith("portal")
+                default = "quantum-safe" if phone else "auto"   # Windows here: auto chosen by hand
                 # Phones always have WireGuard to pick; Windows only the WireGuard chosen.
                 picker = [*members, *(["wg"] if phone else [])]
                 # Windows' watchdog may point the picker at the post-quantum group (Invoke-PqSteer).
                 steer = [] if phone else ["pq-fastest"]
                 self.assertEqual(g["proxy"], {"type": "selector", "tag": "proxy", "outbounds": ["auto", "stealth", "quantum-safe", *steer, *picker],
-                                              "default": "auto", "interrupt_exist_connections": True}, label)
+                                              "default": default, "interrupt_exist_connections": True}, label)
                 # pq-fastest: the post-quantum protocols, UDP and TCP, the fastest that works here
                 pq = ["hy2-std", "tuic-v5", "hy2-sal", *(["anytls"] if "anytls" in members else [])]
                 self.assertEqual((g["pq-fastest"]["outbounds"], g["pq-fastest"]["tolerance"], g["pq-fastest"]["interval"]),
@@ -6062,13 +6103,37 @@ class ProtocolPickerTests(unittest.TestCase):
         portal = _load_mod("fortress_portal_f7c", ROOT / "server" / "fortress-portal.py")
         sync = _load_mod("fortress_sync_f7c", ROOT / "tools" / "fortress_sync.py")
         cases = (("stealth", MOCK_PARAMS, "stealth"), ("hy2-sal", MOCK_PARAMS, "hy2-sal"),
-                 ("cdn-vmess", MOCK_PARAMS, "auto"), ("cdn-vmess", CDN_PARAMS, "cdn-vmess"), ("bogus", MOCK_PARAMS, "auto"))
+                 ("cdn-vmess", MOCK_PARAMS, "quantum-safe"), ("cdn-vmess", CDN_PARAMS, "cdn-vmess"), ("bogus", MOCK_PARAMS, "quantum-safe"),
+                 ("auto", MOCK_PARAMS, "auto"))
         for choice, params, want in cases:
             with self.subTest(choice=choice, cdn=bool(params.get("cdn_host"))):
                 self.assertEqual(self._groups(portal.build_singbox_client_config(params, "full", "direct", choice))["proxy"]["default"], want)
                 for label, cfg in self._windows(params, choice):
                     self.assertEqual(self._groups(cfg)["proxy"]["default"], want, label)
         self.assertEqual(tuple(sync.PROTOCOL_CHOICES), portal.WINDOWS_CHOICES, "one list of choices")
+
+    def test_default_route_is_post_quantum_only(self) -> None:
+        """Owner 2026-12-08: without a choice, every route the profile uses on its own is
+        post-quantum; VLESS-Reality (X25519), Shadowsocks-2022 and the backup route only by hand."""
+        portal = _load_mod("fortress_portal_f7pq", ROOT / "server" / "fortress-portal.py")
+        sync = _load_mod("fortress_sync_f7pq", ROOT / "tools" / "fortress_sync.py")
+        self.assertEqual(sync.DEFAULT_PROTOCOL, portal.DEFAULT_PROTOCOL)
+        self.assertIn("protocol = 'quantum-safe'; start_on_boot", self.PS1.read_text(encoding="utf-8"),
+                      "Windows without a saved choice")
+        for params in (MOCK_PARAMS, CDN_PARAMS):
+            for mode in ("full", "traffic"):
+                cfgs = [("portal", portal.build_singbox_client_config(params, mode))]
+                cfgs += self._windows(params, sync.load_protocol_setting(pathlib.Path("no-such-file.toml")))
+                for label, cfg in cfgs:
+                    g = self._groups(cfg)
+                    seen, todo = set(), [g["proxy"]["default"]]
+                    while todo:
+                        t = todo.pop()
+                        seen.add(t)
+                        todo += [m for m in g.get(t, {}).get("outbounds", []) if m not in seen]
+                    leaves = {t for t in seen if t not in g}
+                    self.assertTrue(leaves, label)
+                    self.assertLessEqual(leaves, {*portal.PQ_PROTOCOLS, portal.WG_TAG}, f"{mode} {label}: {leaves}")
 
     def test_portal_link_takes_a_choice(self) -> None:
         portal = _load_mod("fortress_portal_f7d", ROOT / "server" / "fortress-portal.py")
@@ -6082,17 +6147,18 @@ class ProtocolPickerTests(unittest.TestCase):
             h.do_GET()
             return self._groups(json.loads(out["body"]))["proxy"]["default"]
 
-        self.assertEqual(default("mode=full&format=singbox"), "auto")
+        self.assertEqual(default("mode=full&format=singbox"), "quantum-safe", "no choice: only post-quantum routes")
+        self.assertEqual(default("mode=full&format=singbox&protocol=auto"), "auto")
         self.assertEqual(default("mode=full&format=singbox&protocol=stealth"), "stealth")
         self.assertEqual(default("mode=traffic&format=singbox&core=1.12&protocol=tuic-v5"), "tuic-v5")
-        self.assertEqual(default("mode=full&format=singbox&protocol=%22x%22"), "auto")
+        self.assertEqual(default("mode=full&format=singbox&protocol=%22x%22"), "quantum-safe")
 
     def test_setting_in_fortress_toml(self) -> None:
         sync = _load_mod("fortress_sync_f7e", ROOT / "tools" / "fortress_sync.py")
-        self.assertEqual(sync.load_protocol_setting(ROOT / "fortress.example.toml"), "auto")
+        self.assertEqual(sync.load_protocol_setting(ROOT / "fortress.example.toml"), "quantum-safe")
         with tempfile.TemporaryDirectory() as td:
             cfg = pathlib.Path(td) / "fortress.toml"
-            self.assertEqual(sync.load_protocol_setting(cfg), "auto", "no file: the default")
+            self.assertEqual(sync.load_protocol_setting(cfg), "quantum-safe", "no file: the default")
             cfg.write_text('[client]\nprotocol = "stealth"\n', encoding="utf-8")
             self.assertEqual(sync.load_protocol_setting(cfg), "stealth")
             cfg.write_text('[client]\nprotocol = "fastest"\n', encoding="utf-8")
@@ -6126,7 +6192,7 @@ class ProtocolPickerTests(unittest.TestCase):
                                "(Resolve-Protocol 'cdn-vmess' $true), (Resolve-Protocol 'Stealth' $false), (Resolve-Protocol 'x' $true), "
                                "(Resolve-Protocol 'anytls' $false $true $false), (Resolve-Protocol 'anytls' $false $true $true)) -join ','", pre)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(res.stdout.strip(), "stealth,auto,cdn-vmess,auto,auto,auto,anytls")
+        self.assertEqual(res.stdout.strip(), "stealth,quantum-safe,cdn-vmess,quantum-safe,quantum-safe,quantum-safe,anytls")
 
     def test_every_choice_passes_singbox_check(self) -> None:
         sb = _find_singbox()
@@ -6166,11 +6232,11 @@ class WireGuardChoiceTests(unittest.TestCase):
             self.assertNotIn("wg", groups["stealth"]["outbounds"])
             self.assertEqual(portal.build_singbox_client_config(MOCK_PARAMS, mode, protocol="wg")["outbounds"][0]["default"], "wg")
             self.assertEqual(portal.build_singbox_client_config(MOCK_PARAMS, mode, protocol="wg-tcp")["outbounds"][0]["default"],
-                             "auto", "phones have no wstunnel")
+                             "quantum-safe", "phones have no wstunnel")
         nowg = {k: v for k, v in MOCK_PARAMS.items() if k != "wg_client_private_key"}
         cfg = portal.build_singbox_client_config(nowg, "full", protocol="wg")
         self.assertNotIn("endpoints", cfg)
-        self.assertEqual(cfg["outbounds"][0]["default"], "auto", "no key: no WireGuard, and the choice falls back")
+        self.assertEqual(cfg["outbounds"][0]["default"], "quantum-safe", "no key: no WireGuard, and the choice falls back")
 
     def test_windows_profile_has_only_the_chosen_wireguard(self) -> None:
         for choice in ("auto", "vless-reality"):
@@ -6535,7 +6601,7 @@ class AnyTlsRouteTests(unittest.TestCase):
             self.assertEqual(next(o for o in cfg["outbounds"] if o["tag"] == "anytls"), want, label)
         for label, cfg in ProtocolPickerTests._windows(self, MOCK_PARAMS, "anytls"):
             self.assertNotIn("anytls", json.dumps(cfg), f"{label}: no route the server does not have")
-            self.assertEqual(next(o for o in cfg["outbounds"] if o["tag"] == "proxy")["default"], "auto", label)
+            self.assertEqual(next(o for o in cfg["outbounds"] if o["tag"] == "proxy")["default"], "quantum-safe", label)
         for bad in ({"anytls_host": "short.example-portal.duckdns.org"}, {"anytls_host": ANYTLS_HOST + '"'},
                     {"anytls_password": "short"}, {"anytls_password": 'x' * 20 + '"'}):
             with self.subTest(bad=bad):
@@ -6546,7 +6612,7 @@ class AnyTlsRouteTests(unittest.TestCase):
         uri = [u for u in portal.build_uris(ANYTLS_PARAMS) if u.startswith("anytls://")]
         self.assertEqual(uri, [f"anytls://{ANYTLS_PARAMS['anytls_password']}@{MOCK_PARAMS['server_ipv4']}:443/"
                                f"?sni={ANYTLS_HOST}#Fortress-AnyTLS"])
-        self.assertEqual(portal.effective_protocol("anytls", False, True, False), "auto")
+        self.assertEqual(portal.effective_protocol("anytls", False, True, False), "quantum-safe")
 
     def test_powershell_renderer_matches(self) -> None:
         if os.name != "nt":

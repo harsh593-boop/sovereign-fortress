@@ -267,6 +267,9 @@ QUANTUM_TAG = "quantum-safe"
 # has forward secrecy on the wire (the backup route through its two TLS connections).
 NOT_IN_AUTO = ("ss2022",)
 PROTOCOL_CHOICES = ("auto", "stealth", QUANTUM_TAG, *PROTOCOLS, CDN_TAG, WG_TAG)
+# The default and the fallback for an unknown choice: only post-quantum routes (owner
+# 2026-12-08). "auto", with VLESS-Reality (X25519 only) as its fallback, is picked by hand.
+DEFAULT_PROTOCOL = QUANTUM_TAG
 # WireGuard over TCP needs the wstunnel program next to sing-box: the Windows client runs it.
 WINDOWS_CHOICES = (*PROTOCOL_CHOICES, WG_TCP_TAG)
 STEALTH_PROTOCOLS = ("vless-reality", CDN_TAG)
@@ -332,10 +335,10 @@ def protocol_guide_html(has_cdn: bool) -> str:
 
 
 def effective_protocol(choice: str, has_cdn: bool, has_wg: bool = True, has_anytls: bool = True) -> str:
-    """The selector's default: a known choice that this profile actually has, else auto."""
+    """The selector's default: a known choice that this profile actually has, else quantum-safe."""
     if choice not in PROTOCOL_CHOICES or (choice == CDN_TAG and not has_cdn) or (choice == WG_TAG and not has_wg) \
             or (choice == ANYTLS_TAG and not has_anytls):
-        return "auto"
+        return DEFAULT_PROTOCOL
     return choice
 
 
@@ -382,7 +385,7 @@ def dns_strategy(p: dict) -> str:
     return "prefer_ipv4" if ipv6_on(p) else "ipv4_only"
 
 
-def build_singbox_client_config(p: dict, mode: str, dns_path: str = "direct", protocol: str = "auto") -> dict:
+def build_singbox_client_config(p: dict, mode: str, dns_path: str = "direct", protocol: str = DEFAULT_PROTOCOL) -> dict:
     """Build exact sing-box 1.14.3+ client config for full or traffic-only mode."""
     if mode != "traffic" or not p.get("traffic_login"):
         dns_path = "direct"   # the tunnel variant needs the device's "-traffic" login (P8)
@@ -776,7 +779,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                 if fmt == "singbox":
                     dns_path = "tunnel" if qs.get("dns", [""])[0] == "tunnel" else "direct"   # F4
                     core = qs.get("core", [MIN_CORE])[0]                                     # P9
-                    protocol = qs.get("protocol", ["auto"])[0]                               # F7
+                    protocol = qs.get("protocol", [DEFAULT_PROTOCOL])[0]                     # F7
                     cfg = json.dumps(for_core(build_singbox_client_config(p, mode, dns_path, protocol), core),
                                      indent=2).encode("utf-8")
                     self._send(200, cfg, "application/json; charset=utf-8")
@@ -839,8 +842,9 @@ a{{color:#58a6ff}}</style></head><body>
 <p><em>The sing-box profiles need sing-box {MIN_CORE} or newer (the official app). For an older 1.12 or 1.13 core:
 <a href="{html.escape(sub_base)}?mode=full&format=singbox&core=1.12">Full (1.12)</a> |
 <a href="{html.escape(sub_base)}?mode=traffic&format=singbox&core=1.12">Traffic (1.12)</a>.</em></p>
-<p><em>Protocol: the app's "proxy" group lets you pick one (see "Which protocol?" below). Add
-<code>&amp;protocol=stealth</code> (or a protocol's name) to a profile link to start with that choice.</em></p>
+<p><em>Protocol: the app's "proxy" group lets you pick one (see "Which protocol?" below). It starts on
+quantum-safe (only post-quantum routes). Add <code>&amp;protocol=auto</code>, <code>&amp;protocol=stealth</code>
+(or a protocol's name) to a profile link to start with that choice.</em></p>
 <p><strong>NekoBox / Mobile Subscription:</strong> <code>{html.escape(sub_base)}?format=nekobox</code></p>
 <p><em>NekoBox imports only the connections, not Fortress DNS. {nekobox_dns}</em></p>
 {cdn_note}

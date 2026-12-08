@@ -145,7 +145,7 @@ $HookDir = "$InstallDir\hooks"
 $HookNamePattern = '^[a-z][a-z0-9_]{0,31}$'
 
 function Get-ClientSettings {
-    $s = @{ hooks = @{}; dns_path = 'direct'; protocol = 'auto'; start_on_boot = $true }
+    $s = @{ hooks = @{}; dns_path = 'direct'; protocol = 'quantum-safe'; start_on_boot = $true }
     if (Test-Path $ClientSettingsFile) {
         try {
             $j = Get-Content -Path $ClientSettingsFile -Raw | ConvertFrom-Json
@@ -667,9 +667,10 @@ function Expand-Ipv6Rules([string]$Raw, [bool]$Ipv6) {
 }
 
 function Resolve-Protocol([string]$Choice, [bool]$HasCdn, [bool]$HasWg = $true, [bool]$HasAnyTls = $true) {
-    # F7: a choice the profile really has, else auto (sing-box refuses an unknown default).
+    # F7: a choice the profile really has, else quantum-safe (sing-box refuses an unknown default;
+    # the fallback is only post-quantum routes, never VLESS-Reality's classical X25519).
     if ($Choice -cnotin $ProtocolChoices -or ($Choice -eq 'cdn-vmess' -and -not $HasCdn) -or
-        ($Choice -in @('wg', 'wg-tcp') -and -not $HasWg) -or ($Choice -eq 'anytls' -and -not $HasAnyTls)) { return 'auto' }
+        ($Choice -in @('wg', 'wg-tcp') -and -not $HasWg) -or ($Choice -eq 'anytls' -and -not $HasAnyTls)) { return 'quantum-safe' }
     return $Choice
 }
 
