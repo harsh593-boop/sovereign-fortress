@@ -2663,6 +2663,18 @@ class AdGuardDashboardChoicesTests(unittest.TestCase):
         self.assertNotIn("querylog", stored)
         self.assertNotIn("statistics", stored)
 
+    def test_old_log_files_are_deleted_at_render(self) -> None:
+        # Seen live: statistics were off, yet an old stats.db was still in AdGuard's folder.
+        with tempfile.TemporaryDirectory() as td:
+            vault, ram, _ = _render_server(td, "fortress_vault_agh_f")
+            data = ram / "adguard" / "data"
+            data.mkdir(exist_ok=True)
+            for f in ("querylog.json", "querylog.json.1", "stats.db", "sessions.db"):
+                (data / f).write_text("x", encoding="utf-8")
+            vault.render_configs(json.loads((ram / "secrets.json").read_text(encoding="utf-8")))
+            left = sorted(p.name for p in data.iterdir())
+        self.assertEqual(left, ["sessions.db"], "log files deleted; the dashboard login stays")
+
     def test_dashboard_switching_logs_on_is_undone_at_once(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             vault, ram, _ = _render_server(td, "fortress_vault_agh_e")
@@ -3823,10 +3835,37 @@ class StrictLoglessServerTests(unittest.TestCase):
 
     def test_journal_keeps_no_info_lines_and_feeds_no_syslog(self) -> None:
         conf = (ROOT / "server" / "ram-runtime.sh").read_text(encoding="utf-8")
-        block = conf[conf.index("70-fortress-volatile.conf <<'EOF'"):]
-        block = block[:block.index("\nEOF")]
+        m = re.search(r"cat >/etc/systemd/journald\.conf\.d/([\w.-]+) <<'EOF'\n(.*?)\nEOF", conf, re.S)
+        self.assertIsNotNone(m)
+        name, block = m.group(1), m.group(2)
         for line in ("Storage=volatile", "MaxLevelStore=warning", "ForwardToSyslog=no"):
             self.assertIn(f"\n{line}", block)
+        # Seen live (Ubuntu 26.04): systemd's own /usr/lib/systemd/journald.conf.d/syslog.conf sets
+        # ForwardToSyslog=yes, and drop-ins apply in file-name order, so ours must sort after it.
+        self.assertGreater(name, "syslog.conf")
+        self.assertIn("rm -f /etc/systemd/journald.conf.d/70-fortress-volatile.conf", conf, "the older name is removed")
+        self.assertIn("journalctl --vacuum-time=1s", conf, "what the journal held before goes")
+
+    def test_login_records_are_deleted_and_kept_empty(self) -> None:
+        bash = shutil.which("bash")
+        if os.name == "nt" or not bash:
+            self.skipTest("needs bash (Linux)")
+        conf = (ROOT / "server" / "ram-runtime.sh").read_text(encoding="utf-8")
+        loop = re.search(r"\nfor f in /var/log/wtmp .*?\ndone\n", conf, re.S).group(0)
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            for n in ("wtmp", "btmp", "btmp.1", "lastlog", "wtmp.2.gz", "syslog"):
+                (d / n).write_text("record from 198.51.100.7", encoding="utf-8")
+            res = subprocess.run([bash, "-euo", "pipefail", "-c", loop.replace("/var/log/", f"{td}/")],
+                                 capture_output=True, text=True, timeout=30)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            again = subprocess.run([bash, "-euo", "pipefail", "-c", loop.replace("/var/log/", f"{td}/")],
+                                   capture_output=True, text=True, timeout=30)
+            self.assertEqual(again.returncode, 0, "a second deploy runs it again without error")
+            for n in ("wtmp", "btmp", "lastlog"):
+                self.assertTrue((d / n).is_symlink() and os.readlink(d / n) == "/dev/null", n)
+            self.assertEqual(sorted(p.name for p in d.iterdir()), ["btmp", "lastlog", "syslog", "wtmp"],
+                             "rotated copies deleted; other files untouched")
 
     def test_sshd_logs_nothing_and_is_tested_before_reload(self) -> None:
         deploy = (ROOT / "server" / "deploy.sh").read_text(encoding="utf-8")

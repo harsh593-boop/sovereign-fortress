@@ -34,11 +34,14 @@ systemctl daemon-reload
 systemctl enable "$MOUNT_UNIT"
 systemctl start "$MOUNT_UNIT"
 
-echo "[2/4] Setting volatile journald budget (RuntimeMaxUse=8M so /run never fills)..."
+echo "[2/4] Logs: volatile journald (warnings and errors only, RuntimeMaxUse=8M), no login records..."
 mkdir -p /etc/systemd/journald.conf.d
 # Strict logless: RAM only, and only warnings and errors are kept (connection and login lines are
-# info level); nothing is handed on to a syslog daemon that could write it to disk.
-cat >/etc/systemd/journald.conf.d/70-fortress-volatile.conf <<'EOF'
+# info level); nothing is handed on to a syslog daemon that could write it to disk. Drop-ins apply
+# in file-name order across /etc and /usr/lib, and systemd's own syslog.conf turns forwarding on,
+# so this file is named to sort last (the older 70- name lost to it).
+rm -f /etc/systemd/journald.conf.d/70-fortress-volatile.conf
+cat >/etc/systemd/journald.conf.d/zz-fortress-volatile.conf <<'EOF'
 [Journal]
 Storage=volatile
 RuntimeMaxUse=8M
@@ -49,6 +52,17 @@ MaxLevelSyslog=warning
 ForwardToSyslog=no
 EOF
 systemctl restart systemd-journald || true
+# What the journal held before these settings (logins, client addresses) goes now.
+journalctl --rotate >/dev/null 2>&1 || true
+journalctl --vacuum-time=1s >/dev/null 2>&1 || true
+
+# Strict logless: no login records. Old ones (with addresses) are deleted; the files become links
+# to /dev/null, so whatever still writes them (boot records, an older sshd) keeps nothing, and
+# logrotate leaves links alone. `last` and `lastb` then show nothing.
+for f in /var/log/wtmp /var/log/btmp /var/log/lastlog; do
+  rm -f "$f" "$f".[0-9]* "$f".[0-9]*.gz
+  ln -s /dev/null "$f"
+done
 
 echo "[3/4] Disk swap off, compressed RAM swap (zram) on; core dumps off; BBR + kernel hardening..."
 # Disk swap could write tmpfs secrets to disk, so it stays off. B12: zram is compressed RAM

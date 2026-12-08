@@ -1317,6 +1317,15 @@ def adguard_logs_on(cfg: dict) -> bool:
                for sec, keys in AGH_LOGS_OFF.items())
 
 
+def remove_adguard_log_files(agh_dir: pathlib.Path) -> None:
+    """Delete what the query log or statistics ever wrote (a link is removed, never followed).
+    The dashboard login (sessions.db) stays."""
+    for name in AGH_LOG_FILES:
+        f = agh_dir / "data" / name
+        if f.is_symlink() or f.is_file():
+            f.unlink()
+
+
 def force_adguard_logs_off(cfg: dict) -> dict:
     for sec, keys in AGH_LOGS_OFF.items():
         if not isinstance(cfg.get(sec), dict):
@@ -1543,6 +1552,7 @@ def render_configs(sec: dict) -> None:
     if re.search(r"__[A-Z][A-Z0-9_]*__", re.sub(r"(?m)^\s*#.*$", "", agh_tmpl)):
         raise SystemExit("AdGuardHome.template.yaml has a placeholder render_configs does not fill")
     _write_placed(RAM_DIR / AGH_RUNNING, apply_adguard_user(agh_tmpl, sec.get("adguard_user")))
+    remove_adguard_log_files((RAM_DIR / AGH_RUNNING).parent)   # strict logless: old log files go too
 
     # 2b. nginx SNI router (F3 DoH on 443, F6 backup route): present only while wanted, so its unit's
     # ConditionPathExists= keeps it stopped otherwise and sing-box keeps port 443.
@@ -2006,11 +2016,7 @@ def enforce_adguard_no_logs(run=subprocess.run) -> bool:
     run(["systemctl", "stop", "adguardhome"], check=False)
     _write_placed(path, yaml.safe_dump(force_adguard_logs_off(cfg), sort_keys=False, allow_unicode=True,
                                        default_flow_style=False))
-    data = path.parent / "data"
-    for name in AGH_LOG_FILES:
-        f = data / name
-        if f.is_symlink() or f.is_file():
-            f.unlink()
+    remove_adguard_log_files(path.parent)
     run(["systemctl", "start", "adguardhome"], check=False)
     print("AdGuard query log / statistics were switched on: turned off again, AdGuard restarted, files deleted.")
     return True

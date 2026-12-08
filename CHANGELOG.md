@@ -12,7 +12,7 @@ Run `deploy.sh` again with the same arguments: every key is kept. Afterwards:
 ### Security
 - The Windows kill switch is on by default while Full or Traffic is on; only `fortress.ps1 killswitch off` disarms it. An install that already chose `off` keeps it.
 - Every transport dials the server's IP, so a device never looks the server's name up outside the tunnel; the name is only the TLS server name. Re-sync the PC and phones after the deploy.
-- Strict logless: AdGuard's query log and statistics are always off (dashboard switches are no longer kept, and one switched on is turned off again within seconds, with its files deleted); journald keeps only warnings and errors and feeds no syslog; sshd logs nothing.
+- Strict logless: AdGuard's query log and statistics are always off (dashboard switches are no longer kept, and one switched on is turned off again within seconds, with its files deleted); journald keeps only warnings and errors and feeds no syslog (its drop-in now sorts after systemd's own `syslog.conf`), and what it held before is cleared; sshd logs nothing; old login records are deleted and `wtmp`, `btmp` and `lastlog` become links to `/dev/null`; old AdGuard log files are deleted at every deploy and unlock.
 - No default resolver profile anywhere (no one else's NextDNS ID).
 - The portal does each TLS handshake in its own thread with timeouts; connections and failures are bounded.
 - The SSH host key is verified (pinned fingerprint or known_hosts) before any authentication.
