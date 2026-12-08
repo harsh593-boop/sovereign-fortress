@@ -1303,7 +1303,26 @@ def fortress_filters(filters: list[dict]) -> list[dict]:
             out.append({"enabled": True, "url": url, "name": name, "id": next_id})
             next_id += 1
     return out
-AGH_LOG_KEYS = ("enabled", "file_enabled", "interval", "size_memory", "ignored", "ignored_enabled")
+# Strict logless (owner 2026-12-08): the query log and statistics are always off. The dashboard
+# can still flip them for a moment; fortress-agh-capture.path then turns them off again within
+# seconds, restarts AdGuard (clearing what it held in memory) and deletes any files they wrote.
+AGH_LOGS_OFF = {"querylog": {"enabled": False, "file_enabled": False, "size_memory": 0},
+                "statistics": {"enabled": False}}
+AGH_LOG_FILES = ("querylog.json", "querylog.json.1", "stats.db")
+
+
+def adguard_logs_on(cfg: dict) -> bool:
+    """True when an AdGuard config would keep any query log or statistics."""
+    return any(isinstance(cfg.get(sec), dict) and any(bool(cfg[sec].get(k)) for k, off in keys.items() if off is False)
+               for sec, keys in AGH_LOGS_OFF.items())
+
+
+def force_adguard_logs_off(cfg: dict) -> dict:
+    for sec, keys in AGH_LOGS_OFF.items():
+        if not isinstance(cfg.get(sec), dict):
+            cfg[sec] = {}
+        cfg[sec].update(keys)
+    return cfg
 
 
 def _clean_filter_list(items) -> list[dict]:
@@ -1348,9 +1367,7 @@ def capture_adguard_user(path: pathlib.Path) -> dict | None:
         "filtering": {k: (filtering[k] if k in filtering else dns[k]) for k in AGH_FILTERING_KEYS
                       if k in filtering or k in dns},
     }
-    for section in ("querylog", "statistics"):
-        s = cfg.get(section) if isinstance(cfg.get(section), dict) else {}
-        user[section] = {k: s[k] for k in AGH_LOG_KEYS if k in s}
+    # Query log and statistics are not dashboard choices any more (strict logless): never kept.
     return json.loads(json.dumps(user, default=str))  # plain JSON types for the vault
 
 
@@ -1375,10 +1392,8 @@ def apply_adguard_user(rendered: str, user: dict | None) -> str:
             cfg["filtering"][k] = v
             if k in (cfg.get("dns") or {}):
                 cfg["dns"][k] = v
-    for section in ("querylog", "statistics"):
-        for k, v in (user.get(section) or {}).items():
-            if k in AGH_LOG_KEYS:
-                cfg.setdefault(section, {})[k] = v
+    # A vault from before strict logless may still hold log choices: they are ignored.
+    force_adguard_logs_off(cfg)
     return yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True, default_flow_style=False)
 
 
@@ -1973,10 +1988,39 @@ def cmd_render(args: argparse.Namespace) -> None:
     print("Re-rendered configs in RAM.")
 
 
+def enforce_adguard_no_logs(run=subprocess.run) -> bool:
+    """Strict logless: if the dashboard turned the query log or statistics on, stop AdGuard (what
+    it logged in memory goes with it), write its settings back with them off, delete any log files
+    and start it again. True when it had to step in."""
+    path = RAM_DIR / AGH_RUNNING
+    if path.is_symlink() or not path.is_file():
+        return False
+    import yaml
+
+    try:
+        cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return False
+    if not isinstance(cfg, dict) or not adguard_logs_on(cfg):
+        return False
+    run(["systemctl", "stop", "adguardhome"], check=False)
+    _write_placed(path, yaml.safe_dump(force_adguard_logs_off(cfg), sort_keys=False, allow_unicode=True,
+                                       default_flow_style=False))
+    data = path.parent / "data"
+    for name in AGH_LOG_FILES:
+        f = data / name
+        if f.is_symlink() or f.is_file():
+            f.unlink()
+    run(["systemctl", "start", "adguardhome"], check=False)
+    print("AdGuard query log / statistics were switched on: turned off again, AdGuard restarted, files deleted.")
+    return True
+
+
 def cmd_adguard_capture(args: argparse.Namespace) -> None:
     """Run by fortress-agh-capture.path after AdGuard rewrites its settings: keep the owner's
     dashboard choices in the vault (re-sealed with the in-RAM key; no passphrase needed)."""
     sec = _load_runtime_secrets()
+    enforce_adguard_no_logs()
     captured = capture_adguard_user(RAM_DIR / AGH_RUNNING)
     if captured is None or captured == sec.get("adguard_user"):
         print("AdGuard dashboard settings unchanged.")

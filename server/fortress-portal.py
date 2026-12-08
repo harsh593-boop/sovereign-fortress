@@ -439,9 +439,10 @@ def build_singbox_client_config(p: dict, mode: str, dns_path: str = "direct", pr
         {
             "type": "hysteria2",
             "tag": "hy2-std",
-            # B11: the QUIC transports dial the DuckDNS name (they send it as SNI anyway), so they
-            # follow a changed server address; VLESS and SS-2022 keep the IP as the fallback.
-            "server": domain,
+            # Every transport dials the IP: dialing the name would make the device look it up
+            # outside the tunnel (owner 2026-12-08). The name stays the TLS server name. After an
+            # IP change the backup route (F6) carries on until the profile is fetched again.
+            "server": ipv4,
             "server_port": 8443,
             # B19: no up_mbps/down_mbps, so Hysteria uses BBR instead of fixed Brutal rates.
             "password": p["hy2_password"],
@@ -450,7 +451,7 @@ def build_singbox_client_config(p: dict, mode: str, dns_path: str = "direct", pr
         {
             "type": "tuic",
             "tag": "tuic-v5",
-            "server": domain,
+            "server": ipv4,
             "server_port": 443,
             "uuid": p["uuid"],
             "password": p["tuic_password"],
@@ -469,7 +470,7 @@ def build_singbox_client_config(p: dict, mode: str, dns_path: str = "direct", pr
         {
             "type": "hysteria2",
             "tag": "hy2-sal",
-            "server": domain,
+            "server": ipv4,
             "server_port": 9444,
             "password": p["hy2_password"],
             "obfs": {"type": "salamander", "password": p["salamander_password"]},
@@ -593,15 +594,15 @@ def build_uris(p: dict) -> list[str]:
         f"&type=tcp&flow=xtls-rprx-vision#Fortress-VLESS-Reality"
     )
     hy2 = (
-        f"hy2://{urllib.parse.quote(p['hy2_password'])}@{dom}:8443"
+        f"hy2://{urllib.parse.quote(p['hy2_password'])}@{ipv4}:8443"
         f"?sni={dom}&alpn=h3#Fortress-HY2"
     )
     hy2_sal = (
-        f"hy2://{urllib.parse.quote(p['hy2_password'])}@{dom}:9444"
+        f"hy2://{urllib.parse.quote(p['hy2_password'])}@{ipv4}:9444"
         f"?sni={dom}&alpn=h3&obfs=salamander&obfs-password={urllib.parse.quote(p['salamander_password'])}#Fortress-HY2-Sal"
     )
     tuic = (
-        f"tuic://{p['uuid']}:{urllib.parse.quote(p['tuic_password'])}@{dom}:443"
+        f"tuic://{p['uuid']}:{urllib.parse.quote(p['tuic_password'])}@{ipv4}:443"
         f"?sni={dom}&alpn=h3&congestion_control=bbr&udp_relay_mode=native#Fortress-TUICv5"
     )
     # B21: SIP002 for 2022 ciphers: method and key percent-encoded, not base64 (some clients
@@ -629,7 +630,8 @@ def wstunnel_client_command(p: dict) -> str:
     flag = f" -P {prefix}" if prefix else ""
     return (
         "wstunnel client -L 'udp://51820:127.0.0.1:51820?timeout_sec=0'"
-        f"{flag} wss://{p['domain']}:{p.get('wstunnel_port', 8080)}"
+        f"{flag} --tls-sni-override {p['domain']} --tls-verify-certificate"
+        f" wss://{p['server_ipv4']}:{p.get('wstunnel_port', 8080)}"
     )
 
 

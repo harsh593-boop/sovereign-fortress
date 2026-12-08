@@ -1519,12 +1519,13 @@ class FailedStartKillSwitchTests(unittest.TestCase):
 
     PS1 = ROOT / "client" / "windows" / "fortress.ps1"
 
-    def _run(self, armed: bool, mode: str = "full") -> dict:
+    def _run(self, armed: bool | None, mode: str = "full") -> dict:
         if os.name != "nt":
             self.skipTest("PowerShell on Windows")
         with tempfile.TemporaryDirectory() as td:
             ks, sm = pathlib.Path(td) / "ks.txt", pathlib.Path(td) / "mode.txt"
-            ks.write_text("on" if armed else "off", encoding="utf-8")
+            if armed is not None:   # None: no choice made yet (a fresh install)
+                ks.write_text("on" if armed else "off", encoding="utf-8")
             pre = (f"$KillSwitchFlag='{ks}'; $StateMode='{sm}'; $LogDir='logs'; $global:log=@()\n"
                    "function Enable-KillSwitch { $global:log += 'block'; 'pipeline noise' }\n"
                    "function Apply-Off { $global:log += 'off'; 'more noise' }\n")
@@ -1540,6 +1541,29 @@ class FailedStartKillSwitchTests(unittest.TestCase):
         self.assertEqual((out["log"], out["mode"]), (["block"], "full"))
         self.assertEqual(len(out["m"]), 1, "the message must be one string, not pipeline output")
         self.assertIn("kill switch is blocking", out["m"][0])
+
+    def test_kill_switch_is_on_by_default(self) -> None:
+        # Owner 2026-12-08 (SPEC Q2): with no choice made, the kill switch is armed.
+        out = self._run(None)
+        self.assertEqual((out["log"], out["mode"]), (["block"], "full"))
+
+    def test_kill_switch_flag_values(self) -> None:
+        if os.name != "nt":
+            self.skipTest("PowerShell on Windows")
+        with tempfile.TemporaryDirectory() as td:
+            ks = pathlib.Path(td) / "ks.txt"
+            got = {}
+            for label, content in (("missing", None), ("on", "on"), ("off", "off"), ("off+newline", "off\r\n"),
+                                   ("empty", ""), ("garbage", "maybe")):
+                if ks.exists():
+                    ks.unlink()
+                if content is not None:
+                    ks.write_text(content, encoding="utf-8")
+                res = _run_ps_functions(self.PS1, ["Test-KillSwitchEnabled"], "Test-KillSwitchEnabled", f"$KillSwitchFlag='{ks}'")
+                self.assertEqual(res.returncode, 0, res.stderr)
+                got[label] = res.stdout.strip().splitlines()[-1]
+        self.assertEqual(got, {"missing": "True", "on": "True", "off": "False", "off+newline": "False",
+                               "empty": "True", "garbage": "True"}, "only an explicit 'off' disarms it")
 
     def test_without_kill_switch_back_to_off(self) -> None:
         out = self._run(False)
@@ -1657,7 +1681,9 @@ class WstunnelPathSecretTests(unittest.TestCase):
         cmd = portal.wstunnel_client_command(p)
         self.assertIn("-P abcdefghijklmnopqrstuvwx", cmd)
         self.assertIn("udp://51820:127.0.0.1:51820?timeout_sec=0", cmd)
-        self.assertTrue(cmd.endswith(f"wss://{MOCK_PARAMS['domain']}:8080"))
+        # Dials the IP (no lookup of the name outside the tunnel); the name is only the TLS name.
+        self.assertTrue(cmd.endswith(f"wss://{MOCK_PARAMS['server_ipv4']}:8080"))
+        self.assertIn(f"--tls-sni-override {MOCK_PARAMS['domain']} --tls-verify-certificate", cmd)
 
 
 class NoSigpipeUnderPipefailTests(unittest.TestCase):
@@ -2615,8 +2641,51 @@ class AdGuardDashboardChoicesTests(unittest.TestCase):
             out = self._running(ram)
         self.assertIn(1795740971, [f["id"] for f in out["filters"]])
         self.assertIn("||ads.example.com^", out["user_rules"])
-        self.assertEqual(out["querylog"]["interval"], "6h")
         self.assertEqual(out["filtering"]["blocked_services"]["ids"], ["tiktok"])
+        # Strict logless: a vault from before still holding log choices never turns them on.
+        self.assertIs(out["querylog"]["enabled"], False)
+        self.assertIs(out["querylog"]["file_enabled"], False)
+        self.assertIs(out["statistics"]["enabled"], False)
+
+    def test_log_switches_are_never_kept(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vault, ram, _ = _render_server(td, "fortress_vault_agh_d")
+            cfg = self._running(ram)
+            cfg["querylog"].update(enabled=True, file_enabled=True, interval="2160h")
+            cfg["statistics"].update(enabled=True)
+            self._write_running(ram, cfg)
+            sec = json.loads((ram / "secrets.json").read_text(encoding="utf-8"))
+            vault.render_configs(sec)
+            out = self._running(ram)
+            stored = json.loads((ram / "secrets.json").read_text(encoding="utf-8"))["adguard_user"]
+        self.assertEqual((out["querylog"]["enabled"], out["querylog"]["file_enabled"], out["statistics"]["enabled"]),
+                         (False, False, False), "a redeploy or unlock never brings the logs back")
+        self.assertNotIn("querylog", stored)
+        self.assertNotIn("statistics", stored)
+
+    def test_dashboard_switching_logs_on_is_undone_at_once(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vault, ram, _ = _render_server(td, "fortress_vault_agh_e")
+            cfg = self._running(ram)
+            cfg["querylog"].update(enabled=True)
+            cfg["statistics"].update(enabled=True)
+            self._write_running(ram, cfg)
+            data = ram / "adguard" / "data"
+            data.mkdir(exist_ok=True)
+            for f in ("querylog.json", "stats.db", "sessions.db"):
+                (data / f).write_text("x", encoding="utf-8")
+            calls: list = []
+            self.assertTrue(vault.enforce_adguard_no_logs(run=lambda a, **k: calls.append(a[1:])))
+            out = self._running(ram)
+            left = sorted(p.name for p in data.iterdir())
+            again = vault.enforce_adguard_no_logs(run=lambda a, **k: calls.append(a[1:]))
+        self.assertEqual(calls, [["stop", "adguardhome"], ["start", "adguardhome"]], "stopped first, started after")
+        self.assertEqual((out["querylog"]["enabled"], out["statistics"]["enabled"]), (False, False))
+        self.assertEqual(left, ["sessions.db"], "log files deleted; the dashboard login stays")
+        self.assertFalse(again, "nothing to do once they are off")
+        src = (ROOT / "server" / "fortress-vault.py").read_text(encoding="utf-8")
+        capture = src[src.index("def cmd_adguard_capture"):src.index("def cmd_client_params")]
+        self.assertIn("enforce_adguard_no_logs()", capture, "the dashboard watcher runs it on every change")
 
     def test_deploy_waits_until_adguard_really_answers(self) -> None:
         # Phase 7 live: with 1.8 million rules AdGuard was "active" but not yet serving DNS when
@@ -3687,14 +3756,21 @@ class ClientProfileFixTests(unittest.TestCase):
             for g in groups.values():
                 self.assertEqual(g["interval"], "1m", label)
 
-    def test_quic_transports_dial_the_name_and_tcp_ones_keep_the_ip(self) -> None:
-        # B11: Hysteria 2 / TUIC follow a changed address through DuckDNS; VLESS and SS-2022
-        # stay on the IP as the fallback, and never make the client look the name up.
+    def test_every_transport_dials_the_ip_so_the_name_is_never_looked_up(self) -> None:
+        # Owner 2026-12-08 (SPEC Q1): the server's name is never looked up outside the tunnel, so
+        # every transport dials the IP; the QUIC ones keep the name only as their TLS server name.
+        ip, dom = MOCK_PARAMS["server_ipv4"], MOCK_PARAMS["domain"]
         for label, cfg in self._profiles():
             servers = {o["tag"]: o.get("server") for o in cfg["outbounds"] if o["type"] not in ("urltest", "selector", "direct")}
-            self.assertEqual(servers, {"vless-reality": MOCK_PARAMS["server_ipv4"], "ss2022": MOCK_PARAMS["server_ipv4"],
-                                       "hy2-std": MOCK_PARAMS["domain"], "tuic-v5": MOCK_PARAMS["domain"],
-                                       "hy2-sal": MOCK_PARAMS["domain"]}, label)
+            self.assertEqual(servers, {t: ip for t in ("vless-reality", "ss2022", "hy2-std", "tuic-v5", "hy2-sal")}, label)
+            for o in cfg["outbounds"]:
+                if o["tag"] in ("hy2-std", "tuic-v5", "hy2-sal"):
+                    self.assertEqual(o["tls"]["server_name"], dom, f"{label}: certificate still checked for the name")
+        portal = _load_mod("fortress_portal_q1", ROOT / "server" / "fortress-portal.py")
+        for uri in portal.build_uris(MOCK_PARAMS):
+            if uri.startswith(("hy2://", "tuic://")):
+                self.assertIn(f"@{ip}:", uri)
+                self.assertIn(f"sni={dom}", uri)
             resolver = cfg["route"]["default_domain_resolver"]
             server = next(s for s in cfg["dns"]["servers"] if s["tag"] == resolver)
             self.assertEqual(server["type"], "local", f"{label}: the name is resolved outside the tunnel")
@@ -3740,6 +3816,24 @@ class AcmeContactTests(_VaultStateCase):
         self.assertIn('ACME_EMAIL="$ACME_CONTACT"', deploy)
         self.assertIn('[[ -n "$ACME_EMAIL" ]] && args+=(--email "$ACME_EMAIL")',
                       (ROOT / "server" / "acme-duckdns.sh").read_text(encoding="utf-8"))
+
+
+class StrictLoglessServerTests(unittest.TestCase):
+    """Owner 2026-12-08 (SPEC Q3): no record of connections, logins or addresses on the server."""
+
+    def test_journal_keeps_no_info_lines_and_feeds_no_syslog(self) -> None:
+        conf = (ROOT / "server" / "ram-runtime.sh").read_text(encoding="utf-8")
+        block = conf[conf.index("70-fortress-volatile.conf <<'EOF'"):]
+        block = block[:block.index("\nEOF")]
+        for line in ("Storage=volatile", "MaxLevelStore=warning", "ForwardToSyslog=no"):
+            self.assertIn(f"\n{line}", block)
+
+    def test_sshd_logs_nothing_and_is_tested_before_reload(self) -> None:
+        deploy = (ROOT / "server" / "deploy.sh").read_text(encoding="utf-8")
+        part = deploy[deploy.index("SSH_QUIET_DROPIN="):deploy.index('echo "=== DEPLOY COMPLETE ==="')]
+        self.assertIn("LogLevel QUIET", part)
+        self.assertLess(part.index("sshd -t"), part.index("ssh_reload"), "tested before sshd reloads")
+        self.assertIn('rm -f "$SSH_QUIET_DROPIN"', part, "a refused setting is removed, so SSH stays usable")
 
 
 class ServerHardeningTests(unittest.TestCase):
@@ -3904,7 +3998,7 @@ class NeverStrandThePcTests(unittest.TestCase):
 
 
 class WindowsFailClosedTests(unittest.TestCase):
-    """B8: sing-box runs as a restart-on-failure service; opt-in persistent kill switch; warning."""
+    """B8: sing-box runs as a restart-on-failure service; persistent kill switch (on by default); warning."""
 
     PS1 = ROOT / "client" / "windows" / "fortress.ps1"
     SRC = PS1.read_text(encoding="utf-8")
@@ -3960,7 +4054,7 @@ class WindowsFailClosedTests(unittest.TestCase):
                                     "C:\\Program Files\\SovereignFortress\\wstunnel.exe"})
         self.assertEqual([r.get("InterfaceAlias") for r in rules if r.get("InterfaceAlias")], ["fortress0"])
 
-    def test_kill_switch_is_opt_in_and_only_off_lifts_it(self) -> None:
+    def test_kill_switch_rules_and_only_off_lifts_it(self) -> None:
         enable = self._body("Enable-KillSwitch")
         self.assertIn("if (-not (Test-KillSwitchEnabled)) { return }", enable)
         self.assertIn("-DefaultOutboundAction Block", enable)
@@ -3986,7 +4080,8 @@ class WindowsFailClosedTests(unittest.TestCase):
         self.assertIn("if ($core) { throw }", add, "a core rule that fails stops the kill switch")
         self.assertIn("Disable-KillSwitch", self._body("Apply-Off"))
         self.assertIn("$keepKillSwitch = Test-KillSwitchEnabled", self.SRC, "a reinstall keeps the user's choice")
-        self.assertIn("-Value $(if ($keepKillSwitch) { 'on' } else { 'off' })", self.SRC, "default off at first install")
+        self.assertIn("-Value $(if ($keepKillSwitch) { 'on' } else { 'off' })", self.SRC,
+                      "first install: on (Test-KillSwitchEnabled is true without a flag file)")
 
     def test_watchdog_warns_when_tunnel_stays_down(self) -> None:
         watch = self._body("Invoke-Watch")
@@ -6542,6 +6637,8 @@ class AnyTlsRouteTests(unittest.TestCase):
                 self.assertEqual(body, b"through-anytls", "a sing-box client gets in (it offers X25519MLKEM768)")
                 # A classical TLS client (no ML-KEM) is refused in the handshake (an alert or a reset).
                 ctx = ssl.create_default_context(cafile=str(cert))
+                # Python on OpenSSL 3.5+ offers ML-KEM by default; keep this client classical.
+                ctx.set_ecdh_curve("prime256v1")
                 with self.assertRaises(OSError):
                     with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
                         ctx.wrap_socket(raw, server_hostname=host).close()

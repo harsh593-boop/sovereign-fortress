@@ -122,7 +122,7 @@ The host firewall lives in its own chains (`FORTRESS-IN`, `FORTRESS-FWD`, `FORTR
 
 ### 3.5 DNS pipeline
 - **One resolver address.** Every tunnel uses the same DNS address, `10.255.255.53`, a virtual IP on the server answered by AdGuard Home.
-- **Filtering.** AdGuard applies its block lists (ads, trackers, malware, phishing, abused domain endings, DNS rebinding protection) and answers blocked names with `0.0.0.0`. The query log and statistics are disabled, so nothing about individual lookups is stored.
+- **Filtering.** AdGuard applies its block lists (ads, trackers, malware, phishing, abused domain endings, DNS rebinding protection) and answers blocked names with `0.0.0.0`. The query log and statistics are disabled, so nothing about individual lookups is stored; if the dashboard switches them on, a watcher turns them off again within seconds, restarts AdGuard and deletes their files.
 - **Upstreams.** Unanswered queries go, encrypted, to the configured upstream services (DoH for the presets; DoT, DoQ or HTTP/3 for custom ones). In the default `spread` mode each query goes to **one** of them, so no single service sees the full browsing history. No EDNS client subnet is sent, so upstreams learn only the server's address. Alternatively, `recursive` mode runs Unbound on loopback with DNSSEC and QNAME minimisation, using no third-party DNS service (Quad9 stays as a fallback for when Unbound does not answer).
 - **Integrity.** DNSSEC validation is enabled; answers with broken signatures are refused (`SERVFAIL`).
 - **Public Fortress DNS (optional).** On its own name, AdGuard offers DoH (HTTP/2 and HTTP/3), DoT and DoQ to registered devices only. Each device has a client ID carried in the DoH path or the DoT/DoQ server name. Unknown or missing IDs receive `REFUSED`. TLS 1.2+ with forward-secret ciphers only (TLS 1.3 with X25519MLKEM768 for current clients); repeated failed logins block the source address.
@@ -208,7 +208,7 @@ Rule order matters; each rule is placed where it is for a reason:
 In Traffic mode the same building blocks are used in the opposite sense: DNS traffic, the DoH services and the PC's DNS programs are routed **direct**, so DNS behaves exactly as without the VPN, while everything else is tunnelled.
 
 ### 4.4 Kill switch
-When armed, the kill switch is active only while Full or Traffic mode is on; a start puts it up before the tunnel starts, so nothing leaves outside the tunnel during the start. It sets Windows Firewall's default outbound action to **Block** on all profiles and allows only:
+The kill switch is armed by default (`killswitch off` disarms it). When armed, it is active only while Full or Traffic mode is on; a start puts it up before the tunnel starts, so nothing leaves outside the tunnel during the start. It sets Windows Firewall's default outbound action to **Block** on all profiles and allows only:
 - `sing-box.exe` and `wstunnel.exe`;
 - the tunnel: its own addresses (`172.19.0.0/30`, `fdfe:dcba:9876::/126`), which Windows accepts before the adapter exists, and the interface `fortress0` once it does;
 - local-network ranges, link-local discovery and DHCP.
@@ -289,7 +289,7 @@ Phones use the official sing-box app (or NekoBox / WireGuard) with profiles down
 | Protocol choice does not connect | The previous choice is restored. |
 | Network not yet available at boot | Start is deferred until a physical adapter is up. |
 | Server reboot | Services stay stopped until the vault is unlocked; with the kill switch on, a Full-mode PC has no internet until then. The unlock tool turns the VPN off, unlocks, then restores the mode. |
-| Server address changes | DuckDNS follows the new address; QUIC transports dial the name; `fortressctl status` warns that profiles need re-syncing. |
+| Server address changes | DuckDNS follows the new address; every transport dials the IP (no lookup outside the tunnel), so only the CDN backup route keeps working; `fortressctl status` warns that profiles need re-syncing. |
 | Certificate near expiry | Renewed automatically 30 days before expiry; the vault is re-sealed. |
 | Re-running deploy | Idempotent: all keys and settings are kept; settings clients depend on change only with explicit confirmation. |
 

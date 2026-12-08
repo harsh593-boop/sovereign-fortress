@@ -36,12 +36,17 @@ systemctl start "$MOUNT_UNIT"
 
 echo "[2/4] Setting volatile journald budget (RuntimeMaxUse=8M so /run never fills)..."
 mkdir -p /etc/systemd/journald.conf.d
+# Strict logless: RAM only, and only warnings and errors are kept (connection and login lines are
+# info level); nothing is handed on to a syslog daemon that could write it to disk.
 cat >/etc/systemd/journald.conf.d/70-fortress-volatile.conf <<'EOF'
 [Journal]
 Storage=volatile
 RuntimeMaxUse=8M
 RuntimeKeepFree=32M
 Compress=yes
+MaxLevelStore=warning
+MaxLevelSyslog=warning
+ForwardToSyslog=no
 EOF
 systemctl restart systemd-journald || true
 

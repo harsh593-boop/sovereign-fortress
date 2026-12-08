@@ -960,6 +960,22 @@ elif [[ -f "$SSH_PQ_DROPIN" ]]; then
   echo "  SSH: post-quantum-only setting removed (ssh_pq_only off)."
 fi
 
+# Strict logless (owner 2026-12-08): sshd logs no connections, logins or addresses. Same
+# fail-safe as above: tested first, removed if sshd refuses it, open sessions stay.
+SSH_QUIET_DROPIN=/etc/ssh/sshd_config.d/06-fortress-no-logs.conf
+if ! grep -qsx "LogLevel QUIET" "$SSH_QUIET_DROPIN"; then
+  install -d -m 0755 /etc/ssh/sshd_config.d
+  printf '# Sovereign Fortress (strict logless): sshd writes no log lines.\nLogLevel QUIET\n' > "$SSH_QUIET_DROPIN"
+  chmod 0644 "$SSH_QUIET_DROPIN"
+  if sshd -t 2>/dev/null; then
+    ssh_reload
+    echo "  SSH: no log lines (${SSH_QUIET_DROPIN}); open sessions stay connected."
+  else
+    rm -f "$SSH_QUIET_DROPIN"
+    echo "WARNING: sshd refused LogLevel QUIET; removed it, SSH logging unchanged." >&2
+  fi
+fi
+
 echo "=== DEPLOY COMPLETE ==="
 ss -tulnp
 free -m

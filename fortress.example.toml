@@ -64,9 +64,9 @@ acme_email = ""
 unlock_mode = "manual"
 
 # The DuckDNS updater (every 5 minutes) lets DuckDNS point your names at the address it
-# sees from the VPS, so they follow a changed public IP; Hysteria 2 and TUIC dial the name and
-# keep working, and `fortressctl status` warns that the other profiles need a re-deploy and
-# re-sync. false pins the names to the address given to deploy.sh (use it when the VPS reaches
+# sees from the VPS, so they follow a changed public IP; the clients dial the IP (never looking
+# the name up outside the tunnel), so only the CDN backup route keeps working, and
+# `fortressctl status` warns that the profiles need a re-deploy and re-sync. false pins the names to the address given to deploy.sh (use it when the VPS reaches
 # the internet through a different address than clients use, e.g. a NAT gateway).
 # deploy.sh reads FORTRESS_DUCKDNS_FOLLOW_IP. Best of all, reserve the public IP (README).
 duckdns_follow_ip = true
@@ -179,9 +179,9 @@ devices = ["pc", "phone"]
 # `sudo fortressctl device list`). The server registers "pc" and "phone" by default.
 device = "pc"
 
-# Kill switch (off by default): while Full or Traffic mode is on, Windows Firewall lets
+# Kill switch (on by default): while Full or Traffic mode is on, Windows Firewall lets
 # nothing out except through the tunnel, also when sing-box restarts. It is a command, not a
-# setting here: `fortress.ps1 killswitch on` / `off` (no admin needed). The choice is kept
+# setting here: `fortress.ps1 killswitch off` / `on` (no admin needed). The choice is kept
 # across mode switches, reinstalls and reboots until you change it; `off` mode always works.
 
 # Which protocol the VPN uses (the profiles' "proxy" group). Read by `fortress_sync.py stage`

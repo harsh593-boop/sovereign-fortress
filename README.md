@@ -64,7 +64,7 @@ This is what happens in **Full** mode when you open `example.com`:
 3. **The connection.** The browser connects to the address. The packets enter `fortress0`, sing-box wraps them in the chosen protocol (VLESS-Reality, Hysteria 2 ...) and sends them to the server. sing-box on the server unwraps them and opens the real connection to `example.com`.
 4. **The way back.** The site answers the server; the server sends the answer back through the tunnel; sing-box hands it to the browser.
 
-Every new connection takes the same path. If the protocol in use stops working, the automatic choice moves to another post-quantum one that works, over UDP or TCP, and only when none of them gets through to VLESS-Reality and then the backup route (it tests them every minute); and the kill switch, when on, makes sure nothing goes out unprotected meanwhile.
+Every new connection takes the same path. If the protocol in use stops working, the automatic choice moves to another post-quantum one that works, over UDP or TCP, and only when none of them gets through to VLESS-Reality and then the backup route (it tests them every minute); and the kill switch (on by default) makes sure nothing goes out unprotected meanwhile.
 
 ### DNS in each mode
 | Mode | Traffic | DNS questions answered by | Encrypted? | Changes this PC's DNS settings? |
@@ -89,7 +89,7 @@ A "leak" is anything that goes around the tunnel and shows your real address or 
 In Traffic mode, DNS deliberately leaves from your own connection (that is the point of the mode); every other kind of traffic is protected the same way.
 
 ### The kill switch
-`fortress.ps1 killswitch on` arms it; it is active only while Full or Traffic mode is on, from before the tunnel starts. It sets Windows Firewall's default for outgoing traffic to **block**, then allows only:
+It is on by default (`fortress.ps1 killswitch off` disarms it, `killswitch on` arms it again); it is active only while Full or Traffic mode is on, from before the tunnel starts. It sets Windows Firewall's default for outgoing traffic to **block**, then allows only:
 - the tunnel programs (`sing-box.exe`, `wstunnel.exe`) and the tunnel itself (its adapter `fortress0` and its own addresses, so the rule holds before the adapter exists);
 - the local network (printers, file shares, the router) and DHCP, so the PC keeps its address.
 
@@ -213,7 +213,7 @@ One-time, in a normal PowerShell in the repository folder:
 5. `python tools\fortress_sync.py sync` fetches this PC's parameters (`[client] device`, default `pc`) and stages verified sing-box, wstunnel and WinSW binaries and the client files. You type the 2FA code at each SSH login.
 6. In an **administrator** PowerShell: `powershell -ExecutionPolicy Bypass -File client\windows\fortress.ps1 install`. This is the only UAC prompt: it installs to `C:\Program Files\SovereignFortress` and registers scheduled tasks so mode switches need no admin rights.
 
-Day to day (no admin needed): `fortress.ps1 full`, `traffic`, `dns-only`, `off` and `status` ([modes](#modes)). `fortress.ps1 killswitch on` blocks all traffic outside the tunnel while a mode is on. `fortress.ps1 protocol stealth` (or `auto`, `quantum-safe`, or one protocol) picks the protocol ([protocol choice](#protocol-choice)).
+Day to day (no admin needed): `fortress.ps1 full`, `traffic`, `dns-only`, `off` and `status` ([modes](#modes)). The kill switch blocks all traffic outside the tunnel while Full or Traffic is on; it is on by default (`fortress.ps1 killswitch off` disarms it). `fortress.ps1 protocol stealth` (or `auto`, `quantum-safe`, or one protocol) picks the protocol ([protocol choice](#protocol-choice)).
 
 **The Fortress window**: Start menu → **Sovereign Fortress** (install adds it when Python's `pythonw.exe` is present). It shows the mode, kill switch, protocol choice, the protocol in use right now and whether the backup route is on. It has buttons for the four modes, a protocol picker that says what the selected protocol is for ([which protocol?](#which-protocol)) and **Test connection**, which shows the address the internet sees and how fast each protocol answers. It runs the same `fortress.ps1` commands, so it never asks for admin rights.
 
@@ -364,7 +364,7 @@ How it is kept closed:
 - TLS 1.2+ with forward-secrecy ciphers only; 5 wrong passwords block that address for 30 minutes; plain DNS (53) and AdGuard's plain HTTP port (3001) are never opened.
 - `tests/lab_f3.sh` (Linux, root) runs the real rendered AdGuard + nginx configs in a throwaway network namespace and checks all of the above.
 
-**Your dashboard changes are kept.** Block and allow lists, custom rules, blocked services, safe search, rewrites, and the query log and statistics switches you set in AdGuard's dashboard are saved into the encrypted vault within seconds (`fortress-agh-capture.path`) and put back on every deploy, unlock after a reboot and device change. Only `https://` lists are kept, and Fortress's own rules always stay. Everything that keeps AdGuard closed (listeners, login, certificates, allowed devices, upstreams, rate limits) always comes from Fortress; change those through `fortress.toml` and a deploy.
+**Your dashboard changes are kept.** Block and allow lists, custom rules, blocked services, safe search, and rewrites you set in AdGuard's dashboard are saved into the encrypted vault within seconds (`fortress-agh-capture.path`) and put back on every deploy, unlock after a reboot and device change. Only `https://` lists are kept, and Fortress's own rules always stay. Everything that keeps AdGuard closed (listeners, login, certificates, allowed devices, upstreams, rate limits) always comes from Fortress; change those through `fortress.toml` and a deploy. The query log and statistics stay off (strict logless): if they are switched on in the dashboard, Fortress turns them off again within seconds, restarts AdGuard and deletes anything they wrote.
 
 Clients that use Full mode must be re-synced after the first deploy with Fortress DNS: AdGuard's DoT certificate is then for the DNS name, and the updated profiles expect it.
 
@@ -453,7 +453,7 @@ An Oracle instance's ordinary ("ephemeral") public IP changes after a stop/start
 
 If the address does change anyway:
 - The DuckDNS updater (`fortress-duckdns.timer`, every 5 minutes) lets DuckDNS point your names at the address it sees from the VPS (`duckdns_follow_ip`, default on).
-- Hysteria 2, Salamander and TUIC dial the DuckDNS name, so they keep working. They already send the name as their TLS server name, so dialing it reveals nothing new. VLESS-Reality and SS-2022 keep dialing the IP, so the client never looks the name up for them and Reality's borrowed name stays the only one they show.
+- Every protocol dials the server's IP, so a client never looks the server's name up outside the tunnel; the name is only the TLS server name. After a change only the backup route (it reaches the server by name through the CDN) keeps working until the clients are re-synced.
 - `sudo fortressctl status` prints a warning with the new address: run `sudo FORTRESS_APPLY_SETTINGS=1 ./deploy.sh` with it (the address is a setting clients depend on, so deploy asks for that confirmation) and re-sync the clients.
 
 ### IPv6

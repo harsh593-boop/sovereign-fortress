@@ -18,9 +18,9 @@
       - off:      Stops everything and restores the state from before Fortress changed
                   anything: firewall, interface DNS, DoH entries, browser policies, YogaDNS.
     sing-box runs as the Windows service FortressSingBox (WinSW) and is restarted within
-    seconds if it exits (B8). Optional persistent kill switch: 'killswitch on' blocks all
-    outbound traffic except the tunnel, sing-box itself, loopback, LAN and DHCP while a mode
-    is active; only 'off' lifts it. A per-user watchdog shows a notification if the tunnel
+    seconds if it exits (B8). Kill switch, on by default ('killswitch off' to disarm): blocks all
+    outbound traffic except the tunnel, sing-box itself, loopback, LAN and DHCP while Full or
+    Traffic is active; only 'off' mode lifts it. A per-user watchdog shows a notification if the tunnel
     stays down. 'wstunnel on|off' runs the WireGuard-over-WebSocket client as a service (B6).
     Single UAC elevation at `install` registers SYSTEM scheduled tasks under \SovereignFortress\
     so day-to-day mode switches run cleanly without extra UAC prompts.
@@ -336,7 +336,12 @@ function Start-FortressCore {
 }
 
 function Test-KillSwitchEnabled {
-    return (Test-Path $KillSwitchFlag) -and (([string](Get-Content $KillSwitchFlag -Raw -ErrorAction SilentlyContinue)).Trim() -eq 'on')
+    # On by default: only an explicit 'killswitch off' disarms it (a missing or unreadable flag
+    # counts as on, so a fresh install starts armed).
+    if (-not (Test-Path $KillSwitchFlag)) { return $true }
+    $v = Get-Content $KillSwitchFlag -Raw -ErrorAction SilentlyContinue
+    if ($null -eq $v) { return $true }   # empty or unreadable
+    return ([string]$v).Trim() -ne 'off'
 }
 
 function Get-KillSwitchRuleSpecs {
@@ -1736,7 +1741,7 @@ function Invoke-Watch {
         if ($pub.kill_switch -eq 'on') {
             $text = "Tunnel is down. The kill switch is blocking traffic until it recovers or you run 'off'."
         } else {
-            $text = "Tunnel is down. Traffic and DNS are NOT protected until it recovers. Consider 'killswitch on'."
+            $text = "Tunnel is down. Traffic and DNS are NOT protected until it recovers (the kill switch is off: 'killswitch on' arms it)."
         }
     } elseif ($pub.mode -eq 'off' -and $startup -in @('full', 'traffic', 'dns-only') -and [string]$pub.error) {
         $text = "Could not start $startup yet; Fortress keeps trying (choose Off to stop). $($pub.error)"
@@ -2063,7 +2068,7 @@ function Install-Fortress {
 
     Install-AppShortcut
 
-    Write-Output "[5/5] Sovereign Fortress installed cleanly. Use 'fortress.ps1 full|traffic|dns-only|off|status' (optional: 'killswitch on')."
+    Write-Output "[5/5] Sovereign Fortress installed cleanly. Use 'fortress.ps1 full|traffic|dns-only|off|status' (kill switch on by default; 'killswitch off' disarms it)."
     $resume = Get-Autostart
     if ($resume -ne 'off') {
         Start-ScheduledTask -TaskPath $TaskFolder -TaskName 'autostart' -ErrorAction SilentlyContinue

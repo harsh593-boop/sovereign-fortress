@@ -131,7 +131,7 @@
     {
       "type": "hysteria2",
       "tag": "hy2-std",
-      "server": "__DOMAIN__",
+      "server": "__SERVER_IPV4__",
       "server_port": 8443,
       "password": "__HY2_PASSWORD__",
       "tls": {
@@ -145,7 +145,7 @@
     {
       "type": "tuic",
       "tag": "tuic-v5",
-      "server": "__DOMAIN__",
+      "server": "__SERVER_IPV4__",
       "server_port": 443,
       "uuid": "__UUID__",
       "password": "__TUIC_PASSWORD__",
@@ -170,7 +170,7 @@
     {
       "type": "hysteria2",
       "tag": "hy2-sal",
-      "server": "__DOMAIN__",
+      "server": "__SERVER_IPV4__",
       "server_port": 9444,
       "password": "__HY2_PASSWORD__",
       "obfs": {
