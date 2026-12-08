@@ -7395,5 +7395,59 @@ class AnyTlsStateTests(_VaultStateCase):
                                 if i["tag"] == "anytls-in"), None))
 
 
+class ShippedSettingsTests(unittest.TestCase):
+    """Settings that only the verification checker caught when mutated (P2, 2026-12-08)."""
+
+    def setUp(self) -> None:
+        self.win = json.loads((ROOT / "client" / "windows" / "full.template.json").read_text(encoding="utf-8"))
+        portal = _load_mod("fortress_portal_shipped", ROOT / "server" / "fortress-portal.py")
+        self.phone = portal.build_singbox_client_config(MOCK_PARAMS, "full")
+        self.srv = json.loads((ROOT / "server" / "sing-box.server.template.json").read_text(encoding="utf-8"))
+        self.agh = (ROOT / "server" / "AdGuardHome.template.yaml").read_text(encoding="utf-8")
+
+    @staticmethod
+    def _tls_blocks(node):
+        if isinstance(node, dict):
+            if isinstance(node.get("tls"), dict):
+                yield node.get("tag", "?"), node["tls"]
+            for v in node.values():
+                yield from ShippedSettingsTests._tls_blocks(v)
+        elif isinstance(node, list):
+            for v in node:
+                yield from ShippedSettingsTests._tls_blocks(v)
+
+    def test_full_mode_tun_uses_strict_route(self) -> None:
+        for name, cfg in (("windows", self.win), ("phone", self.phone)):
+            tun = next(i for i in cfg["inbounds"] if i.get("type") == "tun")
+            self.assertIs(tun.get("strict_route"), True, name)
+
+    def test_no_client_tls_skips_certificate_checks(self) -> None:
+        for name, cfg in (("windows", self.win), ("phone", self.phone)):
+            for tag, tls in self._tls_blocks(cfg):
+                self.assertFalse(tls.get("insecure", False), f"{name} {tag}")
+
+    def test_ss2022_client_port_matches_server(self) -> None:
+        port = next(i["listen_port"] for i in self.srv["inbounds"] if i.get("type") == "shadowsocks")
+        for name, cfg in (("windows", self.win), ("phone", self.phone)):
+            ss = [o for o in cfg["outbounds"] if isinstance(o, dict) and o.get("type") == "shadowsocks"]
+            self.assertTrue(ss, name)
+            for o in ss:
+                self.assertEqual(o["server_port"], port, name)
+
+    def test_server_logs_off(self) -> None:
+        self.assertIs(self.srv["log"].get("disabled"), True, "sing-box server log")
+        ql = re.search(r"^querylog:\n((?:[ \t]+.*\n)+)", self.agh, re.M)
+        self.assertIsNotNone(ql)
+        self.assertRegex(ql.group(1), r"(?m)^\s+enabled: false$", "AdGuard query log")
+        self.assertRegex(ql.group(1), r"(?m)^\s+file_enabled: false$", "AdGuard query log file")
+
+    def test_adguard_fallback_and_bootstrap_are_encrypted(self) -> None:
+        for key in ("fallback_dns", "bootstrap_dns"):
+            m = re.search(rf"^\s*{key}:\n((?:\s+- .*\n)+)", self.agh, re.M)
+            self.assertIsNotNone(m, key)
+            for item in re.findall(r"- (\S+)", m.group(1)):
+                self.assertRegex(item, r"^(https|tls|quic)://", f"{key}: {item}")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
