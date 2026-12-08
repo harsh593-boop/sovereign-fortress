@@ -1965,6 +1965,28 @@ class Ipv6RefusedAtOnceTests(unittest.TestCase):
         self.assertIn({"ip_version": 6, "action": "reject"}, rules, f"{label}: IPv6 DNS is still refused later")
         tun = cfg["inbounds"][0]
         self.assertIn("::/1", tun["route_address"], f"{label}: the tunnel still takes IPv6, so it cannot leak")
+        # P2 mutation 2026-12-08: without its own IPv6 address the TUN takes no IPv6 route, and IPv6
+        # leaves by the network card (only the kit's checker caught the phone profile losing it).
+        self.assertTrue(any(ipaddress.ip_interface(a).version == 6 for a in tun["address"]),
+                        f"{label}: the tunnel has an IPv6 address, so IPv6 enters it")
+
+    def test_windows_renderer_matches_python(self) -> None:
+        # P2 mutation 2026-12-08: dropping the IPv6 reject rule from fortress.ps1 was caught only by
+        # the kit's checker. The PowerShell renderer must give exactly what fortress_sync.py gives.
+        sync = _load_mod("fortress_sync_v6ps", ROOT / "tools" / "fortress_sync.py")
+        ps1 = ROOT / "client" / "windows" / "fortress.ps1"
+        for tpl in ("full", "traffic"):
+            raw = (ROOT / "client" / "windows" / f"{tpl}.template.json").read_text(encoding="utf-8")
+            for v6 in (False, True):
+                with tempfile.TemporaryDirectory() as td:
+                    src = pathlib.Path(td) / "t.json"
+                    src.write_text(raw, encoding="utf-8")
+                    res = _run_ps_functions(ps1, ["Expand-Ipv6Rules"],
+                                            f"Expand-Ipv6Rules (Get-Content -Raw '{src}') ${str(v6).lower()}")
+                self.assertEqual(res.returncode, 0, res.stderr)
+                got = re.sub(r"\s+", "", res.stdout)
+                want = re.sub(r"\s+", "", sync.expand_ipv6_placeholders(raw, {"ipv6": v6}))
+                self.assertEqual(got, want, f"{tpl} ipv6={v6}")
 
     def test_every_profile(self) -> None:
         portal = _load_mod("fortress_portal_v6", ROOT / "server" / "fortress-portal.py")
@@ -4648,6 +4670,7 @@ class PerDeviceLoginTests(unittest.TestCase):
         self.assertIsNone(portal.params_for_token(portal_json, "ft_sec_" + "0" * 32))
         old = {k: v for k, v in portal_json.items() if k != "device_params"}
         self.assertIsNotNone(portal.params_for_token(old, old["sub_token"]), "a pre-P8 portal.json still works")
+        self.assertIsNone(portal.params_for_token(old, "ft_sec_" + "0" * 32), "a pre-P8 portal.json refuses a wrong token")
         # Every profile the portal builds for the phone uses the phone's own logins.
         cfg = portal.build_singbox_client_config(got, "full")
         vless = next(o for o in cfg["outbounds"] if o["type"] == "vless")
