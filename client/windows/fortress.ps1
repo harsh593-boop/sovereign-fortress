@@ -2084,6 +2084,15 @@ function Update-ParamsFromPortal {
     $changed = @('uuid', 'wg_client_private_key', 'wg_client_ip', 'wg_preshared_key') |
         Where-Object { [string]$new.$_ -ne [string]$old.$_ }
     if ($old.traffic_login -and [string]$new.traffic_login.uuid -ne [string]$old.traffic_login.uuid) { $changed += 'traffic_login' }
+    # F6: the backup route's CDN address comes from the server's own lookup. It is taken when the
+    # route changed or the address this PC dials is no longer among the server's answers (the CDN's
+    # answers rotate, so a mere reorder changes nothing and restarts nothing).
+    $oldIp = [string]@($old.cdn_ipv4)[0]
+    $newIps = @(@($new.cdn_ipv4) | ForEach-Object { [string]$_ } | Where-Object { $_ })
+    if ([string]$new.cdn_host -ne [string]$old.cdn_host -or [string]$new.cdn_path -ne [string]$old.cdn_path -or
+        ((Test-CdnParams $new) -and $oldIp -notin $newIps) -or ((Test-CdnParams $old) -and -not (Test-CdnParams $new))) {
+        $changed += 'backup route address'
+    }
     if (-not $changed) { return 'keys unchanged' }
     $prevFile = "$DataDir\params.previous.json"
     Copy-Item -Path $ParamsPath -Destination $prevFile -Force

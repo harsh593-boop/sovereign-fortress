@@ -1500,7 +1500,7 @@ class KeyRotationTests(unittest.TestCase):
                        f" if ('{fail}' -eq 'fail-new' -and $u -like '3333*') {{ throw 'no handshake' }} }}\n")
                 call = ("try { $r = Update-ParamsFromPortal } catch { $r = 'ERR ' + $_.Exception.Message }\n"
                         "@{r=$r; url=$global:url; applied=@($global:applied)} | ConvertTo-Json -Compress")
-                res = _run_ps_functions(self.PS1, ["Test-RefreshedParams", "Update-ParamsFromPortal"], call, pre)
+                res = _run_ps_functions(self.PS1, ["Test-RefreshedParams", "Update-ParamsFromPortal", "Test-CdnParams"], call, pre)
                 self.assertEqual(res.returncode, 0, res.stderr)
                 out = json.loads(res.stdout.strip().splitlines()[-1])
                 now = json.loads((d / "params.json").read_text(encoding="utf-8-sig"))
@@ -1521,6 +1521,46 @@ class KeyRotationTests(unittest.TestCase):
                 else:
                     self.assertRegex(out["r"], r"^ERR The portal's answer was not this device's")
                     self.assertEqual((out["applied"], now), ([], old))
+
+    def test_pc_refresh_takes_a_new_backup_route_address(self) -> None:
+        """F6: the CDN address comes from the server's lookup. The refresh takes it when the route
+        is new or the address dialled is gone from the server's answers; a reorder changes nothing."""
+        if os.name != "nt":
+            self.skipTest("PowerShell on Windows")
+        base = {"domain": "example-portal.duckdns.org", "server_ipv4": "203.0.113.10",
+                "sub_token": "ft_sec_" + "a" * 64, "portal_port": 8443,
+                "uuid": "11111111-1111-4111-8111-111111111111", "cdn_host": CDN_HOST, "cdn_path": "/" + "c" * 24}
+        a, b, c = CDN_IPV4, "192.0.2.81", "192.0.2.82"
+        cases = {   # name: (installed, answer, taken)
+            "first address": ({k: v for k, v in base.items()}, {**base, "cdn_ipv4": [a, b]}, True),
+            "reordered": ({**base, "cdn_ipv4": [a, b]}, {**base, "cdn_ipv4": [b, c, a]}, False),
+            "moved": ({**base, "cdn_ipv4": [a, b]}, {**base, "cdn_ipv4": [b, c]}, True),
+            "route off": ({**base, "cdn_ipv4": [a]}, {**base, "cdn_host": "", "cdn_path": "", "cdn_ipv4": []}, True),
+        }
+        with tempfile.TemporaryDirectory() as td:
+            for name, (old, answer, taken) in cases.items():
+                with self.subTest(name):
+                    d = pathlib.Path(td) / name.replace(" ", "-")
+                    d.mkdir()
+                    (d / "params.json").write_text(json.dumps(old), encoding="utf-8")
+                    (d / "answer.json").write_text(json.dumps(answer), encoding="utf-8")
+                    pre = (f"$ParamsPath='{d / 'params.json'}'; $DataDir='{d}'; $global:applied=@()\n"
+                           "function Assert-Admin {}\n"
+                           f"function Get-PortalParams($u, $dn, $ip) {{ Get-Content -Raw '{d / 'answer.json'}' }}\n"
+                           "function Get-CurrentMode { 'full' }\n"
+                           "function Apply-Mode($m) { $global:applied += $m }\n")
+                    call = ("try { $r = Update-ParamsFromPortal } catch { $r = 'ERR ' + $_.Exception.Message }\n"
+                            "@{r=$r; applied=@($global:applied)} | ConvertTo-Json -Compress")
+                    res = _run_ps_functions(self.PS1, ["Test-RefreshedParams", "Update-ParamsFromPortal", "Test-CdnParams"],
+                                            call, pre)
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    out = json.loads(res.stdout.strip().splitlines()[-1])
+                    now = json.loads((d / "params.json").read_text(encoding="utf-8-sig"))
+                    if taken:
+                        self.assertIn("backup route address", out["r"])
+                        self.assertEqual((out["applied"], now), (["full"], answer))
+                    else:
+                        self.assertEqual((out["r"], out["applied"], now), ("keys unchanged", [], old))
 
     def test_pc_refresh_never_looks_the_name_up(self) -> None:
         """Owner 2026-12-08: the daily refresh (which also runs in Off) connects to the server's
