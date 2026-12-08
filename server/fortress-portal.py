@@ -621,8 +621,10 @@ def build_singbox_client_config(p: dict, mode: str, dns_path: str = "direct", pr
         "route": {
             "rule_set": [{"tag": "doh-providers", "type": "inline",
                           "rules": [{"domain_suffix": doh["domains"]}]}],
+            # No early IPv6 refusal here (P3-F1): it would also refuse the device's own DNS over
+            # IPv6 on other ports (DoH to an IPv6 address). Without server IPv6, the reject below the
+            # DNS rules refuses every other IPv6 flow once it is sniffed.
             "rules": ipv6_rules(p, [
-                IPV6_REFUSED_AT_ONCE,
                 *SNIFF_RULES,
                 {"ip_cidr": [f"{ipv4}/32"], "outbound": "direct"},  # own server outside the tunnel
                 {"ip_cidr": [f"{vip}/32"], "outbound": "proxy"},    # Fortress's own DNS address

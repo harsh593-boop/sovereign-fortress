@@ -213,7 +213,6 @@
       }
     ],
     "rules": [
-      "__IPV6_REFUSE_RULE__",
       {
         "port": [
           443

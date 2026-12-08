@@ -2024,9 +2024,20 @@ class Ipv6RefusedAtOnceTests(unittest.TestCase):
 
     def _check(self, cfg: dict, label: str) -> None:
         rules = cfg["route"]["rules"]
-        self.assertEqual(rules[0], IPV6_REFUSED_AT_ONCE, f"{label}: IPv6 is refused before anything else")
-        first_sniff = next(i for i, r in enumerate(rules) if r.get("action") == "sniff")
-        self.assertGreater(first_sniff, 0, label)
+        if label.split()[1] == "full":
+            self.assertEqual(rules[0], IPV6_REFUSED_AT_ONCE, f"{label}: IPv6 is refused before anything else")
+            first_sniff = next(i for i, r in enumerate(rules) if r.get("action") == "sniff")
+            self.assertGreater(first_sniff, 0, label)
+        else:
+            # P3-F1 (model 2026-12-09): the early refusal also refused the device's own DNS over
+            # IPv6 on other ports (DoH to an IPv6 address), which Traffic must let leave.
+            self.assertNotIn(IPV6_REFUSED_AT_ONCE, rules, f"{label}: no early IPv6 refusal in Traffic")
+            reject = rules.index({"ip_version": 6, "action": "reject"})
+            dns_rules = [i for i, r in enumerate(rules)
+                         if r.get("protocol") == "dns" or r.get("rule_set") == ["doh-providers"]
+                         or r.get("port") == [53, 853]]
+            self.assertEqual(len(dns_rules), 3, label)
+            self.assertGreater(reject, max(dns_rules), f"{label}: own DNS over IPv6 leaves before the reject")
         self.assertIn({"ip_version": 6, "action": "reject"}, rules, f"{label}: IPv6 DNS is still refused later")
         tun = cfg["inbounds"][0]
         self.assertIn("::/1", tun["route_address"], f"{label}: the tunnel still takes IPv6, so it cannot leak")
@@ -2137,7 +2148,8 @@ class Ipv6ThroughTunnelTests(unittest.TestCase):
         rules = cfg["route"]["rules"]
         has_refuse = IPV6_REFUSED_AT_ONCE in rules
         has_reject = {"ip_version": 6, "action": "reject"} in rules
-        self.assertEqual((has_refuse, has_reject), (not v6, not v6), label)
+        full = label.split()[1] == "full"
+        self.assertEqual((has_refuse, has_reject), (not v6 and full, not v6), label)
         self.assertEqual(cfg["dns"]["strategy"], "prefer_ipv4" if v6 else "ipv4_only", label)
         self.assertIn("::/1", cfg["inbounds"][0]["route_address"], f"{label}: IPv6 always enters the tunnel")
         self.assertEqual(cfg["route"]["final"], "proxy", label)

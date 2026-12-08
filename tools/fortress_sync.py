@@ -565,7 +565,8 @@ WG_KEY_RE = re.compile(r"[A-Za-z0-9+/]{43}=")
 LOOPBACK_IF = "Loopback Pseudo-Interface 1"   # fortress.ps1 asks Windows for the real name
 WG_V6_PREFIX = "fdfe:dcba:9876:8::"   # WireGuard peers' private IPv6 (server WG_SUBNET6)
 # A server without IPv6 (or ipv6 = off): IPv6 is refused at once, above the sniff rules, so apps
-# move on to IPv4 (fortress-portal.py IPV6_REFUSED_AT_ONCE). With it, IPv6 goes through the tunnel.
+# move on to IPv4 (fortress-portal.py IPV6_REFUSED_AT_ONCE); Traffic has only the later reject, below
+# its DNS rules, so the device's own DNS over IPv6 still leaves. With it, IPv6 goes through the tunnel.
 IPV6_REFUSE_RULE = {"type": "logical", "mode": "and", "rules": [{"ip_version": 6}, {"port": [53, 853], "invert": True}],
                     "action": "reject"}
 IPV6_REJECT_RULE = {"ip_version": 6, "action": "reject"}
