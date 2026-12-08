@@ -203,34 +203,70 @@ def for_core(cfg: dict, core: str) -> dict:
 
 
 CDN_TAG = "cdn-vmess"
-# F6: resolver for the CDN name only. DoH to Cloudflare by address (no lookup to find it), which
-# agrees on X25519MLKEM768 (measured 2026-12-08); sent straight out, as the route it serves
-# exists before the tunnel. Keep in step with tools/fortress_sync.py and the Windows templates.
-CDN_DNS_TAG = "cdn-dns"
-CDN_DNS_SERVER = {"tag": CDN_DNS_TAG, "type": "https", "server": "1.1.1.1", "server_port": 443,
-                  "path": "/dns-query", "tls": {"enabled": True, "server_name": "cloudflare-dns.com"}}
-# Full only. AdGuard cannot find the CDN: it is reached through the tunnel, and the backup route
-# is that tunnel (used when the server's address is blocked). Traffic leaves all DNS, the CDN
-# name too, to the device's own DNS: there "cdn-dns" is the device's resolver.
-CDN_DNS_TRAFFIC = {"tag": CDN_DNS_TAG, "type": "local"}
+CDN_LOOKUP_TTL = 600
+_CDN_CACHE: dict[str, tuple[float, list[str]]] = {}
+_CDN_LOCK = threading.Lock()
+
+
+def lookup_cdn_ipv4(host: str, server_ipv4: str = "") -> list[str]:
+    """F6: the CDN's public IPv4 addresses, looked up HERE (the server's resolver), so the only
+    address a DNS service sees asking for the CDN name is the server's. Clients dial one of them
+    and never look the name up. Same as fortress-vault.py's lookup_cdn_ipv4."""
+    try:
+        infos = socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)
+    except OSError:
+        return []
+    out: list[str] = []
+    for info in infos:
+        a = str(info[4][0])
+        try:
+            ok = ipaddress.IPv4Address(a).is_global and a != server_ipv4
+        except ValueError:
+            ok = False
+        if ok and a not in out:
+            out.append(a)
+    return out[:4]
+
+
+def with_cdn_address(p: dict) -> dict:
+    """The CDN's current address in a device's parameters (looked up at most every
+    CDN_LOOKUP_TTL seconds); the one portal.json carries when a lookup finds nothing. With no
+    address at all the backup route is left out, as clients would otherwise have to look it up."""
+    host = str(p.get("cdn_host") or "")
+    if not host:
+        return p
+    now = time.monotonic()
+    with _CDN_LOCK:
+        hit = _CDN_CACHE.get(host)
+        if hit is None or now - hit[0] > CDN_LOOKUP_TTL:
+            found = lookup_cdn_ipv4(host, str(p.get("server_ipv4", "")))
+            hit = (now, found) if found else (hit or (now, []))
+            _CDN_CACHE[host] = hit
+    addrs = hit[1] or [a for a in (p.get("cdn_ipv4") or []) if isinstance(a, str)]
+    if not addrs:
+        return {**p, "cdn_host": "", "cdn_path": "", "cdn_ipv4": []}
+    return {**p, "cdn_ipv4": list(addrs)}
 
 
 def cdn_outbound(p: dict) -> dict | None:
     """F6: the backup route for a blocked server address, or None while it is off. VMess over
     WebSocket + TLS to the CDN (Amazon CloudFront), which opens it again to this server.
     VMess encrypts with this device's own UUID, so the CDN sees no destinations.
+    It dials the CDN's address from the server's own lookup (cdn_ipv4): the device asks no DNS
+    service for the name, so none sees the device's address. Without an address: no route.
     Keep in step with tools/fortress_sync.py and fortress.ps1 (Format-CdnOutbound)."""
     host, path = str(p.get("cdn_host") or ""), str(p.get("cdn_path") or "")
-    if not host:
+    addrs = p.get("cdn_ipv4") or []
+    if not host or not addrs:
         return None
     if not re.fullmatch(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+", host) \
-            or not re.fullmatch(r"/[A-Za-z0-9_-]{16,64}", path):
-        raise ValueError("cdn_host or cdn_path is malformed")
+            or not re.fullmatch(r"/[A-Za-z0-9_-]{16,64}", path) or not isinstance(addrs, list) \
+            or not re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", str(addrs[0])):
+        raise ValueError("cdn_host, cdn_path or cdn_ipv4 is malformed")
+    ipaddress.IPv4Address(addrs[0])   # each part 0-255 (ValueError otherwise)
     return {
-        "type": "vmess", "tag": CDN_TAG, "server": host, "server_port": 443, "uuid": p["uuid"],
+        "type": "vmess", "tag": CDN_TAG, "server": addrs[0], "server_port": 443, "uuid": p["uuid"],
         "security": "auto", "packet_encoding": "xudp",
-        # The CDN name is looked up over post-quantum DoH (CDN_DNS_SERVER), never in plain DNS.
-        "domain_resolver": CDN_DNS_TAG,
         # WebSocket needs HTTP/1.1; uTLS keeps the browser's fingerprint with that one ALPN.
         "tls": {"enabled": True, "server_name": host, "alpn": ["http/1.1"],
                 "utls": {"enabled": True, "fingerprint": "chrome"}},
@@ -528,7 +564,6 @@ def build_singbox_client_config(p: dict, mode: str, dns_path: str = "direct", pr
                     {"tag": "fortress", "type": "tls", "server": vip,
                      "server_port": 853, "tls": {"enabled": True, "server_name": dns_tls_name(p)}, "detour": "proxy"},
                     {"tag": "local-dns", "type": "local"},
-                    CDN_DNS_SERVER,
                 ],
                 # Public DoH services are not even found by name, so a browser's own "secure DNS"
                 # cannot start (the TLS-name block below can miss a connection now and then).
@@ -577,8 +612,9 @@ def build_singbox_client_config(p: dict, mode: str, dns_path: str = "direct", pr
     vip = p.get("dns_vip") or "10.255.255.53"
     return {
         "log": {"level": "warn", "timestamp": True},
-        # Traffic: every lookup, the CDN name too, is this device's own DNS (owner 2026-12-08).
-        "dns": {"servers": [{"tag": "local", "type": "local"}, CDN_DNS_TRAFFIC], "final": "local", "strategy": dns_strategy(p)},
+        # Traffic: every lookup is this device's own DNS (owner 2026-12-08). The backup route
+        # needs none: it dials the address the server looked up.
+        "dns": {"servers": [{"tag": "local", "type": "local"}], "final": "local", "strategy": dns_strategy(p)},
         "inbounds": [{**tun_common, "dns_mode": "disabled"}],
         **endpoints,
         "outbounds": outbounds,
@@ -639,9 +675,10 @@ def build_uris(p: dict) -> list[str]:
     cdn = cdn_outbound(p)
     if cdn:
         # F6: the v2rayN-style link NekoBox imports (base64 JSON). Same settings as the profile.
+        # "add" is the address (no lookup on the device); Host and SNI are the CDN name.
         link = {"v": "2", "ps": "Fortress-CDN", "add": cdn["server"], "port": "443", "id": cdn["uuid"],
-                "aid": "0", "scy": "auto", "net": "ws", "type": "none", "host": cdn["server"],
-                "path": cdn["transport"]["path"], "tls": "tls", "sni": cdn["server"], "alpn": "http/1.1",
+                "aid": "0", "scy": "auto", "net": "ws", "type": "none", "host": cdn["tls"]["server_name"],
+                "path": cdn["transport"]["path"], "tls": "tls", "sni": cdn["tls"]["server_name"], "alpn": "http/1.1",
                 "fp": "chrome"}
         uris.append("vmess://" + base64.b64encode(json.dumps(link, separators=(",", ":")).encode("utf-8")).decode("ascii"))
     return uris
@@ -789,6 +826,7 @@ class PortalHandler(BaseHTTPRequestHandler):
                 record_auth_failure(client_ip)
                 self._send_decoy()
                 return
+            p = with_cdn_address(p)   # F6: the backup route dials an address, never a name
 
             mode = qs.get("mode", ["full"])[0]
             if mode not in ("full", "traffic"):

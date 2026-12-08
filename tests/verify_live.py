@@ -632,6 +632,11 @@ def verify_backup_route(p: dict) -> list[str]:
               f"{len(addrs)} address(es), server address {'among them' if ip in addrs else 'not among them'}")
     except OSError as e:
         check("the relay's name points at the CDN, not at the server", False, str(e))
+    sent = [a for a in (p.get("cdn_ipv4") or []) if isinstance(a, str)]
+    check("the server sent the CDN's address, so clients look the name up nowhere",
+          bool(sent) and ip not in sent, f"{len(sent)} address(es)")
+    if not sent:
+        return failures
     try:
         code, _ = https_get(f"https://{host}/")
         check("a plain request gets the relay's own 404", code == 404, f"HTTP {code}")

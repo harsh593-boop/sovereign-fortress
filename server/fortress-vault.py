@@ -255,6 +255,28 @@ def cdn_active(sec: dict) -> bool:
     return bool(sec.get("cdn_host"))
 
 
+def lookup_cdn_ipv4(host: str, server_ipv4: str = "") -> list[str]:
+    """F6: the CDN's public IPv4 addresses, looked up HERE (the server's resolver), so the only
+    address a DNS service sees asking for the CDN name is the server's. Clients dial an address
+    from this list and never look the name up themselves. Keep in step with the portal's copy."""
+    import socket
+
+    try:
+        infos = socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)
+    except OSError:
+        return []
+    out: list[str] = []
+    for info in infos:
+        a = str(info[4][0])
+        try:
+            ok = ipaddress.IPv4Address(a).is_global and a != server_ipv4
+        except ValueError:
+            ok = False
+        if ok and a not in out:
+            out.append(a)
+    return out[:4]
+
+
 def anytls_active(sec: dict) -> bool:
     """The post-quantum TCP route (setting pq_tcp, default on) with its random name."""
     return (parse_bool(sec.get("pq_tcp", True), "pq_tcp")
@@ -703,6 +725,10 @@ def client_params(sec: dict, device: str = "") -> dict:
     # F6: the backup route reaches clients only while it is on (empty = no such profile).
     p["cdn_host"] = sec.get("cdn_host", "") if cdn_active(sec) else ""
     p["cdn_path"] = sec.get("cdn_path", "") if cdn_active(sec) else ""
+    # The address clients dial (no DNS lookup on the device). None found: no backup route.
+    p["cdn_ipv4"] = lookup_cdn_ipv4(p["cdn_host"], str(sec.get("server_ipv4", ""))) if p["cdn_host"] else []
+    if not p["cdn_ipv4"]:
+        p["cdn_host"] = p["cdn_path"] = ""
     p["anytls_host"] = anytls_host(sec)   # the post-quantum TCP route (empty = none)
     p["pq_quic_only"] = pq_quic_only(sec)       # what the live checks expect
     p["portal_pq_only"] = portal_pq_only(sec)

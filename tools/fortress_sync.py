@@ -554,7 +554,7 @@ def load_start_on_boot(cfg_path: pathlib.Path) -> bool:
 
 def effective_protocol(choice: str, params: dict) -> str:
     """A choice the profile really has (the backup route only while the server has it on)."""
-    if choice not in PROTOCOL_CHOICES or (choice == "cdn-vmess" and not params.get("cdn_host")) \
+    if choice not in PROTOCOL_CHOICES or (choice == "cdn-vmess" and not has_cdn(params)) \
             or (choice in WG_CHOICES and wireguard_endpoint(params, choice) is None) \
             or (choice == "anytls" and not params.get("anytls_host")):
         return DEFAULT_PROTOCOL
@@ -808,19 +808,33 @@ def expand_list_placeholders(txt: str, doh: dict, dns_server_routes: list[str] |
 CDN_TAG = "cdn-vmess"
 
 
+def _is_ipv4(value: object) -> bool:
+    if not isinstance(value, str) or not re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", value):
+        return False
+    return all(int(part) <= 255 for part in value.split("."))
+
+
+def has_cdn(params: dict) -> bool:
+    """The backup route exists for this PC: the server has it on and sent its address."""
+    return bool(params.get("cdn_host")) and bool(params.get("cdn_ipv4"))
+
+
 def cdn_outbound(params: dict) -> dict | None:
     """F6: the backup route (VMess over WebSocket + TLS through the CDN relay), or None while the
-    server has it off. Same as the portal's cdn_outbound and fortress.ps1's Format-CdnOutbound."""
+    server has it off. Same as the portal's cdn_outbound and fortress.ps1's Format-CdnOutbound.
+    It dials the address the server looked up (cdn_ipv4), so this PC asks no DNS service for the
+    CDN name. Parameters from before that carry no address: no backup route (sync again)."""
     host, path = str(params.get("cdn_host") or ""), str(params.get("cdn_path") or "")
-    if not host:
+    addrs = params.get("cdn_ipv4") or []
+    if not host or not addrs:
         return None
     if not re.fullmatch(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+", host) \
-            or not re.fullmatch(r"/[A-Za-z0-9_-]{16,64}", path):
-        raise ConfigError("the server sent a malformed cdn_host or cdn_path")
+            or not re.fullmatch(r"/[A-Za-z0-9_-]{16,64}", path) or not isinstance(addrs, list) \
+            or not _is_ipv4(addrs[0]):
+        raise ConfigError("the server sent a malformed cdn_host, cdn_path or cdn_ipv4")
     return {
-        "type": "vmess", "tag": CDN_TAG, "server": host, "server_port": 443, "uuid": params["uuid"],
+        "type": "vmess", "tag": CDN_TAG, "server": addrs[0], "server_port": 443, "uuid": params["uuid"],
         "security": "auto", "packet_encoding": "xudp",
-        "domain_resolver": "cdn-dns",   # post-quantum DoH to 1.1.1.1 (templates), never plain DNS
         "tls": {"enabled": True, "server_name": host, "alpn": ["http/1.1"],
                 "utls": {"enabled": True, "fingerprint": "chrome"}},
         "transport": {"type": "ws", "path": path, "headers": {"Host": host}},

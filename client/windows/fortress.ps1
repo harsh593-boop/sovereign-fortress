@@ -373,23 +373,26 @@ function Get-OutsideBlockSpec([string]$Mode, [switch]$StartWindow) {
     # address except the server, the LAN and special ranges. Block rules beat allow rules, so this
     # also stops programs that Windows Firewall allows by rules of their own (some services, store
     # apps, Windows' DNS client): seen live 2026-12-08 sending outside while the tunnel started.
-    #  - Full on a choice that never uses the backup route: always (its only 'direct' routes are
-    #    the server and private ranges).
-    #  - Traffic, and Full on auto/stealth/cdn-vmess: only while the tunnel starts ($StartWindow);
-    #    Apply-Mode lifts it once the tunnel adapter is up. Traffic leaves this PC's own DNS out:
-    #    ports 53/853 anywhere and the DoH-provider addresses; DNS programs sending elsewhere wait
-    #    those seconds. Nothing is looked up or kept for the backup route: sing-box reaches the
-    #    CDN once the block is lifted (seen live 2026-12-08), and a lookup here would be plain DNS.
+    #  - Full: always. Its only 'direct' routes are the server, private ranges and, on
+    #    auto/stealth/cdn-vmess, the backup route's CDN address (the one the server looked up and
+    #    sent; this PC looks nothing up), which is kept open.
+    #  - Traffic: only while the tunnel starts ($StartWindow); Apply-Mode lifts it once the tunnel
+    #    adapter is up. Traffic leaves this PC's own DNS out: ports 53/853 anywhere and the
+    #    DoH-provider addresses; DNS programs sending elsewhere wait those seconds.
     if ($Mode -notin @('full', 'traffic') -or -not (Test-Path $ParamsPath)) { return }
     $p = Get-Content -Path $ParamsPath -Raw | ConvertFrom-Json
     $server = [string]$p.server_ipv4
     if ($server -notmatch '^\d{1,3}(\.\d{1,3}){3}$') { return }
-    $cdnChoice = (Resolve-Protocol (Get-ProtocolChoice) ([bool][string]$p.cdn_host) (Test-WgParams $p) ([bool][string]$p.anytls_host)) -in @('auto', 'stealth', 'cdn-vmess')
-    $always = $Mode -eq 'full' -and -not $cdnChoice
+    $cdnChoice = (Resolve-Protocol (Get-ProtocolChoice) (Test-CdnParams $p) (Test-WgParams $p) ([bool][string]$p.anytls_host)) -in @('auto', 'stealth', 'cdn-vmess')
+    $always = $Mode -eq 'full'
     if (-not $always -and -not $StartWindow) { return }
     $cards = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.Name } | Where-Object { $_ })
     if ($cards.Count -eq 0) { return }   # never a block rule without an interface: it would hit the tunnel too
-    $keep4 = @("$server/32", '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16', '172.16.0.0/12',
+    $cdnKeep = @()
+    if ($cdnChoice -and (Test-CdnParams $p)) {
+        $cdnKeep = @(@($p.cdn_ipv4)[0] | ForEach-Object { [string]$_ } | Where-Object { $_ -match '^\d{1,3}(\.\d{1,3}){3}$' } | ForEach-Object { "$_/32" })
+    }
+    $keep4 = @("$server/32") + $cdnKeep + @('0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16', '172.16.0.0/12',
         '192.168.0.0/16', '224.0.0.0/3')
     $keep6 = @('::/127', 'fe80::/10', 'fc00::/7', 'ff00::/8')
     foreach ($a in @(Get-NetIPAddress -InterfaceAlias $cards -ErrorAction SilentlyContinue)) {
@@ -614,20 +617,27 @@ function Expand-DohLists([string]$Raw) {
     return $Raw
 }
 
+function Test-CdnParams($p) {
+    # The backup route exists for this PC: the server has it on and sent the CDN's address.
+    return ($null -ne $p) -and [bool][string]$p.cdn_host -and [bool]([string]@($p.cdn_ipv4)[0])
+}
+
 function Format-CdnOutbound($p) {
     # F6: the backup route for a blocked server address (VMess over WebSocket + TLS through the
     # CDN relay), as JSON for the template, or '' while the server has it off. Same settings as
     # the portal's cdn_outbound and tools/fortress_sync.py; every value is checked before use.
-    $h = [string]$p.cdn_host; $path = [string]$p.cdn_path; $id = [string]$p.uuid
-    if ([string]::IsNullOrEmpty($h)) { return '' }
+    # It dials the address the server looked up (cdn_ipv4), so this PC asks no DNS service for
+    # the CDN name; parameters from before that carry no address get no backup route (sync again).
+    if (-not (Test-CdnParams $p)) { return '' }
+    $h = [string]$p.cdn_host; $path = [string]$p.cdn_path; $id = [string]$p.uuid; $ip = [string]@($p.cdn_ipv4)[0]
+    $ipOk = $ip -match '^\d{1,3}(\.\d{1,3}){3}$' -and -not @($ip.Split('.') | Where-Object { [int]$_ -gt 255 })
     if ($h -cnotmatch '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$' -or
-        $path -cnotmatch '^/[A-Za-z0-9_-]{16,64}$' -or
+        $path -cnotmatch '^/[A-Za-z0-9_-]{16,64}$' -or -not $ipOk -or
         $id -cnotmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') {
-        throw "params.json has a malformed cdn_host, cdn_path or uuid. Nothing was changed: sync again."
+        throw "params.json has a malformed cdn_host, cdn_path, cdn_ipv4 or uuid. Nothing was changed: sync again."
     }
-    # The CDN name is looked up only over post-quantum DoH (the templates' "cdn-dns"), never in plain DNS.
-    return ('{"type": "vmess", "tag": "cdn-vmess", "server": "' + $h + '", "server_port": 443, "uuid": "' + $id +
-        '", "security": "auto", "packet_encoding": "xudp", "domain_resolver": "cdn-dns", "tls": {"enabled": true, "server_name": "' + $h +
+    return ('{"type": "vmess", "tag": "cdn-vmess", "server": "' + $ip + '", "server_port": 443, "uuid": "' + $id +
+        '", "security": "auto", "packet_encoding": "xudp", "tls": {"enabled": true, "server_name": "' + $h +
         '", "alpn": ["http/1.1"], "utls": {"enabled": true, "fingerprint": "chrome"}}, "transport": {"type": "ws", "path": "' +
         $path + '", "headers": {"Host": "' + $h + '"}}}')
 }
@@ -796,7 +806,7 @@ function Render-Config([string]$Mode, [string]$OutPath = $ActiveConfig, [bool]$S
         # F3: AdGuard's DoT certificate is for the DNS name once the server has one.
         '__DNS_TLS_NAME__'        = $(if ($p.dns_domain) { $p.dns_domain } else { $p.domain })
         # F7: what the "proxy" group starts with; the backup route only while the server has it on.
-        '__DEFAULT_PROTOCOL__'    = $(Resolve-Protocol (Get-ProtocolChoice) ([bool][string]$p.cdn_host) (Test-WgParams $p) ([bool][string]$p.anytls_host))
+        '__DEFAULT_PROTOCOL__'    = $(Resolve-Protocol (Get-ProtocolChoice) (Test-CdnParams $p) (Test-WgParams $p) ([bool][string]$p.anytls_host))
         '__CLASH_SECRET__'        = $(Get-ClashSecret)   # F8: the window's local status API
     }
     foreach ($k in $map.Keys) {
@@ -1122,7 +1132,7 @@ function Apply-Mode([string]$Mode) {
         Stop-FortressCore
         Move-Item -Path $staged -Destination $ActiveConfig -Force
         # WireGuard over TCP: the local wstunnel client carries it to the server (TCP 8080).
-        if ((Resolve-Protocol (Get-ProtocolChoice) ([bool][string]$p.cdn_host) (Test-WgParams $p)) -eq 'wg-tcp') {
+        if ((Resolve-Protocol (Get-ProtocolChoice) (Test-CdnParams $p) (Test-WgParams $p)) -eq 'wg-tcp') {
             Start-WstunnelService $p
             Set-Content -Path $WsAutoFlag -Value 'on' -NoNewline
         } else { Stop-WgTcpWstunnel }
@@ -1763,7 +1773,7 @@ function Get-PublicServerFacts {
     try {
         $sp = Get-Content -Path $ParamsPath -Raw -ErrorAction Stop | ConvertFrom-Json
         if ([string]$sp.server_ipv4 -match '^\d{1,3}(\.\d{1,3}){3}$') { $out.server_ipv4 = [string]$sp.server_ipv4 }
-        $out.backup_route = [bool][string]$sp.cdn_host
+        $out.backup_route = (Test-CdnParams $sp)
     } catch { }
     return $out
 }
@@ -1960,7 +1970,7 @@ function Set-Protocol([string]$Name) {
     if ($Name -cnotin $ProtocolChoices) { throw "Usage: fortress.ps1 protocol $($ProtocolChoices -join '|')" }
     if ($Name -eq 'cdn-vmess') {
         $p = if (Test-Path $ParamsPath) { Get-Content -Path $ParamsPath -Raw | ConvertFrom-Json } else { $null }
-        if (-not ($p -and [string]$p.cdn_host)) { throw "The backup route (cdn-vmess) is not on for this PC: the server has no cdn_host, or this PC needs a re-sync. Nothing was changed." }
+        if (-not (Test-CdnParams $p)) { throw "The backup route (cdn-vmess) is not on for this PC: the server has it off or sent no CDN address, or this PC needs a re-sync. Nothing was changed." }
     }
     if ($Name -in @('wg', 'wg-tcp')) {
         $p = if (Test-Path $ParamsPath) { Get-Content -Path $ParamsPath -Raw | ConvertFrom-Json } else { $null }

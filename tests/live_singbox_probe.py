@@ -223,9 +223,6 @@ def _fetch_body_through(singbox: str, outbound: dict, url: str) -> tuple[int, by
            "inbounds": [{"type": "mixed", "tag": "in", "listen": "127.0.0.1", "listen_port": port}],
            "outbounds": [outbound],
            "route": {"final": outbound["tag"]}}
-    if outbound.get("domain_resolver") == _portal().CDN_DNS_TAG:
-        # The backup route finds the CDN over the clients' own post-quantum DoH resolver.
-        cfg["dns"] = {"servers": [_portal().CDN_DNS_SERVER]}
     with _SingBox(singbox, cfg):
         proxy = urllib.request.ProxyHandler({"https": f"http://127.0.0.1:{port}", "http": f"http://127.0.0.1:{port}"})
         try:

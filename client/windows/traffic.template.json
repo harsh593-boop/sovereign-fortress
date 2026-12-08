@@ -8,10 +8,6 @@
       {
         "tag": "local",
         "type": "local"
-      },
-      {
-        "tag": "cdn-dns",
-        "type": "local"
       }
     ],
     "final": "local",

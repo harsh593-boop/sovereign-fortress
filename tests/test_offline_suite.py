@@ -44,6 +44,10 @@ def _load_mod(name: str, path: pathlib.Path):
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    if hasattr(mod, "lookup_cdn_ipv4"):
+        # F6: the server looks the CDN up; offline, that lookup answers a documentation address.
+        mod.real_lookup_cdn_ipv4 = mod.lookup_cdn_ipv4
+        mod.lookup_cdn_ipv4 = lambda host, server_ipv4="": [CDN_IPV4]
     return mod
 
 
@@ -361,9 +365,9 @@ class ResolverDefaultTests(unittest.TestCase):
         without = portal.build_singbox_client_config({**MOCK_PARAMS, "nextdns_id": ""}, "traffic")
         self.assertEqual(with_id, without)
         self.assertNotIn("nextdns", json.dumps(with_id["dns"]))
-        # This device's own DNS answers everything, the backup route's CDN name too.
+        # This device's own DNS answers everything (the backup route dials an address).
         self.assertEqual(with_id["dns"]["final"], "local")
-        self.assertEqual(with_id["dns"]["servers"], [{"tag": "local", "type": "local"}, {"tag": "cdn-dns", "type": "local"}])
+        self.assertEqual(with_id["dns"]["servers"], [{"tag": "local", "type": "local"}])
         self.assertNotIn("rules", with_id["dns"])
 
     def test_local_render_always_has_traffic(self) -> None:
@@ -1246,7 +1250,8 @@ class PerServiceIsolationTests(unittest.TestCase):
             vault, ram, sec = self._render(td, "fortress_vault_s10a")
             portal = json.loads((ram / "portal.json").read_text(encoding="utf-8"))
             self.assertEqual(set(portal) - {"device", "traffic_login", "device_params"},
-                             {*vault.CLIENT_KEYS, "ipv6", "server_ipv6", "anytls_host", "pq_quic_only", "portal_pq_only"})  # P8
+                             {*vault.CLIENT_KEYS, "ipv6", "server_ipv6", "anytls_host", "pq_quic_only", "portal_pq_only",
+                              "cdn_ipv4"})  # P8; F6: the CDN address the server looked up
             for k in self.SERVER_ONLY:
                 self.assertNotIn(k, portal)
             master = json.loads((ram / "secrets.json").read_text(encoding="utf-8"))
@@ -1617,7 +1622,8 @@ class NetworkCardBlockTests(unittest.TestCase):
                    "function Get-NetIPAddress { @([pscustomobject]@{IPAddress='198.51.100.7'; PrefixLength=24; AddressFamily='IPv4'},"
                    " [pscustomobject]@{IPAddress='fe80::5%7'; PrefixLength=64; AddressFamily='IPv6'}) }\n")
             sw = " -StartWindow" if start else ""
-            res = _run_ps_functions(self.PS1, ["Get-OutsideBlockSpec", "Get-OutsideRanges", "Resolve-Protocol", "Test-WgParams"],
+            res = _run_ps_functions(self.PS1, ["Get-OutsideBlockSpec", "Get-OutsideRanges", "Resolve-Protocol", "Test-WgParams",
+                                               "Test-CdnParams"],
                                     f"$s = @(Get-OutsideBlockSpec '{mode}'{sw} | Where-Object {{ $_ }}); "
                                     "if ($s.Count) { ConvertTo-Json -InputObject $s -Compress -Depth 4 } else { 'none' }", pre)
             self.assertEqual(res.returncode, 0, res.stderr)
@@ -1636,12 +1642,26 @@ class NetworkCardBlockTests(unittest.TestCase):
             self.assertFalse(self._inside(rng, "198.51.100.42"), "the card's own subnet (LAN)")
             self.assertTrue(self._inside(rng, "45.90.28.119"), "a public DNS server")
             self.assertTrue(self._inside(rng, "2001:db8::1"))
+            self.assertTrue(self._inside(rng, CDN_IPV4), "no backup route on this choice: the CDN is outside too")
 
-    def test_traffic_and_backup_route_block_the_card_while_the_tunnel_starts(self) -> None:
-        # SPEC 1 "prohibited on the physical NIC": Traffic = Full plus this PC's own DNS; backup route = + CloudFront.
-        self.assertIsNone(self._spec("traffic", "quantum-safe"), "after the start Traffic's DNS leaves this PC's own way")
+    def test_full_on_the_backup_route_keeps_only_the_servers_cdn_address(self) -> None:
+        # The CDN address comes from the server (no lookup here), so Full blocks the card on the
+        # backup route too, always, with that one address open.
         for choice in ("auto", "stealth", "cdn-vmess"):
-            self.assertIsNone(self._spec("full", choice), f"{choice}: lifted after the start")
+            for start in (False, True):
+                specs = self._spec("full", choice, start=start)
+                self.assertEqual(len(specs), 1, choice)
+                self.assertNotIn("starts", specs[0]["DisplayName"], f"{choice}: always")
+                rng = self._ranges(specs[0]["RemoteAddress"])
+                self.assertFalse(self._inside(rng, CDN_IPV4), f"{choice}: the address the server sent")
+                self.assertFalse(self._inside(rng, CDN_PARAMS["server_ipv4"]), choice)
+                self.assertTrue(self._inside(rng, "192.0.2.77"), f"{choice}: any other CDN address")
+                self.assertTrue(self._inside(rng, "203.0.113.50"), choice)
+
+    def test_traffic_blocks_the_card_while_the_tunnel_starts(self) -> None:
+        # SPEC 1 "prohibited on the physical NIC": Traffic = Full plus this PC's own DNS.
+        self.assertIsNone(self._spec("traffic", "quantum-safe"), "after the start Traffic's DNS leaves this PC's own way")
+        self.assertIsNone(self._spec("traffic", "cdn-vmess"))
         specs = self._spec("traffic", "quantum-safe", start=True)
         self.assertEqual(sorted(s["Protocol"] for s in specs), ["TCP", "UDP"])
         for s in specs:
@@ -1652,16 +1672,15 @@ class NetworkCardBlockTests(unittest.TestCase):
             self.assertFalse(self._inside(rng, CDN_PARAMS["server_ipv4"]))
             self.assertFalse(self._inside(rng, "45.90.28.119"), "DoH providers stay open in Traffic")
             self.assertTrue(self._inside(rng, "203.0.113.50"), "an ordinary site")
-        for mode in ("full", "traffic"):
-            for choice in ("auto", "cdn-vmess"):
-                specs = self._spec(mode, choice, start=True)
-                for s in specs:
-                    self.assertIn("while the tunnel starts", s["DisplayName"])
-                    rng = self._ranges(s["RemoteAddress"])
-                    self.assertFalse(self._inside(rng, CDN_PARAMS["server_ipv4"]), f"{mode} {choice}")
-                    self.assertTrue(self._inside(rng, "203.0.113.50"))
-                    # The CDN is reached only after the block is lifted (seen live); nothing kept for it.
-                    self.assertTrue(self._inside(rng, "192.0.2.77"), f"{mode} {choice}: any CDN address")
+        for choice in ("auto", "cdn-vmess"):
+            specs = self._spec("traffic", choice, start=True)
+            for s in specs:
+                self.assertIn("while the tunnel starts", s["DisplayName"])
+                rng = self._ranges(s["RemoteAddress"])
+                self.assertFalse(self._inside(rng, CDN_PARAMS["server_ipv4"]), choice)
+                self.assertFalse(self._inside(rng, CDN_IPV4), f"{choice}: the backup route can start")
+                self.assertTrue(self._inside(rng, "203.0.113.50"))
+                self.assertTrue(self._inside(rng, "192.0.2.77"), f"{choice}: any other CDN address")
         self.assertIsNone(self._spec("full", "quantum-safe", "@()", start=True), "never a block rule without an interface")
         self.assertIsNone(self._spec("traffic", "quantum-safe", "@()", start=True))
 
@@ -3818,8 +3837,8 @@ class TrafficModeTests(unittest.TestCase):
 
     def _check_rules(self, cfg: dict, label: str, windows: bool) -> None:
         self.assertEqual(cfg["inbounds"][0]["dns_mode"], "disabled", label)
-        # Every lookup is this device's own DNS; "cdn-dns" (the backup route's) is that same resolver.
-        self.assertEqual(cfg["dns"], {"servers": [{"tag": "local", "type": "local"}, {"tag": "cdn-dns", "type": "local"}],
+        # Every lookup is this device's own DNS (the backup route dials an address).
+        self.assertEqual(cfg["dns"], {"servers": [{"tag": "local", "type": "local"}],
                                       "final": "local", "strategy": "ipv4_only"}, label)
         rules = cfg["route"]["rules"]
         self.assertFalse(any(r.get("action") == "hijack-dns" for r in rules), f"{label}: no hijack")
@@ -5949,14 +5968,15 @@ class OciOpenPortsTests(unittest.TestCase):
 
 
 CDN_HOST = "d1234abcdef8.cloudfront.net"
-CDN_PARAMS = {**MOCK_PARAMS, "cdn_host": CDN_HOST, "cdn_path": "/" + "c" * 24}
+CDN_IPV4 = "192.0.2.80"   # the address the server looked up for CDN_HOST
+CDN_PARAMS = {**MOCK_PARAMS, "cdn_host": CDN_HOST, "cdn_path": "/" + "c" * 24, "cdn_ipv4": [CDN_IPV4]}
 ANYTLS_HOST = "0123456789abcdef.example-portal.duckdns.org"
 ANYTLS_PARAMS = {**MOCK_PARAMS, "anytls_host": ANYTLS_HOST, "anytls_password": "test_anytls_password"}
 
 
 def _cdn_expected(uuid: str, host: str = CDN_HOST, path: str = "/" + "c" * 24) -> dict:
-    return {"type": "vmess", "tag": "cdn-vmess", "server": host, "server_port": 443, "uuid": uuid,
-            "security": "auto", "packet_encoding": "xudp", "domain_resolver": "cdn-dns",
+    return {"type": "vmess", "tag": "cdn-vmess", "server": CDN_IPV4, "server_port": 443, "uuid": uuid,
+            "security": "auto", "packet_encoding": "xudp",
             "tls": {"enabled": True, "server_name": host, "alpn": ["http/1.1"],
                     "utls": {"enabled": True, "fingerprint": "chrome"}},
             "transport": {"type": "ws", "path": path, "headers": {"Host": host}}}
@@ -5966,24 +5986,93 @@ class CdnFallbackTests(unittest.TestCase):
     """F6: a backup route through a CDN (Amazon CloudFront) for when the server's own
     address is blocked: VMess over WebSocket + TLS, arriving on TCP 443 through the SNI router."""
 
-    def test_cdn_name_is_looked_up_only_over_encrypted_dns(self) -> None:
-        # Live 2026-12-08 (Full on cdn-vmess): sing-box's system resolver sent 289 plain DNS
-        # queries for the CDN name out of the network card. Every profile resolves it with "cdn-dns":
-        # DoH to an address (no lookup to find it) with a TLS name to check.
-        # Traffic (owner 2026-12-08): every lookup, the CDN name too, is the device's own DNS.
+    def test_backup_route_dials_the_servers_lookup_and_no_device_asks_dns(self) -> None:
+        # Owner 2026-12-08: no DNS service may see a device's own address for the CDN name, at
+        # most the server's. Live 2026-12-08 sing-box's system resolver sent 289 plain queries for
+        # it; the DoH fix after that still showed Cloudflare the device's address. Now the server
+        # looks the name up and every profile dials that address, with the name only as TLS/Host.
         for name, cfg in self._client_profiles(CDN_PARAMS, "cdn-vmess"):
             cdn = next(o for o in cfg["outbounds"] if o.get("tag") == "cdn-vmess")
-            self.assertEqual(cdn.get("domain_resolver"), "cdn-dns", name)
-            srv = next((s for s in cfg["dns"]["servers"] if s.get("tag") == "cdn-dns"), None)
-            self.assertIsNotNone(srv, name)
+            self.assertEqual(cdn["server"], CDN_IPV4, name)
+            self.assertNotIn("domain_resolver", cdn, name)
+            self.assertEqual((cdn["tls"]["server_name"], cdn["transport"]["headers"]["Host"]), (CDN_HOST, CDN_HOST), name)
+            self.assertNotIn("cdn-dns", json.dumps(cfg), name)
+            self.assertNotIn("cloudflare-dns.com", json.dumps(cfg["dns"]), name)
             if name.endswith("traffic"):
-                self.assertEqual(srv, {"tag": "cdn-dns", "type": "local"}, name)
-                continue
-            self.assertEqual(srv["type"], "https", name)
-            ipaddress.ip_address(srv["server"])   # an address, not a name
-            self.assertEqual(srv["tls"], {"enabled": True, "server_name": "cloudflare-dns.com"}, name)
-            self.assertNotIn("detour", srv, name)   # straight out: the route it serves exists before the tunnel
-            self.assertIn(srv["server"], ("1.1.1.1", "1.0.0.1"), f"{name}: a post-quantum DoH service (measured)")
+                self.assertEqual(cfg["dns"]["servers"], [{"tag": "local", "type": "local"}], f"{name}: device DNS only")
+
+    def test_no_address_from_the_server_means_no_backup_route(self) -> None:
+        # Parameters from before (no cdn_ipv4): the route is left out rather than looked up.
+        old = {k: v for k, v in CDN_PARAMS.items() if k != "cdn_ipv4"}
+        portal = _load_mod("fortress_portal_f6n", ROOT / "server" / "fortress-portal.py")
+        sync = _load_mod("fortress_sync_f6n", ROOT / "tools" / "fortress_sync.py")
+        self.assertIsNone(portal.cdn_outbound(old))
+        self.assertIsNone(sync.cdn_outbound(old))
+        self.assertEqual(sync.effective_protocol("cdn-vmess", old), sync.DEFAULT_PROTOCOL)
+        for label, cfg in self._client_profiles(old, "cdn-vmess"):
+            self.assertNotIn("cdn-vmess", json.dumps(cfg), label)
+        for bad in (["d1.cloudfront.net"], ["300.1.1.1"], "192.0.2.80", [""]):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    portal.cdn_outbound({**CDN_PARAMS, "cdn_ipv4": bad})
+                with self.assertRaises(sync.ConfigError):
+                    sync.cdn_outbound({**CDN_PARAMS, "cdn_ipv4": bad})
+
+    def test_server_side_lookup(self) -> None:
+        # Only public IPv4 answers, never the server's own address; a failed lookup is no route.
+        # Two public addresses, built from numbers (no real-looking address literal in the repo).
+        pub1, pub2 = str(ipaddress.IPv4Address(0x0D000005)), str(ipaddress.IPv4Address(0x0D000006))
+        answers = ["192.168.1.9", pub1, "203.0.113.10", pub1, pub2, "10.0.0.1"]
+        for path, name in ((ROOT / "server" / "fortress-vault.py", "fortress_vault_f6l"),
+                           (ROOT / "server" / "fortress-portal.py", "fortress_portal_f6l")):
+            mod = _load_mod(name, path)
+            import socket as _s
+
+            def gai(host, port, fam=0, typ=0, *a, _ans=answers):
+                self.assertEqual((port, fam), (443, _s.AF_INET))
+                return [(_s.AF_INET, _s.SOCK_STREAM, 6, "", (x, 443)) for x in _ans]
+
+            def gai_fail(*a, **k):
+                raise _s.gaierror("no such name")
+
+            orig = _s.getaddrinfo
+            try:
+                _s.getaddrinfo = gai
+                self.assertEqual(mod.real_lookup_cdn_ipv4(CDN_HOST, "203.0.113.10"), [pub1, pub2], name)
+                self.assertEqual(mod.real_lookup_cdn_ipv4(CDN_HOST, pub2), [pub1], f"{name}: never the server's own address")
+                _s.getaddrinfo = gai_fail
+                self.assertEqual(mod.real_lookup_cdn_ipv4(CDN_HOST, "203.0.113.10"), [], name)
+            finally:
+                _s.getaddrinfo = orig
+        vault = _load_mod("fortress_vault_f6l2", ROOT / "server" / "fortress-vault.py")
+        sec = {**MOCK_PARAMS, "cdn_host": CDN_HOST, "cdn_path": "/" + "c" * 24}
+        self.assertEqual(vault.client_params(sec)["cdn_ipv4"], [CDN_IPV4])
+        vault.lookup_cdn_ipv4 = lambda host, server_ipv4="": []
+        p = vault.client_params(sec)
+        self.assertEqual((p["cdn_host"], p["cdn_path"], p["cdn_ipv4"]), ("", "", []), "no address: no route")
+
+    def test_portal_refreshes_the_address_and_keeps_the_last_good_one(self) -> None:
+        portal = _load_mod("fortress_portal_f6r", ROOT / "server" / "fortress-portal.py")
+        calls: list[str] = []
+        answer = [["198.51.100.5"]]
+        portal.lookup_cdn_ipv4 = lambda host, server_ipv4="": (calls.append(host), answer[0])[1]
+        self.assertEqual(portal.with_cdn_address(CDN_PARAMS)["cdn_ipv4"], ["198.51.100.5"])
+        portal.with_cdn_address(CDN_PARAMS)
+        self.assertEqual(len(calls), 1, "cached between requests")
+        portal._CDN_CACHE[CDN_HOST] = (portal._CDN_CACHE[CDN_HOST][0] - portal.CDN_LOOKUP_TTL - 1, ["198.51.100.5"])
+        answer[0] = []
+        self.assertEqual(portal.with_cdn_address(CDN_PARAMS)["cdn_ipv4"], ["198.51.100.5"], "a failed refresh keeps the last good one")
+        self.assertEqual(len(calls), 2)
+        portal._CDN_CACHE.clear()
+        self.assertEqual(portal.with_cdn_address(CDN_PARAMS)["cdn_ipv4"], [CDN_IPV4], "else the one portal.json carries")
+        portal._CDN_CACHE.clear()
+        p = portal.with_cdn_address({**CDN_PARAMS, "cdn_ipv4": []})
+        self.assertEqual((p["cdn_host"], p["cdn_ipv4"]), ("", []), "none at all: no backup route")
+        self.assertIs(portal.with_cdn_address(MOCK_PARAMS), MOCK_PARAMS)
+        src = (ROOT / "server" / "fortress-portal.py").read_text(encoding="utf-8")
+        get = src[src.index("    def do_GET"):]
+        self.assertLess(get.index("p = with_cdn_address(p)"), get.index('if parts[0] == "sub":'),
+                        "every profile and the PC's params carry the address")
 
     def _render(self, td: str, name: str, base: dict | None = None, **extra) -> tuple:
         # The post-quantum TCP route off, so the SNI router holds only what these tests look at
@@ -6138,7 +6227,7 @@ class CdnFallbackTests(unittest.TestCase):
         uris = portal.build_uris(CDN_PARAMS)
         self.assertEqual(len(uris), 6)
         link = json.loads(base64.b64decode(uris[-1][len("vmess://"):]))
-        self.assertEqual(link, {"v": "2", "ps": "Fortress-CDN", "add": CDN_HOST, "port": "443",
+        self.assertEqual(link, {"v": "2", "ps": "Fortress-CDN", "add": CDN_IPV4, "port": "443",
                                 "id": MOCK_PARAMS["uuid"], "aid": "0", "scy": "auto", "net": "ws", "type": "none",
                                 "host": CDN_HOST, "path": CDN_PARAMS["cdn_path"], "tls": "tls", "sni": CDN_HOST,
                                 "alpn": "http/1.1", "fp": "chrome"})
@@ -6176,17 +6265,24 @@ class CdnFallbackTests(unittest.TestCase):
             self.skipTest("Windows PowerShell")
         ps1 = ROOT / "client" / "windows" / "fortress.ps1"
         sync = _load_mod("fortress_sync_f6i", ROOT / "tools" / "fortress_sync.py")
-        obj = f"([pscustomobject]@{{cdn_host='{CDN_HOST}'; cdn_path='{CDN_PARAMS['cdn_path']}'; uuid='{MOCK_PARAMS['uuid']}'}})"
-        res = _run_ps_function(ps1, "Format-CdnOutbound", f"Format-CdnOutbound {obj}")
+        fns = ["Format-CdnOutbound", "Test-CdnParams"]
+
+        def obj(host: str = CDN_HOST, ips: str = f"@('{CDN_IPV4}')") -> str:
+            return (f"(ConvertTo-Json -Depth 3 @{{cdn_host='{host}'; cdn_path='{CDN_PARAMS['cdn_path']}'; "
+                    f"uuid='{MOCK_PARAMS['uuid']}'; cdn_ipv4={ips}}} | ConvertFrom-Json)")
+
+        res = _run_ps_functions(ps1, fns, f"Format-CdnOutbound {obj()}")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(json.loads(res.stdout), sync.cdn_outbound(CDN_PARAMS))
-        res = _run_ps_function(ps1, "Format-CdnOutbound", "'[' + (Format-CdnOutbound ([pscustomobject]@{uuid='x'})) + ']'")
+        res = _run_ps_functions(ps1, fns, "'[' + (Format-CdnOutbound ([pscustomobject]@{uuid='x'})) + ']'")
         self.assertEqual(res.stdout.strip(), "[]", "off: nothing to splice")
-        for bad in ("D1234.cloudfront.net", 'a.dev\\"', "a.dev x", "a.dev, x"):
-            with self.subTest(bad=bad):
-                obj = f"([pscustomobject]@{{cdn_host='{bad}'; cdn_path='{CDN_PARAMS['cdn_path']}'; uuid='{MOCK_PARAMS['uuid']}'}})"
-                res = _run_ps_function(ps1, "Format-CdnOutbound", f"Format-CdnOutbound {obj}")
-                self.assertNotEqual(res.returncode, 0, f"{bad}: {res.stdout}")
+        res = _run_ps_functions(ps1, fns, "'[' + (Format-CdnOutbound " + obj(ips="@()") + ") + ']'")
+        self.assertEqual(res.stdout.strip(), "[]", "no address from the server: no route (never a lookup)")
+        for host, ips in (("D1234.cloudfront.net", None), ('a.dev\\"', None), ("a.dev x", None), ("a.dev, x", None),
+                          (CDN_HOST, "@('300.1.1.1')"), (CDN_HOST, "@('d1.cloudfront.net')"), (CDN_HOST, "@('192.0.2.1\"')")):
+            with self.subTest(host=host, ips=ips):
+                res = _run_ps_functions(ps1, fns, f"Format-CdnOutbound {obj(host, ips or obj.__defaults__[1])}")
+                self.assertNotEqual(res.returncode, 0, f"{host} {ips}: {res.stdout}")
         render = ps1.read_text(encoding="utf-8")
         body = render[render.index("function Render-Config"):]
         self.assertLess(body.index("-NotePropertyValue $p.traffic_login.$k"), body.index("Format-CdnOutbound $p"),
@@ -6468,7 +6564,9 @@ class ProtocolPickerTests(unittest.TestCase):
                     tested = {m for o in g.values() if o["type"] == "urltest" for m in o["outbounds"]}
                     by_name = {t for t in tested if t in by_tag and "server" in by_tag[t]
                                and not re.fullmatch(r"[0-9.]+|[0-9a-fA-F:]+", by_tag[t]["server"])}
-                    self.assertEqual(by_name, {"cdn-vmess"} if choice in uses_cdn else set())
+                    # The backup route dials the server's lookup now: nothing in a group needs a name.
+                    self.assertEqual(by_name, set())
+                    self.assertEqual("cdn-vmess" in tested, choice in uses_cdn)
         # fortress.ps1's own renderer (the one the PC runs) does the same.
         ps = _windows_powershell()
         src = self.PS1.read_text(encoding="utf-8")
@@ -6575,7 +6673,7 @@ class ProtocolPickerTests(unittest.TestCase):
         self.assertLess(rollback.index("Set-Content -Path $ProtocolFile -Value $prev"), rollback.index("Apply-Mode $mode"),
                         "a choice that does not work here gives the previous one back")
         render = src[src.index("function Render-Config"):src.index("\nfunction ", src.index("function Render-Config") + 1)]
-        self.assertIn("'__DEFAULT_PROTOCOL__'    = $(Resolve-Protocol (Get-ProtocolChoice) ([bool][string]$p.cdn_host) (Test-WgParams $p) ([bool][string]$p.anytls_host))", render)
+        self.assertIn("'__DEFAULT_PROTOCOL__'    = $(Resolve-Protocol (Get-ProtocolChoice) (Test-CdnParams $p) (Test-WgParams $p) ([bool][string]$p.anytls_host))", render)
 
     def test_resolve_protocol_in_powershell(self) -> None:
         if os.name != "nt":
