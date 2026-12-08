@@ -19,7 +19,7 @@ A self-hosted VPN and private DNS on one small cloud server, built to keep worki
 7. [Upgrade](#upgrade)
 8. [Uninstall](#uninstall)
 9. [Troubleshooting](#troubleshooting)
-10. [Reference](#reference): modes, protocol choice, devices, Fortress DNS, backup route through a CDN, post-quantum route over TCP (AnyTLS), Reality target, DNS providers, Oracle ingress rules, keeping the address, IPv6, how it is built, verification
+10. [Reference](#reference): modes, protocol choice, devices, Fortress DNS, backup route through a CDN, post-quantum route over TCP (AnyTLS), Reality target, DNS providers, Oracle ingress rules, keeping the address, IPv6, how it is built, verification, planned
 
 For the complete design (every component, the rule order of the profiles, the threat model, the alternatives considered and why they were not chosen, failure handling and the verification strategy), read **[Architecture and design](docs/ARCHITECTURE.md)**.
 
@@ -506,3 +506,12 @@ Either way, the VPN cannot connect from an IPv6-only network.
 - Before a release the maintainer also checks on a real PC: DNSSEC (a forged signature is refused), that no client subnet reaches DNS services, every mode × protocol combination, three tunnel crashes in a row with the kill switch on (nothing leaks; the core is back within 5 seconds), start-up after a restart in every mode, and the speed in each mode.
 - `tests/lab_f3.sh`, `tests/lab_firewall.sh` (Linux, root, throwaway network namespaces) and `tests/lab_p8_logins.py` (localhost): the public DNS hardening, the firewall migration and the per-device logins with the real programs.
 - `tools/check_repo_privacy.py`: refuses commits that contain secrets, tokens, keys or personal paths.
+
+### Planned
+Ideas being considered for later versions; none is built yet, and each will come with its own tests and live checks before it ships.
+- **NaiveProxy**: a route that uses Chrome's own network code, so the connection looks exactly like Chrome visiting a website, with Chrome's post-quantum key exchange.
+- **Hysteria 2 port hopping**: Hysteria 2 moving across a range of UDP ports, for networks that slow down or block one port after a while.
+- **A second backup route through another CDN**: so the backup route still works if one CDN is blocked.
+- **Rosenpass**: a post-quantum key exchange for WireGuard.
+- **ECH (Encrypted Client Hello)**: hides the server name inside the TLS handshake.
+- **AmneziaWG**: WireGuard disguised for networks that block WireGuard.
