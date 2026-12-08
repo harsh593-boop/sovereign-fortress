@@ -10,6 +10,9 @@ Run `deploy.sh` again with the same arguments: every key is kept. Afterwards:
 - Open the new ports in the cloud firewall if you turn on Fortress DNS.
 
 ### Security
+- The Windows kill switch is on by default while Full or Traffic is on; only `fortress.ps1 killswitch off` disarms it. An install that already chose `off` keeps it.
+- Every transport dials the server's IP, so a device never looks the server's name up outside the tunnel; the name is only the TLS server name. Re-sync the PC and phones after the deploy.
+- Strict logless: AdGuard's query log and statistics are always off (dashboard switches are no longer kept, and one switched on is turned off again within seconds, with its files deleted); journald keeps only warnings and errors and feeds no syslog; sshd logs nothing.
 - No default resolver profile anywhere (no one else's NextDNS ID).
 - The portal does each TLS handshake in its own thread with timeouts; connections and failures are bounded.
 - The SSH host key is verified (pinned fingerprint or known_hosts) before any authentication.
@@ -89,7 +92,7 @@ Run `deploy.sh` again with the same arguments: every key is kept. Afterwards:
 - The Windows client fails closed: sing-box runs as a restarting service, an opt-in kill switch, a tunnel-down warning, and a mode switch that can never leave the PC without internet.
 - Browser DoH policies use the names browsers really read, in Full mode only, restored exactly.
 - Traffic mode no longer hijacks DNS.
-- DuckDNS names follow the server's public address (`duckdns_follow_ip`) with a warning when profiles are out of date; Hysteria 2 and TUIC dial the name; the README explains reserving the IP.
+- DuckDNS names follow the server's public address (`duckdns_follow_ip`) with a warning when profiles are out of date; the README explains reserving the IP.
 - Compressed RAM swap (zram) instead of disk swap; AdGuard memory capped; `fortressctl status` shows memory use.
 - The firewall lives in its own chains, so other rules survive a re-deploy (migration tested in a lab).
 - README table of Oracle ingress rules and `tools/oci_open_ports.sh`.

@@ -243,7 +243,7 @@ While the server is locked, a PC in Full mode with the kill switch on has no int
   sudo rm -rf /etc/systemd/system/{fortress-*,adguardhome,sing-box,wstunnel}.{service,timer,path} /etc/systemd/system/fortress-portal.service.d
   sudo rm -f /etc/sudoers.d/fortress /etc/sysctl.d/99-fortress.conf /etc/sysctl.d/98-fortress-ipv6.conf /etc/security/limits.d/99-fortress-nocore.conf \
     /etc/systemd/journald.conf.d/70-fortress-volatile.conf /etc/systemd/resolved.conf.d/90-fortress-dot.conf /etc/fortress-portal-openssl.cnf \
-    /etc/ssh/sshd_config.d/05-fortress-pq-kex.conf
+    /etc/ssh/sshd_config.d/05-fortress-pq-kex.conf /etc/ssh/sshd_config.d/06-fortress-no-logs.conf
   sudo rm -rf /etc/fortress   # in keyfile/TPM unlock mode this holds the vault passphrase
   sudo sed -i '/Sovereign Fortress/,+2d' /etc/apparmor.d/local/wg /etc/apparmor.d/local/wg-quick 2>/dev/null
   sudo systemctl daemon-reload; sudo systemctl restart systemd-resolved systemd-journald; sudo sshd -t && sudo systemctl reload ssh
@@ -468,7 +468,7 @@ Either way, the VPN cannot connect from an IPv6-only network.
 ### How it is built
 **Server**
 - **RAM-only secrets:** every secret (keys, passwords, tokens, the TLS private keys) and every rendered config lives in a `tmpfs` at `/mnt/fortress-ram` (64 MB, mode 0750), owned per service. On disk there is only the encrypted vault `/var/lib/fortress/vault.enc` (AES-256-GCM, key derived from the passphrase with Argon2id) and public binaries verified by SHA-256 and SHA-512 in `/opt/fortress/bin`. `fortress-vault.py lock --purge-ram` wipes the RAM copy and stops the VPN while SSH stays up.
-- **No secrets on disk otherwise:** disk swap and core dumps are off (compressed RAM swap with zram instead), journald is volatile (`RuntimeMaxUse=8M`), services run as their own accounts in hardened systemd units.
+- **No secrets on disk otherwise:** disk swap and core dumps are off (compressed RAM swap with zram instead), journald is volatile (`RuntimeMaxUse=8M`) and keeps only warnings and errors (no connection or login lines, nothing handed to a syslog daemon), sshd logs nothing (`LogLevel QUIET`), services run as their own accounts in hardened systemd units.
 - **VPN (sing-box, pinned in `server/binaries.lock`), wstunnel and WireGuard:**
   1. **VLESS + XTLS-Vision + Reality** (TCP 443): borrows a real site's TLS handshake; the primary protocol for filtered networks.
   2. **Hysteria 2** (UDP 8443, Let's Encrypt certificate): fast QUIC with BBR.
