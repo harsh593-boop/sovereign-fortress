@@ -209,6 +209,10 @@ CDN_TAG = "cdn-vmess"
 CDN_DNS_TAG = "cdn-dns"
 CDN_DNS_SERVER = {"tag": CDN_DNS_TAG, "type": "https", "server": "1.1.1.1", "server_port": 443,
                   "path": "/dns-query", "tls": {"enabled": True, "server_name": "cloudflare-dns.com"}}
+# Full only. AdGuard cannot find the CDN: it is reached through the tunnel, and the backup route
+# is that tunnel (used when the server's address is blocked). Traffic leaves all DNS, the CDN
+# name too, to the device's own DNS: there "cdn-dns" is the device's resolver.
+CDN_DNS_TRAFFIC = {"tag": CDN_DNS_TAG, "type": "local"}
 
 
 def cdn_outbound(p: dict) -> dict | None:
@@ -573,7 +577,8 @@ def build_singbox_client_config(p: dict, mode: str, dns_path: str = "direct", pr
     vip = p.get("dns_vip") or "10.255.255.53"
     return {
         "log": {"level": "warn", "timestamp": True},
-        "dns": {"servers": [{"tag": "local", "type": "local"}, CDN_DNS_SERVER], "final": "local", "strategy": dns_strategy(p)},
+        # Traffic: every lookup, the CDN name too, is this device's own DNS (owner 2026-12-08).
+        "dns": {"servers": [{"tag": "local", "type": "local"}, CDN_DNS_TRAFFIC], "final": "local", "strategy": dns_strategy(p)},
         "inbounds": [{**tun_common, "dns_mode": "disabled"}],
         **endpoints,
         "outbounds": outbounds,

@@ -11,14 +11,7 @@
       },
       {
         "tag": "cdn-dns",
-        "type": "https",
-        "server": "1.1.1.1",
-        "server_port": 443,
-        "path": "/dns-query",
-        "tls": {
-          "enabled": true,
-          "server_name": "cloudflare-dns.com"
-        }
+        "type": "local"
       }
     ],
     "final": "local",

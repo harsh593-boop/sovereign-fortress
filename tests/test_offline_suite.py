@@ -361,9 +361,9 @@ class ResolverDefaultTests(unittest.TestCase):
         without = portal.build_singbox_client_config({**MOCK_PARAMS, "nextdns_id": ""}, "traffic")
         self.assertEqual(with_id, without)
         self.assertNotIn("nextdns", json.dumps(with_id["dns"]))
-        # This PC's own DNS answers everything; "cdn-dns" only finds the CDN for the backup route.
+        # This device's own DNS answers everything, the backup route's CDN name too.
         self.assertEqual(with_id["dns"]["final"], "local")
-        self.assertEqual([s["tag"] for s in with_id["dns"]["servers"]], ["local", "cdn-dns"])
+        self.assertEqual(with_id["dns"]["servers"], [{"tag": "local", "type": "local"}, {"tag": "cdn-dns", "type": "local"}])
         self.assertNotIn("rules", with_id["dns"])
 
     def test_local_render_always_has_traffic(self) -> None:
@@ -3818,10 +3818,8 @@ class TrafficModeTests(unittest.TestCase):
 
     def _check_rules(self, cfg: dict, label: str, windows: bool) -> None:
         self.assertEqual(cfg["inbounds"][0]["dns_mode"], "disabled", label)
-        # "cdn-dns" only finds the CDN for the backup route (post-quantum DoH); everything else is this PC's own DNS.
-        self.assertEqual(cfg["dns"], {"servers": [{"tag": "local", "type": "local"},
-                                                  {"tag": "cdn-dns", "type": "https", "server": "1.1.1.1", "server_port": 443,
-                                                   "path": "/dns-query", "tls": {"enabled": True, "server_name": "cloudflare-dns.com"}}],
+        # Every lookup is this device's own DNS; "cdn-dns" (the backup route's) is that same resolver.
+        self.assertEqual(cfg["dns"], {"servers": [{"tag": "local", "type": "local"}, {"tag": "cdn-dns", "type": "local"}],
                                       "final": "local", "strategy": "ipv4_only"}, label)
         rules = cfg["route"]["rules"]
         self.assertFalse(any(r.get("action") == "hijack-dns" for r in rules), f"{label}: no hijack")
@@ -5972,11 +5970,15 @@ class CdnFallbackTests(unittest.TestCase):
         # Live 2026-12-08 (Full on cdn-vmess): sing-box's system resolver sent 289 plain DNS
         # queries for the CDN name out of the network card. Every profile resolves it with "cdn-dns":
         # DoH to an address (no lookup to find it) with a TLS name to check.
+        # Traffic (owner 2026-12-08): every lookup, the CDN name too, is the device's own DNS.
         for name, cfg in self._client_profiles(CDN_PARAMS, "cdn-vmess"):
             cdn = next(o for o in cfg["outbounds"] if o.get("tag") == "cdn-vmess")
             self.assertEqual(cdn.get("domain_resolver"), "cdn-dns", name)
             srv = next((s for s in cfg["dns"]["servers"] if s.get("tag") == "cdn-dns"), None)
             self.assertIsNotNone(srv, name)
+            if name.endswith("traffic"):
+                self.assertEqual(srv, {"tag": "cdn-dns", "type": "local"}, name)
+                continue
             self.assertEqual(srv["type"], "https", name)
             ipaddress.ip_address(srv["server"])   # an address, not a name
             self.assertEqual(srv["tls"], {"enabled": True, "server_name": "cloudflare-dns.com"}, name)
