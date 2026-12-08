@@ -17,6 +17,8 @@ import importlib.util
 import io
 import json
 import datetime
+import functools
+import http.server
 import ipaddress
 import os
 import pathlib
@@ -1483,7 +1485,7 @@ class KeyRotationTests(unittest.TestCase):
                 (d / "answer.json").write_text(json.dumps(answer), encoding="utf-8")
                 pre = (f"$ParamsPath='{d / 'params.json'}'; $DataDir='{d}'; $global:applied=@()\n"
                        "function Assert-Admin {}\n"
-                       f"function Get-PortalParams($u) {{ $global:url=$u; Get-Content -Raw '{d / 'answer.json'}' }}\n"
+                       f"function Get-PortalParams($u, $dn, $ip) {{ $global:url=\"$u|$dn|$ip\"; Get-Content -Raw '{d / 'answer.json'}' }}\n"
                        f"function Get-CurrentMode {{ '{mode}' }}\n"
                        "function Apply-Mode($m) { $u=(Get-Content -Raw $ParamsPath | ConvertFrom-Json).uuid;"
                        " $global:applied += \"$m/$u\";"
@@ -1494,7 +1496,8 @@ class KeyRotationTests(unittest.TestCase):
                 self.assertEqual(res.returncode, 0, res.stderr)
                 out = json.loads(res.stdout.strip().splitlines()[-1])
                 now = json.loads((d / "params.json").read_text(encoding="utf-8-sig"))
-                self.assertEqual(out["url"], f"https://example-portal.duckdns.org:8443/sub/{old['sub_token']}?format=params")
+                self.assertEqual(out["url"], f"https://example-portal.duckdns.org:8443/sub/{old['sub_token']}?format=params"
+                                             "|example-portal.duckdns.org|203.0.113.10", "dials the known address")
                 if name == "same":
                     self.assertEqual((out["r"], out["applied"], now), ("keys unchanged", [], old))
                 elif name == "new":
@@ -1510,6 +1513,38 @@ class KeyRotationTests(unittest.TestCase):
                 else:
                     self.assertRegex(out["r"], r"^ERR The portal's answer was not this device's")
                     self.assertEqual((out["applied"], now), ([], old))
+
+    def test_pc_refresh_never_looks_the_name_up(self) -> None:
+        """Owner 2026-12-08: the daily refresh (which also runs in Off) connects to the server's
+        known address; the name is only the TLS server name. Run with the real sing-box: a
+        .invalid name has no DNS answer, so the fetch works only through the pinned address."""
+        if os.name != "nt":
+            self.skipTest("PowerShell on Windows")
+        sb = _find_singbox()
+        if not sb:
+            self.skipTest("no sing-box binary")
+        with tempfile.TemporaryDirectory() as td:
+            (pathlib.Path(td) / "p.txt").write_text("params-ok", encoding="utf-8")
+            handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=td)
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                url = f"http://fortress-probe.invalid:{srv.server_address[1]}/p.txt"
+                pre = f"$InstallDir='{pathlib.Path(sb).parent}'"
+                call = (f"$r = Get-PortalParams '{url}' 'fortress-probe.invalid' '127.0.0.1'\n"
+                        f"$left = @(Get-ChildItem ([IO.Path]::GetTempPath()) -Filter 'tmp*.tmp' | Where-Object {{ $_.LastWriteTime -gt (Get-Date).AddSeconds(-60) -and (Select-String -LiteralPath $_.FullName -Pattern 'fortress-probe' -Quiet) }}).Count\n"
+                        "\"$r|$left\"")
+                if pathlib.Path(sb).name != "sing-box.exe":
+                    self.skipTest("the PowerShell client runs sing-box.exe")
+                res = _run_ps_functions(self.PS1, ["New-PinnedFetchConfig", "Get-PortalParams", "Invoke-PinnedFetch"], call, pre)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(res.stdout.strip().splitlines()[-1], "params-ok|0", "fetched by address; pin file removed")
+                bad = _run_ps_functions(self.PS1, ["New-PinnedFetchConfig", "Get-PortalParams", "Invoke-PinnedFetch"],
+                                        f"try {{ Get-PortalParams '{url}' 'fortress-probe.invalid' 'not-an-ip' }} catch {{ 'refused: ' + $_ }}", pre)
+                self.assertIn("refused: params.json has no usable server address", bad.stdout)
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 class FailedStartKillSwitchTests(unittest.TestCase):

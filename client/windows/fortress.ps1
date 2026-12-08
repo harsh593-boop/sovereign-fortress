@@ -1799,12 +1799,37 @@ function Set-Protocol([string]$Name) {
     Write-Output "Protocol: $Name ($mode mode restarted with it)."
 }
 
-function Get-PortalParams([string]$Url) {
+function New-PinnedFetchConfig([string]$Domain, [string]$Ipv4) {
+    # A sing-box config whose only resolver answers the server's name with its known address, so
+    # the fetch connects to that address with no DNS lookup of the name (owner 2026-12-08: the
+    # name is never looked up outside the tunnel, also in Off). The name stays the TLS server name
+    # and the certificate is still checked against it.
+    $ip = $null
+    if (-not [System.Net.IPAddress]::TryParse($Ipv4, [ref]$ip) -or $ip.AddressFamily -ne 'InterNetwork') {
+        throw "params.json has no usable server address; nothing was changed."
+    }
+    $cfg = [ordered]@{
+        log       = @{ level = 'warn' }
+        dns       = @{ servers = @(@{ type = 'hosts'; tag = 'pin'; predefined = @{ $Domain = $ip.ToString() } }) }
+        outbounds = @(@{ type = 'direct'; tag = 'direct'; domain_resolver = 'pin' })
+    }
+    $path = [System.IO.Path]::GetTempFileName()
+    [System.IO.File]::WriteAllText($path, ($cfg | ConvertTo-Json -Depth 6), (New-Object System.Text.UTF8Encoding $false))
+    return $path
+}
+
+function Get-PortalParams([string]$Url, [string]$Domain, [string]$Ipv4) {
     # This device's parameters from its own portal page, fetched by sing-box: Go's TLS offers
     # X25519MLKEM768, which the post-quantum-only portal requires (Windows PowerShell's does not).
+    # It dials the server's address (New-PinnedFetchConfig), never looking the name up.
+    $pin = New-PinnedFetchConfig $Domain $Ipv4
+    try { return (Invoke-PinnedFetch $Url $pin) } finally { Remove-Item -LiteralPath $pin -Force -ErrorAction SilentlyContinue }
+}
+
+function Invoke-PinnedFetch([string]$Url, [string]$Pin) {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = "$InstallDir\sing-box.exe"
-    $psi.Arguments = "tools fetch `"$Url`""
+    $psi.Arguments = "tools fetch -c `"$Pin`" -o direct `"$Url`""
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
@@ -1854,7 +1879,7 @@ function Update-ParamsFromPortal {
         $tok -notmatch '^ft_sec_([0-9a-f]{32}|[0-9a-f]{64})$' -or $dom -notmatch '^[A-Za-z0-9.-]{1,253}$') {
         throw "params.json has no usable portal address; nothing was changed."
     }
-    $raw = Get-PortalParams "https://${dom}:$port/sub/${tok}?format=params"
+    $raw = Get-PortalParams "https://${dom}:$port/sub/${tok}?format=params" $dom ([string]$old.server_ipv4)
     try { $new = $raw | ConvertFrom-Json } catch { $new = $null }
     if (-not (Test-RefreshedParams $old $new)) {
         throw "The portal's answer was not this device's parameters; nothing was changed."

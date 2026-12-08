@@ -165,7 +165,7 @@ The CDN holds no secret and sees only encrypted VMess, never the destinations. C
 | SYSTEM scheduled tasks (`\SovereignFortress\`) | One fixed task per mode and per protocol choice, so a standard user can switch without elevation, and no arbitrary command can be passed through. |
 | `autostart` task | Starts the chosen mode at boot, before logon, and supervises it afterwards. |
 | `watchdog` task (per user) | Warns the logged-on user if the tunnel stays down, and steers `auto` back to the post-quantum transports after a fallback (section 3.4). |
-| `refresh` task (daily) | Fetches this PC's current parameters from the portal over post-quantum TLS (`sing-box tools fetch`), checks that the server identity it pins (domain, address, subscription token, ports) is unchanged, and restarts the running mode with them; if they do not connect, the previous parameters are put back. |
+| `refresh` task (daily) | Fetches this PC's current parameters from the portal over post-quantum TLS (`sing-box tools fetch`, connecting to the server's known address so the name is never looked up, also in Off), checks that the server identity it pins (domain, address, subscription token, ports) is unchanged, and restarts the running mode with them; if they do not connect, the previous parameters are put back. |
 | `fortress_app.py` | The Fortress window. It reads a public status file and the local sing-box API (loopback, random secret), and triggers the same tasks. |
 
 ### 4.2 Modes and exact restore
