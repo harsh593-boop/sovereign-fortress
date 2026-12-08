@@ -203,6 +203,12 @@ def for_core(cfg: dict, core: str) -> dict:
 
 
 CDN_TAG = "cdn-vmess"
+# F6: resolver for the CDN name only. DoH to Cloudflare by address (no lookup to find it), which
+# agrees on X25519MLKEM768 (measured 2026-12-08); sent straight out, as the route it serves
+# exists before the tunnel. Keep in step with tools/fortress_sync.py and the Windows templates.
+CDN_DNS_TAG = "cdn-dns"
+CDN_DNS_SERVER = {"tag": CDN_DNS_TAG, "type": "https", "server": "1.1.1.1", "server_port": 443,
+                  "path": "/dns-query", "tls": {"enabled": True, "server_name": "cloudflare-dns.com"}}
 
 
 def cdn_outbound(p: dict) -> dict | None:
@@ -219,6 +225,8 @@ def cdn_outbound(p: dict) -> dict | None:
     return {
         "type": "vmess", "tag": CDN_TAG, "server": host, "server_port": 443, "uuid": p["uuid"],
         "security": "auto", "packet_encoding": "xudp",
+        # The CDN name is looked up over post-quantum DoH (CDN_DNS_SERVER), never in plain DNS.
+        "domain_resolver": CDN_DNS_TAG,
         # WebSocket needs HTTP/1.1; uTLS keeps the browser's fingerprint with that one ALPN.
         "tls": {"enabled": True, "server_name": host, "alpn": ["http/1.1"],
                 "utls": {"enabled": True, "fingerprint": "chrome"}},
@@ -516,6 +524,7 @@ def build_singbox_client_config(p: dict, mode: str, dns_path: str = "direct", pr
                     {"tag": "fortress", "type": "tls", "server": vip,
                      "server_port": 853, "tls": {"enabled": True, "server_name": dns_tls_name(p)}, "detour": "proxy"},
                     {"tag": "local-dns", "type": "local"},
+                    CDN_DNS_SERVER,
                 ],
                 # Public DoH services are not even found by name, so a browser's own "secure DNS"
                 # cannot start (the TLS-name block below can miss a connection now and then).
@@ -564,7 +573,7 @@ def build_singbox_client_config(p: dict, mode: str, dns_path: str = "direct", pr
     vip = p.get("dns_vip") or "10.255.255.53"
     return {
         "log": {"level": "warn", "timestamp": True},
-        "dns": {"servers": [{"tag": "local", "type": "local"}], "final": "local", "strategy": dns_strategy(p)},
+        "dns": {"servers": [{"tag": "local", "type": "local"}, CDN_DNS_SERVER], "final": "local", "strategy": dns_strategy(p)},
         "inbounds": [{**tun_common, "dns_mode": "disabled"}],
         **endpoints,
         "outbounds": outbounds,

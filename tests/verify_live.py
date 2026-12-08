@@ -1295,7 +1295,7 @@ def verify_client_mode(p: dict, mode: str, baseline: dict | None = None) -> list
         failures.extend(verify_traffic_dns_matrix(vps_ip, baseline))
 
     elif mode == "dns-only":
-        # F5: no VPN, and this PC's own resolver answers from Fortress AdGuard (over Windows DoH).
+        # F5: no VPN, and this PC's own resolver answers from Fortress AdGuard (through the loopback forwarder).
         def check(label: str, ok: bool, detail: str = "") -> None:
             print(f"  [{'PASS' if ok else 'FAIL'}] {label}{(': ' + detail) if detail else ''}")
             if not ok:

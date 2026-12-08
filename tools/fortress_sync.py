@@ -820,6 +820,7 @@ def cdn_outbound(params: dict) -> dict | None:
     return {
         "type": "vmess", "tag": CDN_TAG, "server": host, "server_port": 443, "uuid": params["uuid"],
         "security": "auto", "packet_encoding": "xudp",
+        "domain_resolver": "cdn-dns",   # post-quantum DoH to 1.1.1.1 (templates), never plain DNS
         "tls": {"enabled": True, "server_name": host, "alpn": ["http/1.1"],
                 "utls": {"enabled": True, "fingerprint": "chrome"}},
         "transport": {"type": "ws", "path": path, "headers": {"Host": host}},

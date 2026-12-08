@@ -13,7 +13,7 @@
                   PC keeps doing exactly as without the VPN, from its own connection: router or
                   campus resolver, a manual address, Windows DoH, browser Secure DNS, YogaDNS,
                   dnscrypt-proxy, the NextDNS app (F4). Touches no DNS setting at all.
-      - dns-only: No VPN. Windows' built-in DoH points at this device's Fortress DNS address
+      - dns-only: No VPN. sing-box on this PC's loopback sends every lookup (post-quantum DoH) to this device's Fortress DNS address
                   (F5); YogaDNS is paused and browser DoH policies are set while it runs.
       - off:      Stops everything and restores the state from before Fortress changed
                   anything: firewall, interface DNS, DoH entries, browser policies, YogaDNS.
@@ -378,7 +378,8 @@ function Get-OutsideBlockSpec([string]$Mode, [switch]$StartWindow) {
     #  - Traffic, and Full on auto/stealth/cdn-vmess: only while the tunnel starts ($StartWindow);
     #    Apply-Mode lifts it once the tunnel adapter is up. Traffic leaves this PC's own DNS out:
     #    ports 53/853 anywhere and the DoH-provider addresses; DNS programs sending elsewhere wait
-    #    those seconds. The backup route keeps the CDN name's current addresses.
+    #    those seconds. Nothing is looked up or kept for the backup route: sing-box reaches the
+    #    CDN once the block is lifted (seen live 2026-12-08), and a lookup here would be plain DNS.
     if ($Mode -notin @('full', 'traffic') -or -not (Test-Path $ParamsPath)) { return }
     $p = Get-Content -Path $ParamsPath -Raw | ConvertFrom-Json
     $server = [string]$p.server_ipv4
@@ -394,12 +395,6 @@ function Get-OutsideBlockSpec([string]$Mode, [switch]$StartWindow) {
     foreach ($a in @(Get-NetIPAddress -InterfaceAlias $cards -ErrorAction SilentlyContinue)) {
         $ip = ([string]$a.IPAddress) -replace '%.*$', ''
         if ($a.AddressFamily -eq 'IPv4') { $keep4 += "$ip/$($a.PrefixLength)" } elseif ($a.PrefixLength -lt 128) { $keep6 += "$ip/$($a.PrefixLength)" }
-    }
-    if ($cdnChoice -and [string]$p.cdn_host) {
-        foreach ($r in @(Resolve-DnsName -Name ([string]$p.cdn_host) -ErrorAction SilentlyContinue)) {
-            if ($r.Type -eq 'A' -and [string]$r.IPAddress -match '^\d{1,3}(\.\d{1,3}){3}$') { $keep4 += "$($r.IPAddress)/32" }
-            elseif ($r.Type -eq 'AAAA' -and [string]$r.IPAddress) { $keep6 += "$($r.IPAddress)/128" }
-        }
     }
     $label = if ($always) { 'Full' } else { "$Mode, while the tunnel starts" }
     $base = @{ Group = $FwGroup; Direction = 'Outbound'; Action = 'Block'; Profile = 'Any'; InterfaceAlias = $cards }
@@ -630,8 +625,9 @@ function Format-CdnOutbound($p) {
         $id -cnotmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') {
         throw "params.json has a malformed cdn_host, cdn_path or uuid. Nothing was changed: sync again."
     }
+    # The CDN name is looked up only over post-quantum DoH (the templates' "cdn-dns"), never in plain DNS.
     return ('{"type": "vmess", "tag": "cdn-vmess", "server": "' + $h + '", "server_port": 443, "uuid": "' + $id +
-        '", "security": "auto", "packet_encoding": "xudp", "tls": {"enabled": true, "server_name": "' + $h +
+        '", "security": "auto", "packet_encoding": "xudp", "domain_resolver": "cdn-dns", "tls": {"enabled": true, "server_name": "' + $h +
         '", "alpn": ["http/1.1"], "utls": {"enabled": true, "fingerprint": "chrome"}}, "transport": {"type": "ws", "path": "' +
         $path + '", "headers": {"Host": "' + $h + '"}}}')
 }
@@ -997,7 +993,32 @@ function Get-DnsOnlyTarget {
     }
     # DoH on 443 works on networks that allow nothing else; 8445 when the server has no 443 route.
     $tmpl = if ($p.doh_on_443) { "https://$dns/dns-query/$cid" } else { "https://${dns}:8445/dns-query/$cid" }
-    return @{ Server = [string]$p.server_ipv4; Template = $tmpl; Device = $name }
+    return @{ Server = [string]$p.server_ipv4; Template = $tmpl; Device = $name; Host = $dns
+              Port = $(if ($p.doh_on_443) { 443 } else { 8445 }); Path = "/dns-query/$cid" }
+}
+
+function Get-DnsOnlyConfig([hashtable]$Target) {
+    # DNS-only (measured 2026-12-08): Windows' own DoH client offers only classical key exchange
+    # (X25519, P-256, P-384), so DNS-only goes through sing-box instead: a DNS server on this
+    # PC's loopback that sends every lookup to this device's Fortress DoH address, with the
+    # post-quantum X25519MLKEM768 key exchange. It dials the server's address (the server's name
+    # is never looked up) and checks the certificate for the DNS name. No VPN, no other traffic.
+    $cfg = [ordered]@{
+        log = [ordered]@{ level = 'warn'; timestamp = $true }
+        dns = [ordered]@{
+            servers = @([ordered]@{ tag = 'fortress'; type = 'https'; server = $Target.Server; server_port = [int]$Target.Port
+                path = $Target.Path; headers = [ordered]@{ Host = $Target.Host }
+                tls = [ordered]@{ enabled = $true; server_name = $Target.Host } })
+            final = 'fortress'
+        }
+        inbounds = @(
+            [ordered]@{ type = 'direct'; tag = 'dns-in'; listen = '127.0.0.1'; listen_port = 53 },
+            [ordered]@{ type = 'direct'; tag = 'dns-in6'; listen = '::1'; listen_port = 53 })
+        route = [ordered]@{
+            rules = @([ordered]@{ inbound = @('dns-in', 'dns-in6'); action = 'hijack-dns' })
+        }
+    }
+    return ($cfg | ConvertTo-Json -Depth 8)
 }
 
 function Enable-DnsOnlySettings([hashtable]$Target) {
@@ -1020,23 +1041,13 @@ function Enable-DnsOnlySettings([hashtable]$Target) {
         [ordered]@{ guid = $g; alias = [string]$if.InterfaceAlias; v4 = [string]$v4; v6 = [string]$v6
                     dnscache_dump = (Get-RegTreeDump $dck); dnscache_reg = $reg }
     }
-    $doh = Get-DnsClientDohServerAddress -ServerAddress $Target.Server -ErrorAction SilentlyContinue
-    $snap = [ordered]@{
-        version = 1; server = $Target.Server; template = $Target.Template
-        doh_entry = [ordered]@{ existed = [bool]$doh; template = [string]$doh.DohTemplate
-                                fallback = [bool]$doh.AllowFallbackToUdp; autoupgrade = [bool]$doh.AutoUpgrade }
-        interfaces = @($entries)
-    }
+    # Version 2: Windows' DoH settings are no longer changed (sing-box does the DoH).
+    $snap = [ordered]@{ version = 2; server = $Target.Server; template = $Target.Template; interfaces = @($entries) }
     [System.IO.File]::WriteAllText($DnsOnlyBackup, ($snap | ConvertTo-Json -Depth 6), [System.Text.UTF8Encoding]::new($false))
 
-    # Windows DoH for the VPS address with this device's template, no plain-DNS fallback, and
-    # every real interface pointed at it (port 53 there is closed, so only DoH can answer).
-    if ($doh) {
-        Set-DnsClientDohServerAddress -ServerAddress $Target.Server -DohTemplate $Target.Template -AllowFallbackToUdp $false -AutoUpgrade $true | Out-Null
-    } else {
-        Add-DnsClientDohServerAddress -ServerAddress $Target.Server -DohTemplate $Target.Template -AllowFallbackToUdp $false -AutoUpgrade $true | Out-Null
-    }
-    foreach ($if in $ifs) { Set-DnsClientServerAddress -InterfaceIndex $if.InterfaceIndex -ServerAddresses $Target.Server }
+    # Every real interface asks the loopback DNS server (sing-box, Get-DnsOnlyConfig), IPv4 and
+    # IPv6, so no lookup leaves this PC in plain DNS; while sing-box is down, lookups fail.
+    foreach ($if in $ifs) { Set-DnsClientServerAddress -InterfaceIndex $if.InterfaceIndex -ServerAddresses @('127.0.0.1', '::1') }
     Clear-DnsClientCache -ErrorAction SilentlyContinue
 }
 
@@ -1057,7 +1068,9 @@ function Restore-DnsOnlySettings {
             if ($i.dnscache_reg -and (Test-Path $i.dnscache_reg)) { & reg.exe import $i.dnscache_reg 2>&1 | Out-Null }
         }
     }
-    if ($b.doh_entry.existed) {
+    if (-not $b.doh_entry) {
+        # Version 2 snapshot: Windows' DoH settings were not changed.
+    } elseif ($b.doh_entry.existed) {
         Set-DnsClientDohServerAddress -ServerAddress $b.server -DohTemplate $b.doh_entry.template `
             -AllowFallbackToUdp ([bool]$b.doh_entry.fallback) -AutoUpgrade ([bool]$b.doh_entry.autoupgrade) | Out-Null
     } else {
@@ -1182,7 +1195,7 @@ function Apply-Mode([string]$Mode) {
             # firewall refusing a rule...): the same way back as a failed check, never half-way.
             try { $err = [System.Management.Automation.ErrorRecord]::new([Exception]::new((Stop-FailedStart $Mode $err.Exception.Message)), 'StartFailed', 'NotSpecified', $null) } catch { }
         } elseif (-not $stopped -and $wasDnsOnly) {
-            # Nothing was started: DNS-only goes back exactly as it was.
+            # Nothing was started: DNS-only goes back (its forwarder still runs; Off if it fails).
             try { Enable-DnsOnlySettings (Get-DnsOnlyTarget) } catch { try { Apply-Off | Out-Null } catch { } }
         }
         ($err | Out-String) | Set-Content -Path $errLog -Encoding UTF8 -ErrorAction SilentlyContinue
@@ -1269,32 +1282,46 @@ function Stop-FailedStart([string]$Mode, [string]$Problem) {
 }
 
 function Apply-DnsOnly {
-    # F5: no VPN; Windows' own DoH sends every lookup to this device's Fortress DNS address.
+    # F5: no VPN; sing-box on this PC's loopback sends every lookup to this device's Fortress DNS
+    # address over post-quantum DoH (Get-DnsOnlyConfig), and Windows asks only that loopback.
     Assert-Admin
     $errLog = "$DataDir\last-error.log"
     Remove-Item -Path $errLog -Force -ErrorAction SilentlyContinue
     try {
         $target = Get-DnsOnlyTarget   # throws (nothing changed) without Fortress DNS
+        # Rendered and checked before anything changes.
+        $staged = "$ActiveConfig.new"
+        [System.IO.File]::WriteAllText($staged, (Get-DnsOnlyConfig $target), [System.Text.UTF8Encoding]::new($false))
+        $chk = & "$InstallDir\sing-box.exe" check -c $staged 2>&1
+        if ($LASTEXITCODE -ne 0) { Remove-Item $staged -Force -ErrorAction SilentlyContinue; throw "sing-box check failed on the DNS-only profile: $chk. Nothing was changed." }
         Save-PreState
+        $changed = $true          # from here on, a failure goes back to Off (catch below)
         Step-Exclusive 'dns-only: stop the tunnel'
         Stop-FortressCore
         Stop-WgTcpWstunnel
         Disable-KillSwitch
-        Stop-YogaDns              # its own resolver would go around Windows DoH
+        Stop-YogaDns              # its own resolver would go around Fortress DNS
         Disable-BrowserDoh        # browsers' own DoH too
+        Move-Item -Path $staged -Destination $ActiveConfig -Force
+        Step-Exclusive 'dns-only: start the DNS forwarder'
+        Start-FortressCore
         Enable-DnsOnlySettings $target
         Step-Exclusive 'dns-only: check DNS'
         if (-not (Test-SystemDns -ExpectFortressBlock)) {
+            $changed = $false
             Apply-Off | Out-Null
             throw "DNS-only did not get answers from Fortress DNS ($($target.Template -replace '/dns-query/.*$', '/dns-query/...')). Everything is restored and Fortress is OFF."
         }
         Set-Content -Path $StateMode -Value 'dns-only' -NoNewline
         Write-PublicStatus 'dns-only'
-        Write-Output "Sovereign Fortress DNS-only: Windows DoH -> Fortress DNS (device '$($target.Device)'), no VPN."
+        Write-Output "Sovereign Fortress DNS-only: Windows -> local forwarder -> post-quantum DoH -> Fortress DNS (device '$($target.Device)'), no VPN."
     } catch {
-        ($_ | Out-String) | Set-Content -Path $errLog -Encoding UTF8 -ErrorAction SilentlyContinue
-        Write-PublicStatus (Get-CurrentMode) ("Switch to 'dns-only' failed: " + $_.Exception.Message)
-        throw
+        # A step that threw after something changed (the forwarder did not start...): Off, never half-way.
+        $err = $_
+        if ($changed) { try { Apply-Off | Out-Null } catch { Write-Warning "Off did not complete: $($_.Exception.Message)" } }
+        ($err | Out-String) | Set-Content -Path $errLog -Encoding UTF8 -ErrorAction SilentlyContinue
+        Write-PublicStatus (Get-CurrentMode) ("Switch to 'dns-only' failed: " + $err.Exception.Message)
+        throw $err
     }
 }
 
@@ -1552,7 +1579,7 @@ function Get-ResumeStep([string]$Want, [string]$Current, [bool]$CoreRunning, [bo
     # 'watch' (it runs: check it).
     if ($Want -cnotin $AutostartModes) { return 'stop' }
     if (-not $NetworkUp) { return 'wait' }
-    if ($Current -ne $Want -or ($Want -ne 'dns-only' -and -not $CoreRunning)) { return 'start' }
+    if ($Current -ne $Want -or -not $CoreRunning) { return 'start' }   # DNS-only runs sing-box too (its forwarder)
     if ($BadChecks -ge 3) { return 'repair' }
     return 'watch'
 }
@@ -1563,7 +1590,7 @@ function Start-AutostartMode([string]$Mode, [switch]$Again) {
     try {
         $out = Invoke-Exclusive {
             if ((Get-Autostart) -ne $Mode) { return 'skipped: the start-up mode changed meanwhile' }
-            if (-not $Again -and (Get-CurrentMode) -eq $Mode -and ($Mode -eq 'dns-only' -or (Test-CoreRunning))) {
+            if (-not $Again -and (Get-CurrentMode) -eq $Mode -and (Test-CoreRunning)) {
                 return "skipped: $Mode is already running"
             }
             if ($Mode -eq 'dns-only') { Apply-DnsOnly } else { Apply-Mode $Mode }
@@ -1638,7 +1665,7 @@ function Invoke-Resume {
             continue
         }
         if ($waiting) { Write-AutostartLog 'network connected'; $waiting = $false }
-        if ($step -eq 'start' -and $cur -eq $want -and $want -ne 'dns-only') {
+        if ($step -eq 'start' -and $cur -eq $want) {
             # The core is down while its mode is on: after a crash its service restarts it within
             # seconds (B8), so give it that chance; after a boot it stays down and is started here.
             $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
@@ -2332,8 +2359,8 @@ function Get-Status {
         Write-Output "DNS         : left to this PC (strict_route=$(([string]$pub.traffic_strict_route).ToLower()))"
     }
     if ($mode -eq 'dns-only') {
-        $doh = @(Get-DnsClientDohServerAddress -ErrorAction SilentlyContinue | Where-Object { $_.DohTemplate -match '/dns-query/' -and $_.DohTemplate -notmatch 'google|cloudflare|quad9' })
-        Write-Output "DNS         : Windows DoH -> $(if ($doh) { ($doh[0].DohTemplate -replace '/dns-query/.*$', '/dns-query/<device>') } else { '?' }) (no VPN)"
+        $t = try { (Get-DnsOnlyTarget).Template -replace '/dns-query/.*$', '/dns-query/<device>' } catch { '?' }
+        Write-Output "DNS         : this PC -> sing-box on 127.0.0.1/::1 -> post-quantum DoH $t (no VPN)"
     }
     Write-Output "Firewall    : $(($fw | ForEach-Object { "$($_.Name)=$($_.DefaultOutboundAction)" }) -join ', ')"
     if ((Test-IsAdmin) -and (Test-Path "$DataDir\last-error.log")) {

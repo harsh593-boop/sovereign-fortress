@@ -361,7 +361,10 @@ class ResolverDefaultTests(unittest.TestCase):
         without = portal.build_singbox_client_config({**MOCK_PARAMS, "nextdns_id": ""}, "traffic")
         self.assertEqual(with_id, without)
         self.assertNotIn("nextdns", json.dumps(with_id["dns"]))
-        self.assertEqual(with_id["dns"]["servers"], [{"tag": "local", "type": "local"}])
+        # This PC's own DNS answers everything; "cdn-dns" only finds the CDN for the backup route.
+        self.assertEqual(with_id["dns"]["final"], "local")
+        self.assertEqual([s["tag"] for s in with_id["dns"]["servers"]], ["local", "cdn-dns"])
+        self.assertNotIn("rules", with_id["dns"])
 
     def test_local_render_always_has_traffic(self) -> None:
         sync = _load_mod("fortress_sync_s1", ROOT / "tools" / "fortress_sync.py")
@@ -1609,7 +1612,8 @@ class NetworkCardBlockTests(unittest.TestCase):
                    "$ProtocolChoices = @('auto', 'stealth', 'quantum-safe', 'vless-reality', 'hy2-std', 'tuic-v5', 'ss2022', 'hy2-sal', 'anytls', 'cdn-vmess', 'wg', 'wg-tcp')\n"
                    f"function Get-ProtocolChoice {{ '{choice}' }}\n"
                    f"function Get-NetAdapter {{ {cards} }}\n"
-                   "function Resolve-DnsName { @([pscustomobject]@{Type='A'; IPAddress='192.0.2.77'}, [pscustomobject]@{Type='CNAME'; IPAddress=$null}) }\n"
+                   # Live 2026-12-08: a lookup here was plain DNS for the CDN name outside the tunnel.
+                   "function Resolve-DnsName { throw 'the card block looked a name up' }\n"
                    "function Get-NetIPAddress { @([pscustomobject]@{IPAddress='198.51.100.7'; PrefixLength=24; AddressFamily='IPv4'},"
                    " [pscustomobject]@{IPAddress='fe80::5%7'; PrefixLength=64; AddressFamily='IPv6'}) }\n")
             sw = " -StartWindow" if start else ""
@@ -1654,8 +1658,10 @@ class NetworkCardBlockTests(unittest.TestCase):
                 for s in specs:
                     self.assertIn("while the tunnel starts", s["DisplayName"])
                     rng = self._ranges(s["RemoteAddress"])
-                    self.assertFalse(self._inside(rng, "192.0.2.77"), f"{mode} {choice}: the CDN's current address")
+                    self.assertFalse(self._inside(rng, CDN_PARAMS["server_ipv4"]), f"{mode} {choice}")
                     self.assertTrue(self._inside(rng, "203.0.113.50"))
+                    # The CDN is reached only after the block is lifted (seen live); nothing kept for it.
+                    self.assertTrue(self._inside(rng, "192.0.2.77"), f"{mode} {choice}: any CDN address")
         self.assertIsNone(self._spec("full", "quantum-safe", "@()", start=True), "never a block rule without an interface")
         self.assertIsNone(self._spec("traffic", "quantum-safe", "@()", start=True))
 
@@ -3812,8 +3818,11 @@ class TrafficModeTests(unittest.TestCase):
 
     def _check_rules(self, cfg: dict, label: str, windows: bool) -> None:
         self.assertEqual(cfg["inbounds"][0]["dns_mode"], "disabled", label)
-        self.assertEqual(cfg["dns"], {"servers": [{"tag": "local", "type": "local"}], "final": "local",
-                                      "strategy": "ipv4_only"}, label)
+        # "cdn-dns" only finds the CDN for the backup route (post-quantum DoH); everything else is this PC's own DNS.
+        self.assertEqual(cfg["dns"], {"servers": [{"tag": "local", "type": "local"},
+                                                  {"tag": "cdn-dns", "type": "https", "server": "1.1.1.1", "server_port": 443,
+                                                   "path": "/dns-query", "tls": {"enabled": True, "server_name": "cloudflare-dns.com"}}],
+                                      "final": "local", "strategy": "ipv4_only"}, label)
         rules = cfg["route"]["rules"]
         self.assertFalse(any(r.get("action") == "hijack-dns" for r in rules), f"{label}: no hijack")
         self.assertNotIn("nextdns", json.dumps(cfg["dns"]), label)
@@ -3911,8 +3920,9 @@ class TrafficModeTests(unittest.TestCase):
 
 
 class DnsOnlyModeTests(unittest.TestCase):
-    """F5: DNS-only uses Windows' own DoH to this device's Fortress address, no VPN; every
-    change is snapshotted first and 'off' (or any other mode) restores it exactly."""
+    """F5: DNS-only sends every lookup through sing-box on the loopback (post-quantum DoH) to this
+    device's Fortress address, no VPN; every change is snapshotted first and 'off' (or any other
+    mode) restores it exactly."""
 
     PS1 = ROOT / "client" / "windows" / "fortress.ps1"
     SRC = PS1.read_text(encoding="utf-8")
@@ -3936,10 +3946,43 @@ class DnsOnlyModeTests(unittest.TestCase):
     def test_snapshot_is_written_before_anything_changes(self) -> None:
         body = self._body("Enable-DnsOnlySettings")
         written = body.index("WriteAllText($DnsOnlyBackup")
-        for change in ("Add-DnsClientDohServerAddress", "Set-DnsClientDohServerAddress", "Set-DnsClientServerAddress"):
-            self.assertLess(written, body.index(change), change)
-        self.assertIn("-AllowFallbackToUdp $false -AutoUpgrade $true", body)
+        self.assertLess(written, body.index("Set-DnsClientServerAddress"))
         self.assertIn("reg.exe export", body)
+        # Measured 2026-12-08: Windows' own DoH client offers only classical key exchange, so
+        # DNS-only no longer uses it: every interface asks the loopback forwarder, IPv4 and IPv6.
+        self.assertNotIn("DnsClientDohServerAddress", body)
+        self.assertIn("-ServerAddresses @('127.0.0.1', '::1')", body)
+
+    def test_forwarder_profile(self) -> None:
+        if os.name != "nt":
+            self.skipTest("PowerShell on Windows")
+        t = ("@{ Server = '203.0.113.10'; Host = 'example-dns.duckdns.org'; Port = 443; Path = '/dns-query/pc-0123456789abcdef'; "
+             "Template = 'x'; Device = 'pc' }")
+        res = _run_ps_functions(self.PS1, ["Get-DnsOnlyConfig"], f"Get-DnsOnlyConfig {t}", "")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        cfg = json.loads(res.stdout)
+        self.assertEqual(cfg["dns"]["final"], "fortress")
+        self.assertEqual(cfg["dns"]["servers"], [{
+            "tag": "fortress", "type": "https", "server": "203.0.113.10", "server_port": 443,
+            "path": "/dns-query/pc-0123456789abcdef", "headers": {"Host": "example-dns.duckdns.org"},
+            "tls": {"enabled": True, "server_name": "example-dns.duckdns.org"}}],
+            "dials the server's address (its name is never looked up), checks the DNS name's certificate; "
+            "Go's TLS, so X25519MLKEM768")
+        self.assertEqual([(i["type"], i["listen"], i["listen_port"]) for i in cfg["inbounds"]],
+                         [("direct", "127.0.0.1", 53), ("direct", "::1", 53)], "loopback only, never the LAN")
+        self.assertEqual(cfg["route"]["rules"], [{"inbound": ["dns-in", "dns-in6"], "action": "hijack-dns"}])
+        self.assertNotIn("outbounds", cfg, "no VPN, nothing but DNS")
+        self.assertNotIn("utls", json.dumps(cfg), "uTLS fingerprints may offer no ML-KEM")
+
+    def test_forwarder_starts_after_its_profile_is_checked_and_failures_end_off(self) -> None:
+        body = self._body("Apply-DnsOnly")
+        order = ["$target = Get-DnsOnlyTarget", "Get-DnsOnlyConfig $target", "sing-box.exe\" check", "Save-PreState", "Stop-FortressCore",
+                 "Move-Item -Path $staged -Destination $ActiveConfig", "Start-FortressCore", "Enable-DnsOnlySettings",
+                 "Test-SystemDns -ExpectFortressBlock"]
+        idx = [body.index(s) for s in order]
+        self.assertEqual(idx, sorted(idx), "checked before anything changes; DNS pointed at the forwarder once it runs")
+        catch = body[body.rindex("    } catch {\n"):]
+        self.assertIn("if ($changed) { try { Apply-Off", catch, "a failure after a change ends Off, never half-way")
 
     def test_restore_puts_everything_back(self) -> None:
         body = self._body("Restore-DnsOnlySettings")
@@ -5492,7 +5535,8 @@ class StartWithWindowsTests(unittest.TestCase):
                  (("full", "off", False, True, 0), "start"),
                  (("full", "full", False, True, 0), "start"),      # after a boot: mode file says full, core down
                  (("traffic", "full", True, True, 0), "start"),
-                 (("dns-only", "dns-only", False, True, 0), "watch"),  # DNS-only has no tunnel core
+                 (("dns-only", "dns-only", False, True, 0), "start"),  # DNS-only's forwarder is sing-box too
+                 (("dns-only", "dns-only", True, True, 0), "watch"),
                  (("full", "full", True, True, 2), "watch"),
                  (("full", "full", True, True, 3), "repair")]
         call = "; ".join(f"Get-ResumeStep '{w}' '{c}' ${str(core).lower()} ${str(net).lower()} {bad}"
@@ -5914,7 +5958,7 @@ ANYTLS_PARAMS = {**MOCK_PARAMS, "anytls_host": ANYTLS_HOST, "anytls_password": "
 
 def _cdn_expected(uuid: str, host: str = CDN_HOST, path: str = "/" + "c" * 24) -> dict:
     return {"type": "vmess", "tag": "cdn-vmess", "server": host, "server_port": 443, "uuid": uuid,
-            "security": "auto", "packet_encoding": "xudp",
+            "security": "auto", "packet_encoding": "xudp", "domain_resolver": "cdn-dns",
             "tls": {"enabled": True, "server_name": host, "alpn": ["http/1.1"],
                     "utls": {"enabled": True, "fingerprint": "chrome"}},
             "transport": {"type": "ws", "path": path, "headers": {"Host": host}}}
@@ -5923,6 +5967,21 @@ def _cdn_expected(uuid: str, host: str = CDN_HOST, path: str = "/" + "c" * 24) -
 class CdnFallbackTests(unittest.TestCase):
     """F6: a backup route through a CDN (Amazon CloudFront) for when the server's own
     address is blocked: VMess over WebSocket + TLS, arriving on TCP 443 through the SNI router."""
+
+    def test_cdn_name_is_looked_up_only_over_encrypted_dns(self) -> None:
+        # Live 2026-12-08 (Full on cdn-vmess): sing-box's system resolver sent 289 plain DNS
+        # queries for the CDN name out of the network card. Every profile resolves it with "cdn-dns":
+        # DoH to an address (no lookup to find it) with a TLS name to check.
+        for name, cfg in self._client_profiles(CDN_PARAMS, "cdn-vmess"):
+            cdn = next(o for o in cfg["outbounds"] if o.get("tag") == "cdn-vmess")
+            self.assertEqual(cdn.get("domain_resolver"), "cdn-dns", name)
+            srv = next((s for s in cfg["dns"]["servers"] if s.get("tag") == "cdn-dns"), None)
+            self.assertIsNotNone(srv, name)
+            self.assertEqual(srv["type"], "https", name)
+            ipaddress.ip_address(srv["server"])   # an address, not a name
+            self.assertEqual(srv["tls"], {"enabled": True, "server_name": "cloudflare-dns.com"}, name)
+            self.assertNotIn("detour", srv, name)   # straight out: the route it serves exists before the tunnel
+            self.assertIn(srv["server"], ("1.1.1.1", "1.0.0.1"), f"{name}: a post-quantum DoH service (measured)")
 
     def _render(self, td: str, name: str, base: dict | None = None, **extra) -> tuple:
         # The post-quantum TCP route off, so the SNI router holds only what these tests look at
