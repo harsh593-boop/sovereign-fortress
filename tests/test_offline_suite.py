@@ -29,6 +29,7 @@ import ssl
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -3260,6 +3261,35 @@ class AdGuardSelfUpdateTests(unittest.TestCase):
             self._mod("agh_upd4", pre=True).newest("amd64")
         with self.assertRaises(ValueError):
             self._mod("agh_upd5", gh_ver="1.1.0-b.1", site_ver="1.1.0-b.1").newest("amd64")
+
+    def test_archive_member_with_or_without_dot_slash(self) -> None:
+        """P4 (2026-12-09): AdGuard 1.0.2 packs ./AdGuardHome/AdGuardHome; the updater asked for
+        AdGuardHome/AdGuardHome only, failed with KeyError every day and stayed on 1.0.1."""
+        upd = _load_mod("agh_upd_member", ROOT / "server" / "fortress-agh-update.py")
+        for prefix in ("./", ""):
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+                for name, data in ((f"{prefix}AdGuardHome/README.md", b"r"), (f"{prefix}AdGuardHome/AdGuardHome", b"bin")):
+                    ti = tarfile.TarInfo(name)
+                    ti.size = len(data)
+                    tf.addfile(ti, io.BytesIO(data))
+            buf.seek(0)
+            with tarfile.open(fileobj=buf) as tf:
+                m = upd.binary_member(tf)
+                self.assertEqual(tf.extractfile(m).read(), b"bin", prefix)
+
+    def test_failures_reach_the_journal(self) -> None:
+        """journald keeps warnings and errors only (MaxLevelStore=warning): a failure printed at
+        the default level vanished, so nobody could see why the daily update failed."""
+        upd = _load_mod("agh_upd_warn", ROOT / "server" / "fortress-agh-update.py")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            upd.warn("x")
+        self.assertEqual(out.getvalue(), "<4>x\n")
+        src = (ROOT / "server" / "fortress-agh-update.py").read_text(encoding="utf-8")
+        for msg in ("Update stopped", "does not match", "rejects the current config", "did not answer properly"):
+            line = next(l for l in src.splitlines() if msg in l)
+            self.assertIn("warn(", line, msg)
 
     def test_no_major_jump_and_nothing_while_locked(self) -> None:
         with tempfile.TemporaryDirectory() as td:

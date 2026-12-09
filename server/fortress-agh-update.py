@@ -48,6 +48,22 @@ def log(msg: str) -> None:
     print(msg, flush=True)
 
 
+def warn(msg: str) -> None:
+    # "<4>" makes journald store the line as a warning: the server keeps warnings and errors only.
+    print("<4>" + msg, flush=True)
+
+
+def binary_member(tf: tarfile.TarFile) -> tarfile.TarInfo:
+    """The program in the release archive: AdGuardHome/AdGuardHome, with or without a leading ./
+    (1.0.2 added it)."""
+    for m in tf.getmembers():
+        if m.name.removeprefix("./") == "AdGuardHome/AdGuardHome":
+            if not m.isfile():
+                raise ValueError("unexpected archive layout")
+            return m
+    raise ValueError("the archive has no AdGuardHome/AdGuardHome")
+
+
 def arch() -> str:
     m = os.uname().machine
     return {"x86_64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(m) or sys.exit(f"unsupported CPU {m}")
@@ -203,15 +219,13 @@ def main() -> int:
         data = fetch(url, limit=200 << 20)
         got = hashlib.sha256(data).hexdigest()
         if got != sha:
-            log(f"Download checksum {got[:16]}... does not match {sha[:16]}...; not installing.")
+            warn(f"Download checksum {got[:16]}... does not match {sha[:16]}...; not installing.")
             return 1
         tgz = os.path.join(work, "agh.tgz")
         with open(tgz, "wb") as f:
             f.write(data)
         with tarfile.open(tgz) as tf:
-            m = tf.getmember("AdGuardHome/AdGuardHome")
-            if not m.isfile():
-                raise ValueError("unexpected archive layout")
+            m = binary_member(tf)
             src = tf.extractfile(m)
             new = BIN + ".new"
             with open(new, "wb") as out:
@@ -227,7 +241,7 @@ def main() -> int:
         chk = subprocess.run([new, "--no-check-update", "--check-config", "-c", os.path.join(cfgdir, "AdGuardHome.yaml"),
                               "-w", cfgdir], capture_output=True, text=True, timeout=120)
         if chk.returncode != 0:
-            log("The new AdGuard rejects the current config; not installing:\n" + chk.stdout[-800:] + chk.stderr[-800:])
+            warn("The new AdGuard rejects the current config; not installing:\n" + chk.stdout[-800:] + chk.stderr[-800:])
             bad[ver] = time.time()
             st["bad"] = bad
             save_state(st)
@@ -248,7 +262,7 @@ def main() -> int:
             save_state(st)
             log(f"AdGuard {ver} installed and answering with DNSSEC; {cur} kept as {prev}.")
             return 0
-        log(f"AdGuard {ver} did not answer properly after the restart; putting {cur} back.")
+        warn(f"AdGuard {ver} did not answer properly after the restart; putting {cur} back.")
         os.replace(prev, BIN)
         with open(STAMP, "w", encoding="utf-8") as f:
             f.write(old_stamp)
@@ -259,7 +273,7 @@ def main() -> int:
             "WARNING: the previous AdGuard does not answer either; check: journalctl -u adguardhome -n 30")
         return 1
     except Exception as e:  # noqa: BLE001
-        log(f"Update stopped: {type(e).__name__}: {e}")
+        warn(f"Update stopped: {type(e).__name__}: {e}")
         try:
             os.unlink(BIN + ".new")
         except OSError:
