@@ -1670,9 +1670,30 @@ class NetworkCardBlockTests(unittest.TestCase):
             last = res.stdout.strip().splitlines()[-1]
             return None if last == "none" else json.loads(last)
 
+    @staticmethod
+    def _card(specs: list) -> list:
+        return [s for s in specs if "nothing else leaves" in s["DisplayName"]]
+
+    def test_full_blocks_dns_on_the_card_even_to_the_lan(self) -> None:
+        """Live 2026-12-09 (capture, phone hotspot with IPv6): sing-box stopped in Full, kill switch
+        holding: Windows sent internet names in plain DNS to the router over IPv4 and IPv6, which
+        the LAN allowance let through. Full blocks ports 53/853 on the card to every address."""
+        for choice in ("quantum-safe", "cdn-vmess"):
+            for start in (False, True):
+                specs = self._spec("full", choice, start=start)
+                dns = [s for s in specs if "no DNS on the network card" in s["DisplayName"]]
+                self.assertEqual(sorted(s["Protocol"] for s in dns), ["TCP", "UDP"], choice)
+                for s in dns:
+                    self.assertEqual((s["Action"], s["Direction"], s["InterfaceAlias"]), ("Block", "Outbound", ["Wi-Fi"]))
+                    self.assertEqual(s["RemotePort"], ["53", "853"])
+                    self.assertNotIn("RemoteAddress", s, "every address, the router and the LAN included")
+        for start in (False, True):   # Traffic keeps this PC's own DNS (SPEC 1, mode B)
+            self.assertFalse([s for s in (self._spec("traffic", "quantum-safe", start=start) or [])
+                              if "no DNS" in s["DisplayName"]])
+
     def test_full_blocks_the_card_for_everything_but_the_server(self) -> None:
         for start in (False, True):
-            specs = self._spec("full", "quantum-safe", start=start)
+            specs = self._card(self._spec("full", "quantum-safe", start=start))
             self.assertEqual(len(specs), 1)
             s = specs[0]
             self.assertEqual((s["Action"], s["Direction"], s["InterfaceAlias"]), ("Block", "Outbound", ["Wi-Fi"]))
@@ -1689,7 +1710,7 @@ class NetworkCardBlockTests(unittest.TestCase):
         # backup route too, always, with that one address open.
         for choice in ("auto", "stealth", "cdn-vmess"):
             for start in (False, True):
-                specs = self._spec("full", choice, start=start)
+                specs = self._card(self._spec("full", choice, start=start))
                 self.assertEqual(len(specs), 1, choice)
                 self.assertNotIn("starts", specs[0]["DisplayName"], f"{choice}: always")
                 rng = self._ranges(specs[0]["RemoteAddress"])

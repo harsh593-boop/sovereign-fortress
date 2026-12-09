@@ -414,8 +414,16 @@ function Get-OutsideBlockSpec([string]$Mode, [switch]$StartWindow) {
         }
         return
     }
-    return $base + @{ DisplayName = "SovereignFortress KS - nothing else leaves the network card ($label)"
+    $base + @{ DisplayName = "SovereignFortress KS - nothing else leaves the network card ($label)"
         RemoteAddress = @((Get-OutsideRanges $keep4 4) + (Get-OutsideRanges $keep6 6)) }
+    # No DNS on the card at all in Full, not even to the router (the LAN stays open above). Live
+    # 2026-12-09: with sing-box stopped (kill switch holding), Windows' DNS client fell back to the
+    # router and sent internet names in plain DNS over IPv4 and IPv6; sing-box's own DNS filter
+    # goes away with it. Fortress DNS is reached only through the tunnel in Full.
+    foreach ($proto in 'TCP', 'UDP') {
+        $base + @{ DisplayName = "SovereignFortress KS - no DNS on the network card ($label, $proto)"; Protocol = $proto
+            RemotePort = @('53', '853') }
+    }
 }
 
 function Get-OutsideRanges([string[]]$Keep, [int]$Family) {
