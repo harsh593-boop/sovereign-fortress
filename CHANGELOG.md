@@ -95,6 +95,9 @@ Run `deploy.sh` again with the same arguments: every key is kept. Afterwards:
 - Deploy lets WireGuard read its config from RAM under the AppArmor profiles Ubuntu 25.04 and later ship for `wg` and `wg-quick` (they allow only /etc/wireguard). Deploy also loads the WireGuard kernel module (installing the kernel's extra modules if a cloud kernel lacks it) and prints the log of any service that fails to start.
 
 ### Fixes
+- A fresh clone can run `sudo ./deploy.sh` as the README says: the scripts are stored executable now. Before, deploy stopped at once with "Permission denied" (found by a clean install on a staging machine).
+- The firewall keeps exactly one jump into each of its chains: older releases could leave the same jump several times in INPUT, FORWARD and nat POSTROUTING (seen on a live server), and a deploy now removes the extra copies.
+- The README's server uninstall also turns off the log-prune timer and the RAM disk mount and removes the zram setting and the service accounts; before, it left them behind.
 - Certificates renew twice a day through a timer and a deploy hook that re-seals the vault.
 - Sealing is mandatory; after a reboot the services start only after an unlock (manual, TPM or key file).
 - Re-running deploy keeps every key, checks the passphrase and settings before changing anything, and waits for unattended-upgrades.

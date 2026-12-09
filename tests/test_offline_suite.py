@@ -1075,6 +1075,74 @@ exit 0
         self.assertIn("iptables -t filter -D INPUT -i wg0 -s 10.8.0.0/24 -j ACCEPT", log)
 
 
+class FirewallDuplicateJumpTests(unittest.TestCase):
+    """P4 live audit (2026-12-09): the VPS had four `-j FORTRESS-IN` (and -FWD, -NAT) jumps in the
+    built-in chains, left by older releases; a deploy kept them. Extra copies are removed now."""
+
+    FAKE_IPT = r"""#!/usr/bin/env bash
+echo "$(basename "$0") $*" >> "$FAKE_LOG"
+case " $* " in
+  *" -n -L FORTRESS-"*) exit 0 ;;                      # our chains exist (not a first run)
+  *" -C "*) exit 0 ;;
+  *" -S INPUT "*) [[ "$(basename "$0")" == iptables ]] && { echo "-P INPUT DROP"; for _ in $(seq "$FAKE_COPIES"); do echo "-A INPUT -j FORTRESS-IN"; done; } ;;
+esac
+exit 0
+"""
+
+    def _run(self, copies: int) -> str:
+        bash = shutil.which("bash")
+        if os.name == "nt" or not bash:
+            self.skipTest("needs bash (Linux)")
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            fakes = {"iptables": self.FAKE_IPT, "ip6tables": self.FAKE_IPT,
+                     "ip": '#!/usr/bin/env bash\n[[ "$*" == "-4 route show default" ]] && echo "default via 10.0.0.1 dev ens3"\nexit 0\n',
+                     "id": "#!/usr/bin/env bash\necho 1000\n", "sysctl": "#!/usr/bin/env bash\nexit 0\n"}
+            for name, body in fakes.items():
+                (d / name).write_text(body, encoding="utf-8")
+                (d / name).chmod(0o755)
+            log = d / "log"
+            env = {**os.environ, "PATH": f"{d}:{os.environ['PATH']}", "FAKE_LOG": str(log), "FAKE_COPIES": str(copies),
+                   "FORTRESS_FW_NO_SAVE": "1", "FORTRESS_IPV6": "0"}
+            res = subprocess.run([bash, str(ROOT / "server" / "configure-firewall.sh")], env=env,
+                                 capture_output=True, text=True, timeout=60)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            return log.read_text(encoding="utf-8")
+
+    def test_extra_jumps_are_removed(self) -> None:
+        log = self._run(4)
+        self.assertEqual(log.count("iptables -t filter -D INPUT -j FORTRESS-IN\n"), 3)
+
+    def test_a_single_jump_stays(self) -> None:
+        log = self._run(1)
+        self.assertNotIn("-D INPUT -j FORTRESS-IN", log)
+
+
+class ReadmeUninstallTests(unittest.TestCase):
+    """P4 staging (2026-12-09): the README's server uninstall, run verbatim, left fortress-logprune.timer
+    and the RAM mount enabled (dangling links), the zram config and the service accounts behind."""
+
+    def _uninstall(self) -> str:
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        return readme[readme.index("## Uninstall"):readme.index("\n## ", readme.index("## Uninstall") + 5)]
+
+    def test_every_enabled_unit_is_disabled(self) -> None:
+        text = self._uninstall()
+        disable = next(l for l in text.splitlines() if "systemctl disable --now" in l)
+        for name in ("deploy.sh", "ram-runtime.sh"):
+            src = (ROOT / "server" / name).read_text(encoding="utf-8")
+            for unit in re.findall(r"systemctl enable (?:--now )?(fortress-[\w.-]+)", src):
+                self.assertIn(unit.rsplit(".service", 1)[0], disable, f"{name} enables {unit}")
+        self.assertIn('systemctl disable --now "$(systemd-escape -p --suffix=mount /mnt/fortress-ram)"', text)
+
+    def test_zram_config_and_accounts_go(self) -> None:
+        text = self._uninstall()
+        self.assertIn("/etc/systemd/zram-generator.conf", text)
+        for acct in ("fortress-sb", "fortress-dns", "fortress-portal", "fortress-ws", "fortress-ngx"):
+            self.assertIn(acct, text)
+        self.assertIn("groupdel fortress-tls", text)
+
+
 class VaultHardeningTests(unittest.TestCase):
     """Review fixes: settings are what they claim to be, a manual rotation revokes at once, old
     vault copies do not pile up, and a seal never shares its temporary file."""
@@ -7708,6 +7776,28 @@ class ShippedSettingsTests(unittest.TestCase):
             self.assertIsNotNone(m, key)
             for item in re.findall(r"- (\S+)", m.group(1)):
                 self.assertRegex(item, r"^(https|tls|quic)://", f"{key}: {item}")
+
+
+class ExecutableBitTests(unittest.TestCase):
+    """P4 staging (2026-12-09): a fresh clone ran `sudo ./deploy.sh` (README) into "Permission denied":
+    every server script was stored as 100644, and deploy.sh runs check-reality-target.sh directly.
+    The live VPS never showed it because the helper set the modes on upload."""
+
+    def test_scripts_with_a_shebang_are_executable_in_git(self) -> None:
+        if shutil.which("git") is None or not (ROOT / ".git").exists():
+            self.skipTest("needs a git checkout")
+        out = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-s"], capture_output=True, text=True, check=True).stdout
+        wrong = []
+        for line in out.splitlines():
+            mode, _, rest = line.partition(" ")
+            path = rest.split("\t", 1)[1]
+            p = ROOT / path
+            if not p.is_file():
+                continue
+            with open(p, "rb") as f:
+                if f.read(2) == b"#!" and mode != "100755":
+                    wrong.append(path)
+        self.assertEqual(wrong, [], "scripts with a #! line must be stored executable (git update-index --chmod=+x)")
 
 
 if __name__ == "__main__":

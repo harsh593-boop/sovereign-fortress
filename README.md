@@ -241,7 +241,7 @@ While the server is locked, a PC in Full mode with the kill switch on has no int
 - **Windows:** `fortress.ps1 off`, then `fortress.ps1 uninstall` (administrator). This restores the DNS and firewall state from before the first mode, removes the services and tasks, and gives back anything a hook set aside.
 - **Server:**
   ```
-  sudo systemctl disable --now fortress-renew.timer fortress-duckdns.timer fortress-agh-update.timer fortress-rotate.timer fortress-agh-capture.path fortress-nginx fortress-portal fortress-unbound wstunnel fortress-wg sing-box adguardhome fortress-dns-vip fortress-unlock
+  sudo systemctl disable --now fortress-renew.timer fortress-duckdns.timer fortress-agh-update.timer fortress-rotate.timer fortress-agh-capture.path fortress-nginx fortress-portal fortress-unbound wstunnel fortress-wg sing-box adguardhome fortress-dns-vip fortress-unlock fortress-logprune.timer
   sudo rm -rf /etc/systemd/system/{fortress-*,adguardhome,sing-box,wstunnel}.{service,timer,path} /etc/systemd/system/fortress-portal.service.d
   sudo rm -f /etc/sudoers.d/fortress /etc/sysctl.d/99-fortress.conf /etc/sysctl.d/98-fortress-ipv6.conf /etc/security/limits.d/99-fortress-nocore.conf \
     /etc/systemd/journald.conf.d/zz-fortress-volatile.conf /etc/systemd/resolved.conf.d/90-fortress-dot.conf /etc/fortress-portal-openssl.cnf \
@@ -252,9 +252,11 @@ While the server is locked, a PC in Full mode with the kill switch on has no int
   for f in wtmp btmp lastlog; do sudo rm -f /var/log/$f; sudo install -m 0660 -o root -g utmp /dev/null /var/log/$f; done   # login records again
   sudo sed -i '/Sovereign Fortress/,+2d' /etc/apparmor.d/local/wg /etc/apparmor.d/local/wg-quick 2>/dev/null
   sudo systemctl daemon-reload; sudo systemctl restart systemd-resolved systemd-journald; sudo sshd -t && sudo systemctl reload ssh
-  sudo systemctl stop "$(systemd-escape -p --suffix=mount /mnt/fortress-ram)"
+  sudo systemctl disable --now "$(systemd-escape -p --suffix=mount /mnt/fortress-ram)"
   sudo rm -f "/etc/systemd/system/$(systemd-escape -p --suffix=mount /mnt/fortress-ram)"; sudo systemctl daemon-reload
   sudo rm -rf /opt/fortress /var/lib/fortress
+  sudo rm -f /etc/systemd/zram-generator.conf   # the compressed swap in RAM goes at the next reboot
+  for u in fortress-sb fortress-dns fortress-portal fortress-ws fortress-ngx; do sudo userdel "$u"; done; sudo groupdel fortress-tls; sudo groupdel fortress
   ```
   `/var/lib/fortress` holds the encrypted vault and its backups; keep a copy if you may come back. Last, the firewall: open the policies **first** (the `FORTRESS-IN` chain is what lets SSH in), then remove the chains and save:
   ```

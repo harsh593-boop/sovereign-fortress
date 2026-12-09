@@ -62,6 +62,10 @@ own_chain() {
   "$ipt" -t "$table" -N "$chain" 2>/dev/null || "$ipt" -t "$table" -F "$chain"
   # -C prints the matched rule with iptables-nft (Ubuntu 22.04+), so its output is discarded.
   "$ipt" -t "$table" -C "$parent" -j "$chain" >/dev/null 2>&1 || "$ipt" -t "$table" -I "$parent" 1 -j "$chain"
+  # Older releases could leave the jump there several times; keep exactly one.
+  local n
+  n="$("$ipt" -t "$table" -S "$parent" | grep -cx -- "-A ${parent} -j ${chain}" || true)"
+  while (( n > 1 )); do "$ipt" -t "$table" -D "$parent" -j "$chain"; n=$((n - 1)); done
 }
 
 # Before B13 this script owned INPUT, FORWARD and nat POSTROUTING outright (it flushed them on
