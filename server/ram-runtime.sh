@@ -164,7 +164,10 @@ net.core.wmem_max = 16777216
 fs.suid_dumpable = 0
 kernel.core_pattern = |/bin/false
 kernel.dmesg_restrict = 1
+kernel.kptr_restrict = 2
 EOF
+# v2 wrote these; every key they set is in 99-fortress.conf now, so they go.
+rm -f /etc/sysctl.d/90-fortress.conf /etc/sysctl.d/99-fortress-security.conf
 # Only our file: the OS's own files are applied at boot, and some of their keys print
 # "Invalid argument" on Ubuntu 24.04 kernels, which hid real errors in this output.
 sysctl -q -p /etc/sysctl.d/99-fortress.conf >/dev/null

@@ -191,6 +191,17 @@ DOH_SRC="${SCRIPT_DIR}/doh-providers.json"
 python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["domains"] and d["ipv4"]' "$DOH_SRC" \
   || { echo "ERROR: ${DOH_SRC} is missing or malformed" >&2; exit 1; }
 install -m 0644 "$DOH_SRC" "${APP_DIR}/doh-providers.json"
+# Which source this server runs, for audits: a REVISION file put next to deploy.sh by an uploader,
+# else the commit of the git checkout deploy runs from ("-modified" if server/ has local changes).
+REV=""
+if [[ -f "${SCRIPT_DIR}/REVISION" ]]; then
+  IFS= read -r REV <"${SCRIPT_DIR}/REVISION" || true
+  REV="${REV//[^0-9a-z-]/}"; REV="${REV:0:80}"
+elif command -v git >/dev/null 2>&1 && REV="$(git -c safe.directory='*' -C "$SCRIPT_DIR" rev-parse HEAD 2>/dev/null)"; then
+  git -c safe.directory='*' -C "$SCRIPT_DIR" diff --quiet HEAD -- . 2>/dev/null || REV="${REV}-modified"
+fi
+printf '%s\n' "${REV:-unknown}" >"${APP_DIR}/REVISION"
+chmod 0644 "${APP_DIR}/REVISION"
 
 echo "[2/7] Provisioning RAM tmpfs, accounts and verified binaries..."
 "${APP_DIR}/ram-runtime.sh"

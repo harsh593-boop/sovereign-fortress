@@ -1166,6 +1166,41 @@ class ReadmeOracleAddressTests(unittest.TestCase):
         self.assertIn("terminat", text)
 
 
+class SysctlLeftoverAndRevisionTests(unittest.TestCase):
+    """P4 live audit (2026-12-09): v2's /etc/sysctl.d/90-fortress.conf and 99-fortress-security.conf
+    were still on the server (one set kernel.kptr_restrict = 2, which v3 dropped), and the server
+    recorded no deployed commit, so audits could only match files by hash."""
+    RAM = (ROOT / "server" / "ram-runtime.sh").read_text(encoding="utf-8")
+    DEPLOY = (ROOT / "server" / "deploy.sh").read_text(encoding="utf-8")
+
+    def _conf(self) -> str:
+        return self.RAM.split("cat >/etc/sysctl.d/99-fortress.conf <<'EOF'", 1)[1].split("\nEOF", 1)[0]
+
+    def test_kptr_restrict_kept(self) -> None:
+        self.assertIn("kernel.kptr_restrict = 2", self._conf())
+
+    def test_v2_sysctl_files_removed_and_covered(self) -> None:
+        self.assertIn("rm -f /etc/sysctl.d/90-fortress.conf /etc/sysctl.d/99-fortress-security.conf", self.RAM)
+        for key in ("net.core.default_qdisc = fq", "net.ipv4.tcp_congestion_control = bbr", "fs.suid_dumpable = 0",
+                    "kernel.core_pattern = |/bin/false", "kernel.dmesg_restrict = 1"):
+            self.assertIn(key, self._conf())
+
+    def test_deploy_records_revision(self) -> None:
+        self.assertIn('"${APP_DIR}/REVISION"', self.DEPLOY)
+        self.assertIn('"${SCRIPT_DIR}/REVISION"', self.DEPLOY)
+        self.assertIn("rev-parse HEAD", self.DEPLOY)
+
+    def test_revision_block_runs(self) -> None:
+        if not shutil.which("bash") or os.name == "nt":
+            self.skipTest("needs bash")
+        block = self.DEPLOY.split("REV=\"\"\n", 1)[1].split('chmod 0644 "${APP_DIR}/REVISION"', 1)[0]
+        with tempfile.TemporaryDirectory() as d:
+            (pathlib.Path(d) / "REVISION").write_text("abc123def-modified\n")
+            script = f'SCRIPT_DIR={d}; APP_DIR={d}/app; mkdir -p "$APP_DIR"; REV=""\n{block}\ncat "$APP_DIR/REVISION"'
+            out = subprocess.run(["bash", "-c", script], capture_output=True, text=True).stdout
+        self.assertEqual(out.strip(), "abc123def-modified")
+
+
 class SshX11AndApportTests(unittest.TestCase):
     """P4 live drift (2026-12-09): X11Forwarding yes (Ubuntu default) and apport enabled with its
     autoreport timer; apport writes crash dumps with process memory to /var/crash on disk."""
