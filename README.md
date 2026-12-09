@@ -456,7 +456,7 @@ tools/oci_open_ports.sh --instance <instance OCID> --public-dns --public-doh --a
 The list is read from `server/configure-firewall.sh`, the VPS's own firewall, so the two always agree. Network security groups are not handled by the tool; add the same rules there by hand.
 
 ### Keep the server's address
-An Oracle instance's ordinary ("ephemeral") public IP changes after a stop/start, and Oracle may stop idle Always Free instances. **Reserve the IP:** Networking → IP Management → Reserved public IPs → Reserve, then on the instance's VNIC → IPv4 addresses → edit the primary private IP and pick the reserved IP. Do this before handing out profiles: the address changes once, so run `sudo FORTRESS_APPLY_SETTINGS=1 ./deploy.sh` with the new address and re-sync every client afterwards. Always Free includes one reserved IP.
+An Oracle instance's ordinary ("ephemeral") public IP stays the same when the instance is stopped and started again (Oracle may stop idle Always Free instances); it is lost only when the instance, its VNIC or its private IP is terminated or deleted, for example when you rebuild the server. **To keep the address even then, reserve it:** Networking → IP Management → Reserved public IPs → Reserve, then on the instance's VNIC → IPv4 addresses → edit the primary private IP and pick the reserved IP. Do this before handing out profiles: the address changes once, so run `sudo FORTRESS_APPLY_SETTINGS=1 ./deploy.sh` with the new address and re-sync every client afterwards. Always Free includes one reserved IP.
 
 If the address does change anyway:
 - The DuckDNS updater (`fortress-duckdns.timer`, every 5 minutes) lets DuckDNS point your names at the address it sees from the VPS (`duckdns_follow_ip`, default on).

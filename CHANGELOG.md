@@ -95,6 +95,7 @@ Run `deploy.sh` again with the same arguments: every key is kept. Afterwards:
 - Deploy lets WireGuard read its config from RAM under the AppArmor profiles Ubuntu 25.04 and later ship for `wg` and `wg-quick` (they allow only /etc/wireguard). Deploy also loads the WireGuard kernel module (installing the kernel's extra modules if a cloud kernel lacks it) and prints the log of any service that fails to start.
 
 ### Fixes
+- README: an Oracle instance keeps its ordinary public IP across a stop and start; it is lost only when the instance is terminated or rebuilt. The README said a stop/start changes it.
 - A fresh clone can run `sudo ./deploy.sh` as the README says: the scripts are stored executable now. Before, deploy stopped at once with "Permission denied" (found by a clean install on a staging machine).
 - The firewall keeps exactly one jump into each of its chains: older releases could leave the same jump several times in INPUT, FORWARD and nat POSTROUTING (seen on a live server), and a deploy now removes the extra copies.
 - AdGuard's daily self-update works with AdGuard 1.0.2, whose archive starts its paths with `./`; before, the update stopped every day and the server stayed on 1.0.1. Its failure messages are now stored as warnings, so the server's journal (which keeps warnings and errors only) shows why an update stopped.

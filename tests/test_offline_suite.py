@@ -1149,6 +1149,23 @@ class ReadmeUninstallTests(unittest.TestCase):
             self.assertIn(f, self._uninstall(), f)
 
 
+class ReadmeOracleAddressTests(unittest.TestCase):
+    """P4 (2026-12-09): the README said an ephemeral public IP changes after a stop/start. Oracle's
+    docs: when you stop an instance its ephemeral public IPs remain assigned; the IP goes away only
+    when the instance (or its VNIC or private IP) is terminated or deleted."""
+    README = (ROOT / "README.md").read_text(encoding="utf-8")
+
+    def _section(self) -> str:
+        start = self.README.index("### Keep the server's address")
+        return self.README[start:self.README.index("\n### ", start + 5)]
+
+    def test_stop_start_keeps_the_ephemeral_ip(self) -> None:
+        text = self._section().lower()
+        self.assertNotIn("changes after a stop/start", text)
+        self.assertIn("stop", text)
+        self.assertIn("terminat", text)
+
+
 class SshX11AndApportTests(unittest.TestCase):
     """P4 live drift (2026-12-09): X11Forwarding yes (Ubuntu default) and apport enabled with its
     autoreport timer; apport writes crash dumps with process memory to /var/crash on disk."""
