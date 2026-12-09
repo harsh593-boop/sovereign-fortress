@@ -1270,13 +1270,33 @@ public static int Reset(string la, int lp, string ra, int rp) {
 
 function Close-OutsideConnections([string]$ServerIpv4) {
     # Full/Traffic: every connection must run through the tunnel, also those opened before it.
-    $reset, $failed, $v6 = 0, 0, 0
+    $reset, $failed, $v6, $v6blocked = 0, 0, 0, 0
     foreach ($c in (Get-OutsideTcpConnections $ServerIpv4)) {
         $la, $ra = ([string]$c.LocalAddress -replace '%.*$', ''), [string]$c.RemoteAddress
-        if ($la.Contains(':') -or $ra.Contains(':')) { $v6++; continue }
+        if ($la.Contains(':') -or $ra.Contains(':')) {
+            $v6++
+            if (Block-OutsideIpv6Flow ([int]$c.LocalPort) ($ra -replace '%.*$', '') ([int]$c.RemotePort)) { $v6blocked++ }
+            continue
+        }
         if ((Reset-TcpConnection $la ([int]$c.LocalPort) $ra ([int]$c.RemotePort)) -eq 0) { $reset++ } else { $failed++ }
     }
-    return "connections opened before the tunnel: $reset reset$(if ($failed) { ", $failed could not be reset" })$(if ($v6) { ", $v6 over IPv6 left to end by themselves" })"
+    return "connections opened before the tunnel: $reset reset$(if ($failed) { ", $failed could not be reset" })$(if ($v6) { ", $v6blocked of $v6 over IPv6 blocked on the network card" })"
+}
+
+function Block-OutsideIpv6Flow([int]$LocalPort, [string]$RemoteAddress, [int]$RemotePort) {
+    # Windows has no reset for IPv6 connections. Live 2026-12-09 (Traffic, a network with IPv6): one
+    # opened before the tunnel kept sending from the card's own IPv6 address after the start
+    # window's card block was lifted. A block for exactly that flow on the network card stops it
+    # (Windows re-checks existing connections against new rules); the program reconnects through
+    # the tunnel. Off removes it with the rest of the group.
+    $cards = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.Name } | Where-Object { $_ })
+    if ($cards.Count -eq 0) { return $false }   # never a block without an interface: it would hit the tunnel too
+    try {
+        New-NetFirewallRule -Group $FwGroup -DisplayName 'SovereignFortress KS - IPv6 connection opened before the tunnel' -Direction Outbound `
+            -Action Block -Profile Any -Protocol TCP -LocalPort $LocalPort -RemoteAddress $RemoteAddress -RemotePort $RemotePort `
+            -InterfaceAlias $cards -ErrorAction Stop | Out-Null
+        return $true
+    } catch { return $false }
 }
 
 function Stop-FailedStart([string]$Mode, [string]$Problem) {

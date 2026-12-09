@@ -1751,7 +1751,7 @@ class OutsideConnectionTests(unittest.TestCase):
     reconnect through the tunnel."""
 
     PS1 = ROOT / "client" / "windows" / "fortress.ps1"
-    FNS = ["Test-LocalAddress", "Get-OutsideTcpConnections", "Close-OutsideConnections"]
+    FNS = ["Test-LocalAddress", "Get-OutsideTcpConnections", "Close-OutsideConnections", "Block-OutsideIpv6Flow"]
 
     def test_only_connections_outside_the_tunnel_are_reset(self) -> None:
         if os.name != "nt":
@@ -1764,21 +1764,30 @@ class OutsideConnectionTests(unittest.TestCase):
             ("172.19.0.1", 50005, "192.0.2.34", 443, 103),    # inside the tunnel: kept
             ("192.168.1.5", 50006, "192.168.1.20", 445, 104),    # the LAN: kept
             ("127.0.0.1", 50007, "127.0.0.1", 9090, 105),        # loopback: kept
-            ("2001:db8::5", 50008, "2001:db8:1::1", 443, 106),    # IPv6: counted, cannot be reset
+            ("2001:db8::5", 50008, "2001:db8:1::1", 443, 106),    # IPv6: no reset in Windows: blocked on the card
+            ("fdfe:dcba:9876::1", 50009, "2001:db8:1::2", 443, 107),  # IPv6 inside the tunnel: kept
         ]
         objs = ",".join(f"[pscustomobject]@{{LocalAddress='{a}';LocalPort={b};RemoteAddress='{c}';RemotePort={d};OwningProcess={e}}}"
                         for a, b, c, d, e in rows)
-        pre = ("function Get-NetIPAddress { [pscustomobject]@{IPAddress='172.19.0.1'} }\n"
+        pre = ("function Get-NetIPAddress { [pscustomobject]@{IPAddress='172.19.0.1'}; [pscustomobject]@{IPAddress='fdfe:dcba:9876::1'} }\n"
                "function Get-Process { [pscustomobject]@{Id=7} }\n"
                f"function Get-NetTCPConnection {{ @({objs}) }}\n"
+               "function Get-NetAdapter { [pscustomobject]@{Name='Wi-Fi'} }\n"
+               "$FwGroup = 'SovereignFortress KS'\n"
+               "$global:rules=@()\n"
+               "function New-NetFirewallRule { param($Group,$DisplayName,$Direction,$Action,$Profile,$Protocol,$LocalPort,$RemoteAddress,$RemotePort,$InterfaceAlias,$ErrorAction)\n"
+               "  $global:rules += [pscustomobject]@{g=$Group; a=$Action; d=$Direction; p=$Protocol; lp=[string]$LocalPort; ra=$RemoteAddress; rp=[string]$RemotePort; i=@($InterfaceAlias)} }\n"
                "$global:resets=@()\n"
                "function Reset-TcpConnection($la,$lp,$ra,$rp) { $global:resets += \"$ra`:$rp\"; if ($ra -eq '198.51.100.30') { 87 } else { 0 } }\n")
-        call = "$s = Close-OutsideConnections '203.0.113.10'\n@{s=$s; r=@($global:resets)} | ConvertTo-Json -Compress"
+        call = "$s = Close-OutsideConnections '203.0.113.10'\n@{s=$s; r=@($global:resets); f=@($global:rules)} | ConvertTo-Json -Compress -Depth 4"
         res = _run_ps_functions(self.PS1, self.FNS, call, pre)
         self.assertEqual(res.returncode, 0, res.stderr)
         out = json.loads(res.stdout.strip().splitlines()[-1])
         self.assertEqual(out["r"], ["198.51.100.20:443", "198.51.100.30:443"])
-        self.assertEqual(out["s"], "connections opened before the tunnel: 1 reset, 1 could not be reset, 1 over IPv6 left to end by themselves")
+        self.assertEqual(out["s"], "connections opened before the tunnel: 1 reset, 1 could not be reset, 1 of 1 over IPv6 blocked on the network card")
+        # Live 2026-12-09: an IPv6 connection opened before Traffic kept sending from the card.
+        self.assertEqual(out["f"], [{"g": "SovereignFortress KS", "a": "Block", "d": "Outbound", "p": "TCP", "lp": "50008",
+                                     "ra": "2001:db8:1::1", "rp": "443", "i": ["Wi-Fi"]}])
 
     def test_reset_happens_once_the_tunnel_works(self) -> None:
         src = self.PS1.read_text(encoding="utf-8")
