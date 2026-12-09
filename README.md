@@ -245,7 +245,7 @@ While the server is locked, a PC in Full mode with the kill switch on has no int
   sudo rm -rf /etc/systemd/system/{fortress-*,adguardhome,sing-box,wstunnel}.{service,timer,path} /etc/systemd/system/fortress-portal.service.d
   sudo rm -f /etc/sudoers.d/fortress /etc/sysctl.d/99-fortress.conf /etc/sysctl.d/98-fortress-ipv6.conf /etc/security/limits.d/99-fortress-nocore.conf \
     /etc/systemd/journald.conf.d/zz-fortress-volatile.conf /etc/systemd/resolved.conf.d/90-fortress-dot.conf /etc/fortress-portal-openssl.cnf \
-    /etc/ssh/sshd_config.d/05-fortress-pq-kex.conf /etc/ssh/sshd_config.d/06-fortress-no-logs.conf \
+    /etc/ssh/sshd_config.d/05-fortress-pq-kex.conf /etc/ssh/sshd_config.d/06-fortress-no-logs.conf /etc/ssh/sshd_config.d/07-fortress-hardening.conf \
     /etc/sysctl.d/98-fortress-conntrack.conf /etc/modules-load.d/fortress-conntrack.conf /usr/local/sbin/fortress-logprune
   sudo sed -i 's/^ENABLED=.*/ENABLED="true"/' /etc/default/sysstat 2>/dev/null; sudo systemctl enable --now sysstat 2>/dev/null   # sysstat history again
   sudo rm -rf /etc/fortress   # in keyfile/TPM unlock mode this holds the vault passphrase

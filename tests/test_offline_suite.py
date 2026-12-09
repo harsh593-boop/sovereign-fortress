@@ -1143,6 +1143,29 @@ class ReadmeUninstallTests(unittest.TestCase):
             self.assertIn(acct, text)
         self.assertIn("groupdel fortress-tls", text)
 
+    def test_every_sshd_dropin_goes(self) -> None:
+        deploy = (ROOT / "server" / "deploy.sh").read_text(encoding="utf-8")
+        for f in re.findall(r"/etc/ssh/sshd_config\.d/[\w.-]+\.conf", deploy):
+            self.assertIn(f, self._uninstall(), f)
+
+
+class SshX11AndApportTests(unittest.TestCase):
+    """P4 live drift (2026-12-09): X11Forwarding yes (Ubuntu default) and apport enabled with its
+    autoreport timer; apport writes crash dumps with process memory to /var/crash on disk."""
+    DEPLOY = (ROOT / "server" / "deploy.sh").read_text(encoding="utf-8")
+
+    def test_x11_forwarding_off_with_fail_safe(self) -> None:
+        block = self.DEPLOY.split("SSH_HARDEN_DROPIN=", 1)[1].split("\nfi\n", 1)[0]
+        self.assertIn("X11Forwarding no", block)
+        self.assertIn("if sshd -t", block)
+        self.assertIn('rm -f "$SSH_HARDEN_DROPIN"', block)
+
+    def test_apport_turned_off(self) -> None:
+        for u in ("apport.service", "apport-autoreport.timer", "apport-autoreport.path"):
+            self.assertIn(u, self.DEPLOY)
+        self.assertIn('systemctl disable --now "$u"', self.DEPLOY)
+        self.assertLess(self.DEPLOY.index("apport-autoreport.timer"), self.DEPLOY.index("=== DEPLOY COMPLETE ==="))
+
 
 class VaultHardeningTests(unittest.TestCase):
     """Review fixes: settings are what they claim to be, a manual rotation revokes at once, old

@@ -98,6 +98,7 @@ Run `deploy.sh` again with the same arguments: every key is kept. Afterwards:
 - A fresh clone can run `sudo ./deploy.sh` as the README says: the scripts are stored executable now. Before, deploy stopped at once with "Permission denied" (found by a clean install on a staging machine).
 - The firewall keeps exactly one jump into each of its chains: older releases could leave the same jump several times in INPUT, FORWARD and nat POSTROUTING (seen on a live server), and a deploy now removes the extra copies.
 - AdGuard's daily self-update works with AdGuard 1.0.2, whose archive starts its paths with `./`; before, the update stopped every day and the server stayed on 1.0.1. Its failure messages are now stored as warnings, so the server's journal (which keeps warnings and errors only) shows why an update stopped.
+- Deploy turns off SSH X11 forwarding (the server has no display) and Ubuntu's crash reporter, which wrote crash dumps to disk; both seen on a live server.
 - The README's server uninstall also turns off the log-prune timer and the RAM disk mount and removes the zram setting and the service accounts; before, it left them behind.
 - Certificates renew twice a day through a timer and a deploy hook that re-seals the vault.
 - Sealing is mandatory; after a reboot the services start only after an unlock (manual, TPM or key file).

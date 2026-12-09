@@ -976,6 +976,29 @@ if ! grep -qsx "LogLevel QUIET" "$SSH_QUIET_DROPIN"; then
   fi
 fi
 
+# The server has no display: SSH needs no X11 forwarding (Ubuntu's default turns it on).
+# Same fail-safe: tested first, removed if sshd refuses it.
+SSH_HARDEN_DROPIN=/etc/ssh/sshd_config.d/07-fortress-hardening.conf
+if ! grep -qsx "X11Forwarding no" "$SSH_HARDEN_DROPIN"; then
+  install -d -m 0755 /etc/ssh/sshd_config.d
+  printf '# Sovereign Fortress: no X11 forwarding on a server without a display.\nX11Forwarding no\n' > "$SSH_HARDEN_DROPIN"
+  chmod 0644 "$SSH_HARDEN_DROPIN"
+  if sshd -t 2>/dev/null; then
+    ssh_reload
+    echo "  SSH: X11 forwarding off (${SSH_HARDEN_DROPIN})."
+  else
+    rm -f "$SSH_HARDEN_DROPIN"
+    echo "WARNING: sshd refused X11Forwarding no; removed it." >&2
+  fi
+fi
+
+# Strict logless: Ubuntu's crash reporter (apport) writes crash dumps with process memory to
+# /var/crash on disk. The Fortress services already run with LimitCORE=0; turn apport off too.
+for u in apport.service apport-autoreport.path apport-autoreport.timer apport-forward.socket whoopsie.service; do
+  systemctl disable --now "$u" >/dev/null 2>&1 || true
+done
+rm -f /var/crash/*.crash 2>/dev/null || true
+
 echo "=== DEPLOY COMPLETE ==="
 ss -tulnp
 free -m
