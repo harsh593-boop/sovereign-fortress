@@ -226,7 +226,7 @@ def probe_mechanics() -> dict:
     for name, fn in (("plain", whoami_plain), ("dot", whoami_dot),
                      ("doh_name", lambda: trace_ip_any_address("https://cloudflare-dns.com/cdn-cgi/trace")),
                      ("doh_ip", lambda: trace_ip("https://1.1.1.1/cdn-cgi/trace")),
-                     ("web", lambda: trace_ip("https://cloudflare.com/cdn-cgi/trace"))):
+                     ("web", public_ipv4)):
         try:
             out[name] = fn()
         except Exception as e:  # noqa: BLE001
@@ -270,6 +270,12 @@ def trace_ip_any_address(url: str) -> str:
         except (OSError, ssl.SSLError) as e:
             last = e
     raise last
+
+
+def public_ipv4() -> str:
+    """The IPv4 address the internet sees. Always over IPv4: on a network with IPv6 a plain
+    request to the dual-stack name goes over IPv6 and reports the IPv6 address (live 2026-12-09)."""
+    return trace_ip_any_address("https://cloudflare.com/cdn-cgi/trace")
 
 
 def local_dns_servers() -> list[str]:
@@ -1198,9 +1204,7 @@ def verify_client_mode(p: dict, mode: str, baseline: dict | None = None) -> list
 
     # 1. Public IPv4 Egress
     try:
-        code, body = https_get("https://cloudflare.com/cdn-cgi/trace", timeout=10)
-        trace = dict(line.split("=", 1) for line in body.decode().splitlines() if "=" in line)
-        pub_ip = trace.get("ip", "")
+        pub_ip = public_ipv4()
         if mode in ("full", "traffic"):
             ok_ip = pub_ip == vps_ip   # the exit is the VPS itself, so nothing else carried it
         else:

@@ -5172,6 +5172,26 @@ class LiveCheckScriptTests(unittest.TestCase):
             self.assertNotIn("a[-4:]", text, sh)
             self.assertIn("def first_a(m):", text, sh)
 
+    def test_ipv4_egress_checks_ask_over_ipv4(self) -> None:
+        """Live 2026-12-09, first PC network with its own IPv6: the "public IPv4" check and the
+        Traffic matrix's web row asked the dual-stack name without a family, went over IPv6 and
+        got the IPv6 address, so Full and Traffic failed although the exit was right."""
+        from unittest import mock
+        v = self._verify_live()
+        v4 = "192.0.2.10"
+        def gai(host, port, family=0, *a, **k):
+            if family == socket.AF_INET:
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (v4, port))]
+            return [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001:db8::10", port, 0, 0))]
+        via = lambda ip, host, path: ip if ":" not in ip else "2001:db8::99"
+        with mock.patch.object(v.socket, "getaddrinfo", gai), mock.patch.object(v, "_trace_via", via), \
+                mock.patch.object(v, "https_get", lambda url, timeout=10: (200, b"ip=2001:db8::99\n")), \
+                mock.patch.object(v, "whoami_plain", lambda *a, **k: v4), mock.patch.object(v, "whoami_dot", lambda *a, **k: v4):
+            self.assertEqual(v.public_ipv4(), v4)
+            self.assertEqual(v.probe_mechanics()["web"], v4)
+        src = (ROOT / "tests" / "verify_live.py").read_text(encoding="utf-8")
+        self.assertIn("pub_ip = public_ipv4()", src)
+
     def test_full_mode_nextdns_check_allows_the_servers_upstream(self) -> None:
         """Full mode: anonymous NextDNS picked by the server's AdGuard is fine (seen live); this
         PC's own NextDNS profile, or the page reached from anywhere but the server, is not."""
